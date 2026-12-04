@@ -44,7 +44,8 @@ contains
     real(wp), allocatable, intent(out), optional :: metallicity(:), xHI(:), ndust(:)
     real(wp),              intent(out), optional :: origin_x, origin_y, origin_z
 
-    real(wp) :: x, y, z, nH, t6, t7, t8, t9, bl
+    real(wp) :: bl
+    character(len=2048) :: row
     integer  :: lv, n, unit, ios
     character(len=:), allocatable :: resolved
 
@@ -67,14 +68,16 @@ contains
     boxlen_phys = bl
     allocate(xleaf(n), yleaf(n), zleaf(n), leaf_level(n), nH_cgs(n))
     do n = 1, nleaf
-      ! tolerate a 5-column (dust) or legacy 9-column row; extra cols ignored.
-      read(unit, *, iostat=ios) x, y, z, lv, nH, t6, t7, t8, t9
-      if (ios /= 0) then
-        read(unit, *, iostat=ios) x, y, z, lv, nH
-        if (ios /= 0) exit
-      end if
-      xleaf(n) = x;  yleaf(n) = y;  zleaf(n) = z
-      leaf_level(n) = lv;  nH_cgs(n) = nH
+      ! Each physical record describes one leaf. Reading extra values from
+      ! the unit would consume the following record for a five-column row.
+      do
+        read(unit,'(a)',iostat=ios) row
+        if (ios /= 0) call abort_run('Incomplete AMR leaf list in '//resolved)
+        row = adjustl(row)
+        if (len_trim(row) > 0 .and. row(1:1) /= '!') exit
+      end do
+      read(row,*,iostat=ios) xleaf(n), yleaf(n), zleaf(n), leaf_level(n), nH_cgs(n)
+      if (ios /= 0) call abort_run('Invalid AMR leaf row in '//resolved)
     end do
     close(unit)
     if (present(origin_x)) origin_x = -0.5_wp * boxlen_phys

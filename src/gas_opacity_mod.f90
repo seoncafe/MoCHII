@@ -157,11 +157,11 @@ contains
     !--- and would silently freeze the EUV optics at that value.  (Zubko never
     !--- does: its own DustEM optics already reach 0.001 um.)
     if (from_model) then
-       lam_short = 1.23984_wp/par%eion_max
+       lam_short = hc_eVum/par%eion_max
        if (par%add_fuv) then
-          lam_long = 1.23984_wp/par%efuv_min
+          lam_long = hc_eVum/par%efuv_min
        else
-          lam_long = 1.23984_wp/par%eion_min
+          lam_long = hc_eVum/par%eion_min
        end if
        if (lam(1) > lam_short*1.0001_wp .or. lam(n) < lam_long*0.9999_wp .or. &
            par%lambda_ref < lam(1) .or. par%lambda_ref > lam(n)) then
@@ -202,7 +202,7 @@ contains
              ' (SEDust grain model, ', n, ' wavelengths)'
           write(*,'(a,es10.3,a,es10.3,a,f7.1,a)') &
              ' ION: model grid [um]           = [', dust_tab_lam(1), ', ', &
-             dust_tab_lam(n), '] (to ', 1.23984_wp/dust_tab_lam(1), ' eV)'
+             dust_tab_lam(n), '] (to ', hc_eVum/dust_tab_lam(1), ' eV)'
           !--- the model name does not identify the optics: the curve above is
           !--- the size-integrated table the builder loaded, and which table it
           !--- was decides the extinction this run transports.
@@ -260,7 +260,7 @@ contains
   real(kind=wp) function ion_dust_sabs_at(E) result(s)
     real(kind=wp), intent(in) :: E
     real(kind=wp) :: lb
-    lb = 1.23984_wp/E
+    lb = hc_eVum/E
     s = (1.0_wp - interp_lin(dust_tab_lam, dust_tab_alb, dust_tab_n, lb)) &
         * interp_log(dust_tab_lam, dust_tab_cext, dust_tab_n, lb) / dust_tab_cref
   end function ion_dust_sabs_at
@@ -268,7 +268,7 @@ contains
   real(kind=wp) function ion_dust_ssca_at(E) result(s)
     real(kind=wp), intent(in) :: E
     real(kind=wp) :: lb
-    lb = 1.23984_wp/E
+    lb = hc_eVum/E
     s = interp_lin(dust_tab_lam, dust_tab_alb, dust_tab_n, lb) &
         * interp_log(dust_tab_lam, dust_tab_cext, dust_tab_n, lb) / dust_tab_cref
   end function ion_dust_ssca_at
@@ -276,7 +276,7 @@ contains
   real(kind=wp) function ion_dust_g_at(E) result(g)
     real(kind=wp), intent(in) :: E
     real(kind=wp) :: lb
-    lb = 1.23984_wp/E
+    lb = hc_eVum/E
     g = interp_lin(dust_tab_lam, dust_tab_gcos, dust_tab_n, lb)
   end function ion_dust_g_at
 

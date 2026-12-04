@@ -618,11 +618,11 @@ contains
 
     call io_append_image(file, a3, status, bitpix=-64)
     call io_put_keyword(file,'EXTNAME','alpha_3', &
-         'recombination into 2^3S, f_3S alpha_B(He II) [cm^3 s^-1]',status)
+         'f_3S alpha_B(He II) into 2^3S [cm^3 s^-1]',status)
 
     call io_append_image(file, heat3, status, bitpix=-64)
     call io_put_keyword(file,'EXTNAME','Gamma_3', &
-         '2^3S photoionization heating [erg s^-1 per atom]',status)
+         '2^3S photoionization heating [erg/s per atom]',status)
 
     allocate(tmp(nleaf))
     tmp = gas_nH(1:nleaf)

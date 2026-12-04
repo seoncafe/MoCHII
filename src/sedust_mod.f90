@@ -107,7 +107,7 @@ contains
     allocate(lam_b(nnu_band), Jlam_b(nnu_band))
     allocate(Jsed(nl_sed), lamI(nl_sed))
     do b = 1, nnu_band
-       lam_b(b) = 1.23984_wp/ion_e(b)          ! um (descending in b)
+       lam_b(b) = hc_eVum/ion_e(b)          ! um (descending in b)
     end do
     dlam1 = lam_sed(2) - lam_sed(1)
 

@@ -83,6 +83,22 @@ def read_sections(fname):
     return out
 
 
+def file_keyword(sec, key, default=None):
+    """Value of a header keyword wherever the file carries it.
+
+    The writers put DIST_CM on different sections: the first image of
+    '<base>_rates', LeafXYZ of '<base>_emis' and '<base>_dustemis', n_2s3 of
+    '<base>_heimeta'.  Returns ``default`` when no section has ``key``.
+    """
+    for s in sec.values():
+        if key in s["attrs"]:
+            v = s["attrs"][key]
+            if isinstance(v, (bytes, np.bytes_)):
+                v = v.decode()
+            return v.strip() if isinstance(v, str) else v
+    return default
+
+
 def read_lines_table(fname):
     """Parse '<base>_lines.txt' -> list of dicts (elem, stage, wl, L, ratio)."""
     rows = []
@@ -295,7 +311,7 @@ class EmisData(_LeafProjectable):
         self.xyz = np.asarray(xyz, dtype=float)      # (3, nleaf), code units
         self.nleaf = self.xyz.shape[1]
         self.size = np.asarray(sec["LeafSize"]["data"], float).ravel()
-        self.dist_cm = float(sec["LeafXYZ"]["attrs"].get("DIST_CM", 1.0))
+        self.dist_cm = float(file_keyword(sec, "DIST_CM", 1.0))
 
         self.fields = {}      # state arrays (nleaf,)
         self.emis = {}        # block -> (nl, nleaf) [erg/s/cm^3]
@@ -517,7 +533,7 @@ class RatesData(_LeafSliceable):
             xyz = xyz.T
         self.xyz = np.asarray(xyz, dtype=float)      # (3, nleaf), code units
         self.nleaf = self.xyz.shape[1]
-        self.dist_cm = float(sec["LeafXYZ"]["attrs"].get("DIST_CM", 1.0))
+        self.dist_cm = float(file_keyword(sec, "DIST_CM", 1.0))
 
         if "LeafSize" in sec and sec["LeafSize"]["data"] is not None:
             self.size = np.asarray(sec["LeafSize"]["data"], float).ravel()
@@ -603,7 +619,7 @@ class HeiMetaData(_LeafProjectable):
         self.xyz = np.asarray(xyz, dtype=float)      # (3, nleaf), code units
         self.nleaf = self.xyz.shape[1]
         self.size = np.asarray(sec["LeafSize"]["data"], float).ravel()
-        self.dist_cm = float(sec["n_2s3"]["attrs"].get("DIST_CM", 1.0))
+        self.dist_cm = float(file_keyword(sec, "DIST_CM", 1.0))
         self.a31 = float(sec["n_2s3"]["attrs"].get("A31", np.nan))
 
         self.fields = {}

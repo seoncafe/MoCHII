@@ -2101,7 +2101,7 @@ contains
           ee = hc / c1
           xe = cv * hc / (ee*ee)
        case ('per_um')
-          hc = hc_evAng * 1.0e-4_wp         ! eV * micron
+          hc = hc_eVum                      ! eV * micron
           ee = hc / c1
           xe = cv * hc / (ee*ee)
        case default
@@ -2196,8 +2196,8 @@ contains
     implicit none
     real(kind=wp), intent(in) :: E
     real(kind=wp) :: lam_um
-    lam_um = hc_evAng * 1.0e-4_wp / E                  ! 1.239842 / E  [um]
-    Je = mathis_jl_si(lam_um) * (hc_evAng * 1.0e-7_wp) / (E*E)
+    lam_um = hc_eVum / E                               ! [um]
+    Je = mathis_jl_si(lam_um) * (10.0_wp*hc_eVcm) / (E*E)
   end function mathis_je
 
   !=========================================================================
@@ -2226,14 +2226,14 @@ contains
 
   !=========================================================================
   ! Planck spectral radiance B_lambda(T) in SI [W m^-2 m^-1 sr^-1], lambda [um];
-  ! constants as in SEDust radfield.f90 (bbody).
+  ! the form of SEDust radfield.f90 (bbody), with the exact SI 2019 h and k_B.
   !=========================================================================
   real(kind=wp) function bbody_si(T, lam_um) result(B)
     implicit none
     real(kind=wp), intent(in) :: T, lam_um
     real(kind=wp), parameter :: c_si  = 2.99792458e8_wp
-    real(kind=wp), parameter :: h_si  = 6.62606957e-34_wp
-    real(kind=wp), parameter :: kB_si = 1.3806488e-23_wp
+    real(kind=wp), parameter :: h_si  = 1.0e-7_wp*h_planck_cgs  ! J s
+    real(kind=wp), parameter :: kB_si = 1.0e-7_wp*kboltz_cgs    ! J/K
     real(kind=wp), parameter :: hc2   = 2.0_wp*h_si*c_si**2
     real(kind=wp), parameter :: hckB  = h_si*c_si/kB_si
     real(kind=wp) :: lam_m, x
