@@ -95,7 +95,6 @@ module nlevel_mod
 
   real(kind=wp), parameter :: COLL_PREF = 8.629e-6_wp
   real(kind=wp), parameter :: KB_OVER_RY = kboltz_cgs/2.1798723611035e-11_wp
-  real(kind=wp), parameter :: HC_ERG_CM = 1.9864458571489287e-16_wp
 
 contains
   function metal_excitation_data_file(quantity, element, stage) result(filename)
@@ -466,7 +465,7 @@ contains
 
     do k = 1, atom%nhc
        l  = atom%hc_lo(k);  u_ = atom%hc_hi(k)
-       de_erg = (atom%e_cm1(u_) - atom%e_cm1(l))*HC_ERG_CM
+       de_erg = (atom%e_cm1(u_) - atom%e_cm1(l))*hc_ergcm
        Tc = min(max(T, atom%hc_tmin(k)), atom%hc_tmax(k))
        select case (atom%hc_form(k))
        case (1)   ! Abrahamsson et al. (2007) eq. (1): excitation at Tc
@@ -736,7 +735,7 @@ contains
     else
        lo = i2;  hi = i1
     end if
-    de_erg = (atom%e_cm1(hi) - atom%e_cm1(lo))*HC_ERG_CM
+    de_erg = (atom%e_cm1(hi) - atom%e_cm1(lo))*hc_ergcm
   end subroutine emitting_level
 
   !=========================================================================
@@ -1053,7 +1052,7 @@ contains
     real(kind=wp) :: e_cut, e_ground
     integer :: k
     e_ground = minval(atom%e_cm1(1:atom%nlev))
-    e_cut = HCOLL_LEVEL_CUT*kboltz_cgs*T_levels/HC_ERG_CM      ! [cm^-1]
+    e_cut = HCOLL_LEVEL_CUT*kboltz_cgs*T_levels/hc_ergcm      ! [cm^-1]
     m = max(maxval(atom%hc_lo(1:atom%nhc)), maxval(atom%hc_hi(1:atom%nhc)))
     do k = m + 1, atom%nlev
        if (atom%e_cm1(k) - e_ground < e_cut) m = k

@@ -47,16 +47,17 @@ private :: c_expm1, c_log1p
 ! speed of light in km/s
   real(kind=wp), parameter :: speedc  = 2.99792458e5_wp
 
-! h_planck = Planck's constant in m^2 kg/s
+! h_planck = Planck's constant in m^2 kg/s (exact, SI 2019)
 ! massH    = Hydrogen mass in kg
-  real(kind=wp), parameter :: h_planck = 6.62607004e-34_wp
+  real(kind=wp), parameter :: h_planck = 6.62607015e-34_wp
   real(kind=wp), parameter :: massH    = 1.6737236e-27_wp
   real(kind=wp), parameter :: g0       = h_planck/massH
 
-! distances
-  real(kind=wp), parameter :: pc2cm  = 3.0856776e18_wp
+! distances: au exact by IAU 2012 Resolution B2; pc = (648000/pi) au by
+! IAU 2015 Resolution B2
+  real(kind=wp), parameter :: au2cm  = 1.495978707e13_wp
+  real(kind=wp), parameter :: pc2cm  = 3.0856775814913673e18_wp
   real(kind=wp), parameter :: kpc2cm = pc2cm * 1e3_wp
-  real(kind=wp), parameter :: au2cm  = 1.4960e13_wp
   real(kind=wp), parameter :: ang2m  = 1.0e-10_wp
   real(kind=wp), parameter :: ang2km = 1.0e-13_wp
   real(kind=wp), parameter :: um2m   = 1.0e-6_wp
@@ -66,7 +67,12 @@ private :: c_expm1, c_log1p
   real(kind=wp), parameter :: h_planck_cgs = 6.62607015e-27_wp   ! erg s
   real(kind=wp), parameter :: clight_cgs   = 2.99792458e10_wp    ! cm/s
   real(kind=wp), parameter :: ev2erg       = 1.602176634e-12_wp  ! erg/eV
-  real(kind=wp), parameter :: hc_evAng     = 12398.42_wp         ! eV*Angstrom (h*c)
+  !--- h c from the exact SI 2019 values of h, c and e:
+  !--- 1.239841984332e-4 eV cm = 1.239841984332 eV um = 12398.41984332 eV Angstrom
+  real(kind=wp), parameter :: hc_ergcm     = h_planck_cgs*clight_cgs ! erg cm
+  real(kind=wp), parameter :: hc_eVcm      = hc_ergcm/ev2erg     ! eV cm
+  real(kind=wp), parameter :: hc_eVum      = 1.0e4_wp*hc_eVcm    ! eV um
+  real(kind=wp), parameter :: hc_evAng     = 1.0e8_wp*hc_eVcm    ! eV Angstrom
   real(kind=wp), parameter :: kboltz_cgs   = 1.380649e-16_wp     ! erg/K
   real(kind=wp), parameter :: me_cgs       = 9.1093837015e-28_wp ! g, electron mass
   real(kind=wp), parameter :: eth_HI       = 13.598_wp           ! eV, H I ionization threshold
@@ -439,9 +445,9 @@ private :: c_expm1, c_log1p
      character(len=PATH_LEN) :: kext_file       = ''
      character(len=PATH_LEN) :: source_spectrum = ''
      real(kind=wp)      :: tstar           = -999.0_wp
-     !--- mean-intensity tally J_lambda(x,y,z) in each cell (Lucy 1999
-     !--- pathlength estimator); writes '<base>_jlam.<ext>'.  Requires
-     !--- use_sed and the plain Cartesian grid.
+     !--- MoCafe's switch of its J_lambda(cell) tally (<base>_jlam.<ext>).
+     !--- MoCHII has no such tally; the key is kept so a MoCafe input parses,
+     !--- and setup_mod::refuse_unused_mocafe_items refuses it when set.
      logical            :: save_jlam       = .false.
      !--- dust thermal emission via the SEDust library (Mode 1, Lucy
      !--- 1999; non-iterative first version).  Requires use_sed + save_jlam.

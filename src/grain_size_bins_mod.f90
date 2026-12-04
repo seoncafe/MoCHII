@@ -96,7 +96,6 @@ module grain_size_bins_mod
   integer, public :: grain_bins_per_decade = 8
   real(kind=wp), parameter :: DE_SUB_ABS = 0.2_wp, DE_SUB_REL = 0.02_wp
   integer,       parameter :: MAX_SUB = 64
-  real(kind=wp), parameter :: HC_EV_CM = 1.23984198e-4_wp   ! h c [eV cm]
   real(kind=wp), parameter :: L_ESCAPE = 1.0e-7_wp          ! l_e = 10 A, WD01 sec. 2.3.1
 
 contains
@@ -342,7 +341,7 @@ contains
           more(ibin)%cabs_charged = more(ibin)%cabs_neutral
        end if
        do k = 1, n_egrid
-          la = HC_EV_CM/egrid(k)/(fourpi*max(imn(k), 1.0e-30_wp))
+          la = hc_eVcm/egrid(k)/(fourpi*max(imn(k), 1.0e-30_wp))
           more(ibin)%y1(k) = yield_enhancement(more(ibin)%a_cm, la)
        end do
     end do
@@ -380,7 +379,7 @@ contains
     real(kind=wp) :: l, w
     integer :: lo, hi, mid, n
     n = size(lam)
-    l = 1.0e4_wp*HC_EV_CM/e
+    l = hc_eVum/e
     if (l <= lam(1)) then
        v = c(1);  return
     else if (l >= lam(n)) then

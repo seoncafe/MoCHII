@@ -1098,7 +1098,6 @@ contains
     character(len=PATH_LEN) :: fname
     logical :: ok
     integer :: it, i, j, jt, lo, hi, n
-    real(kind=wp), parameter :: HC_EV_CM = 1.239841984e-4_wp
     do it = 1, elems(ie)%nstage - 1
        if (elems(ie)%cxr_form(it) /= 9) cycle
        n = elems(ie)%ncxs_term(it)
@@ -1113,7 +1112,7 @@ contains
              'CXSTATEK levels outside '//trim(fname))
           sg = sum(atom%g(lo:hi))
           se = sum(atom%g(lo:hi)*atom%e_cm1(lo:hi))
-          Eterm = se/sg*HC_EV_CM
+          Eterm = se/sg*hc_eVcm
           if (abs(Eterm - elems(ie)%cxs_E(jt,it)) > 2.0e-3_wp .or. &
               abs(sg - elems(ie)%cxs_g(jt,it)) > 1.0e-6_wp) call abort_run( &
              'CXSTATEK term energy or weight disagrees with '//trim(fname))
@@ -2079,7 +2078,7 @@ contains
           call io_append_image(file, eheat(ie)%g, status, bitpix=-64)
           write(extname,'(3a)') 'Heat_', trim(elems(ie)%name), '_stages'
           call io_put_keyword(file,'EXTNAME',trim(extname), &
-               'photoheating rates (transition, leaf) [erg/s per ion]',status)
+               'photoheating (transition, leaf) [erg/s per ion]',status)
        end if
     end do
   end subroutine species_write

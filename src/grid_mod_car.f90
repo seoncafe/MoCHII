@@ -176,6 +176,9 @@ contains
        enddo
     ! Spherical Geometry
     else if (trim(par%geometry) == 'sphere') then
+       icen = 0
+       idx1 = 0
+       rmin_positive = huge(rmin_positive)
        do k=1,grid%nz
          zz = (grid%zface(k)+grid%zface(k+1))/2.0_wp
          do j=1,grid%ny
@@ -191,12 +194,6 @@ contains
                    grid%rhokap(i,j,k) = grid%rhokap(i,j,k)*rr**(par%density_powerlaw_index)
                 endif
                 if (par%density_powerlaw_index < 0.0_wp) then
-                   if (i==1 .and. j==1 .and. k==1) then
-                      icen = -1
-                      jcen = -1
-                      kcen = -1
-                      rmin_positive = sqrt(par%xmax**2 + par%ymax**2 + par%zmax**2)
-                   endif
                    if (rr > 0.0_wp .and. rr < rmin_positive) then
                       idx1 = i
                       idx2 = j
@@ -213,7 +210,7 @@ contains
            enddo
          enddo
        enddo
-       if (par%density_powerlaw_index < 0.0_wp .and. icen > 0 .and. jcen > 0 .and. kcen > 0) then
+       if (icen > 0 .and. idx1 > 0) then
           grid%rhokap(icen,jcen,kcen) = grid%rhokap(idx1,idx2,idx3)
        endif
     else if (trim(par%geometry) == 'Plummer' .and. par%density_rscale > 0.0_wp) then

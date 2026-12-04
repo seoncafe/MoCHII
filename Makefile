@@ -100,7 +100,6 @@ OBJS	= \
 	octree_mod.o \
 	read_generic_amr.o \
 	sed_mod.o \
-	cellinfo_mod.o \
 	ion_band_mod.o \
 	jtally_mod.o \
 	dust_ir_band_mod.o \

@@ -40,6 +40,12 @@ module ion_peel_mod
   !--- is the line-of-sight optical depth.  Allocated only with par%save_direc0.
   real(kind=wp), allocatable :: img_dir0(:,:,:,:)
   integer :: nchan = 1
+  !--- peel contributions dropped because the optical-depth walk stopped at
+  !--- its step limit (raytrace_ion_tau_only_amr complete = .false.): its
+  !--- depth is then only partial, and using it would brighten the pixel.
+  !--- Rank-local, summed and reported by ion_peel_write; zero in every
+  !--- legitimate run.
+  integer(kind=int64) :: peel_walk_dropped = 0_int64
 
 contains
 
@@ -230,6 +236,7 @@ contains
     type(photon_type) :: pobs
     real(kind=wp) :: r2, r, vdet(3), tau, contrib, cos_obs
     integer :: ix, iy, i, k, ch
+    logical :: complete
 
     ch = peel_channel(photon%inu)
     do k = 1, par%nobs
@@ -266,7 +273,11 @@ contains
        if (par%save_direc0) &
           img_dir0(ix, iy, ch, k) = img_dir0(ix, iy, ch, k) + contrib
        call build_ion_packet_physics(pobs)
-       call raytrace_ion_tau_only_amr(pobs, tau)
+       call raytrace_ion_tau_only_amr(pobs, tau, complete)
+       if (.not. complete) then
+          peel_walk_dropped = peel_walk_dropped + 1_int64
+          cycle
+       end if
        if (tau > 500.0_wp) cycle      ! e^-tau = 0 to any precision
        contrib = contrib*exp(-tau)
        img_dir(ix, iy, ch, k) = img_dir(ix, iy, ch, k) + contrib
@@ -286,6 +297,7 @@ contains
     real(kind=wp) :: r2, r, vdet(3), tau, cosa, gg, peel, contrib
     real(kind=wp) :: knorm2, hg_den, hg_den_min
     integer :: ix, iy, i, k, ch
+    logical :: complete
 
     ch = peel_channel(photon%inu)
     !--- the D03 table carries <cos> = 1.000 in the EUV; g = 1 with a
@@ -311,7 +323,11 @@ contains
             + observer(k)%nyim/2.0_wp) + 1
        if (ix < 1 .or. ix > observer(k)%nxim .or. &
            iy < 1 .or. iy > observer(k)%nyim) cycle
-       call raytrace_ion_tau_only_amr(pobs, tau)
+       call raytrace_ion_tau_only_amr(pobs, tau, complete)
+       if (.not. complete) then
+          peel_walk_dropped = peel_walk_dropped + 1_int64
+          cycle
+       end if
        !--- Contributions below exp(-500) are negligible at image precision;
        !--- skipping also keeps the following products in the normal range.
        if (tau > 500.0_wp) cycle
@@ -395,6 +411,15 @@ contains
     call sum_to_root(img_dir)
     call sum_to_root(img_sca)
     if (par%save_direc0) call sum_to_root(img_dir0)
+    block
+      integer(kind=int64) :: ndropped
+      call MPI_REDUCE(peel_walk_dropped, ndropped, 1, MPI_INTEGER8, MPI_SUM, 0, &
+                      MPI_COMM_WORLD, ierr)
+      if (mpar%p_rank == 0 .and. ndropped > 0_int64) write(*,'(a,i0,a)') &
+         ' PEEL: WARNING: ', ndropped, ' peel contribution(s) dropped: the '// &
+         'optical-depth walk stopped at its step limit; the images miss them.'
+      peel_walk_dropped = 0_int64
+    end block
     if (mpar%p_rank /= 0) return
 
     status = 0
@@ -440,7 +465,7 @@ contains
                call io_append_image(file, ion_de(1:nnu_band), status, bitpix=-64)
                call io_put_keyword(file,'EXTNAME','dE_bin', &
                     'band bin width [eV]',status)
-               bin_wl = 12398.4198_wp/ion_e(1:nnu_band)
+               bin_wl = hc_evAng/ion_e(1:nnu_band)
                call io_append_image(file, bin_wl, status, bitpix=-64)
                call io_put_keyword(file,'EXTNAME','wl_bin', &
                     'band bin center [Angstrom]',status)

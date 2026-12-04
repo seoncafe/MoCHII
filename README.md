@@ -76,8 +76,7 @@ infrared dust/PAH spectrum.
   O I fine structure (`neutral_hydrogen_excitation`) is on by default. The
   He I 2^3S population is coupled into the ionization and thermal balance
   (`hei_metastable_coupling`, on by default). See
-  [atomic data](data/atomic/README.md) for coverage and the
-  [current results](md/ATOMIC_PHYSICS_RESTORATION_RESULTS_2026-10-11.md).
+  [atomic data](data/atomic/README.md) for coverage.
   Removed and renamed inputs (`metal_inner_shell_absorption`,
   `additional_line_cooling`, `high_charge_exchange`, `fe_levels_full`,
   `pe_scale`, `metal_excitation_model='extended'`) are refused with their
@@ -106,10 +105,7 @@ infrared dust/PAH spectrum.
   set by the same grains that radiate it back out: the transport reads the
   model's precomputed size-integrated extinction curve (`/kext` of
   `SEDust/data/<model>/sedust_<model>.h5`, the same product the cross
-  sections come from) on the model's own wavelength grid, and a gate
-  (`tests/grain_kext`) checks that curve against the size integral over the
-  model as built, so a table belonging to other grains cannot pass
-  unnoticed.  The astrodust, DL07 and MRN grids reach the whole ionizing band
+  sections come from) on the model's own wavelength grid.  The astrodust, DL07 and MRN grids reach the whole ionizing band
   on their own: the T-matrix optics table spans 1.0e-4 to 3.981e4 um (1762
   wavelengths), so below the Lyman limit the grains are the b/a = 1.4 oblate
   spheroid solved on the DH21 dielectric function rather than a sphere
@@ -212,4 +208,4 @@ Kwang-Il Seon (KASI / UST)
 
 ---
 
-Last updated: 2026-11-21 18:22 KST
+Last updated: 2026-12-04 09:42 KST

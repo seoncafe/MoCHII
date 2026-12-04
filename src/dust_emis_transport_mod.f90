@@ -120,7 +120,7 @@ contains
     !--- floor; at and above it the packets would be band photons.
     E_floor = par%eion_min
     if (par%add_fuv) E_floor = par%efuv_min
-    lam_floor = 1.23984_wp/E_floor
+    lam_floor = hc_eVum/E_floor
 
     if (from_sedust) then
        call sedust_setup()
@@ -133,7 +133,7 @@ contains
        do k = 1, nl_emis
           lam_emis(k) = lam_start*(LAM_BB_MAX/lam_start) &
                         **(real(k-1,wp)/real(nl_emis-1,wp))
-          sabs_emis(k) = ion_dust_sabs_at(1.23984_wp/lam_emis(k))
+          sabs_emis(k) = ion_dust_sabs_at(hc_eVum/lam_emis(k))
        end do
     end if
 
@@ -148,7 +148,7 @@ contains
     kpass = 0
     do k = 1, nl_emis
        if (lam_emis(k) < lam_floor) cycle
-       if (gas_absorption_at(1.23984_wp/lam_emis(k)) <= 0.0_wp) then
+       if (gas_absorption_at(hc_eVum/lam_emis(k)) <= 0.0_wp) then
           kpass = k
           exit
        end if
@@ -179,7 +179,7 @@ contains
        end if
        write(*,'(a,es11.3,a,f8.3,a)') &
           ' DUSTRT: emission cut below ', lam_hardest, ' um (', &
-          1.23984_wp/lam_hardest, ' eV: band floor and gas thresholds cleared)'
+          hc_eVum/lam_hardest, ' eV: band floor and gas thresholds cleared)'
     end if
   end subroutine dust_emis_transport_setup
 
@@ -572,7 +572,7 @@ contains
                                      pdf(k), pdf(k+1), ubin)
 
     photon%lambda    = lam
-    photon%energy_eV = 1.23984_wp/lam
+    photon%energy_eV = hc_eVum/lam
     photon%inu       = 1          ! no ionizing-band bin: the infrared
                                   ! estimators never address jt_ion_path
     photon%il        = k
