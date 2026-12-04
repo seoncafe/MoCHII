@@ -177,6 +177,11 @@ implicit none
     do iD = 1, nD-1
        if (ld < dgrid(iD+1)) exit
     end do
+    !--- at the top node (lt = tgrid(nT) or ld = dgrid(nD)) the loops run to
+    !--- completion and leave iT = nT / iD = nD; the last interval with weight
+    !--- 1 is the grid-edge value the warning above announces
+    iT = min(iT, nT-1)
+    iD = min(iD, nD-1)
     wT = log(lt/tgrid(iT)) / log(tgrid(iT+1)/tgrid(iT))
     wD = log(ld/dgrid(iD)) / log(dgrid(iD+1)/dgrid(iD))
     e = exp( log(etab(iT,  iD,  k))*(1.0_wp-wT)*(1.0_wp-wD) &

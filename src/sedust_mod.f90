@@ -107,7 +107,7 @@ contains
     allocate(lam_b(nnu_band), Jlam_b(nnu_band))
     allocate(Jsed(nl_sed), lamI(nl_sed))
     do b = 1, nnu_band
-       lam_b(b) = 1.23984_wp/ion_e(b)          ! um (descending in b)
+       lam_b(b) = hc_eVum/ion_e(b)          ! um (descending in b)
     end do
     dlam1 = lam_sed(2) - lam_sed(1)
 
@@ -255,23 +255,22 @@ contains
   ! The SEDust solve of one leaf's spectrum (see sedust_leaf_spectrum).
   !=========================================================================
   subroutine solve_leaf_spectrum(il, pdf, esum)
-    use octree_mod,    only : leaf_half
+    use cellinfo_mod,  only : leaf_volume
     use jtally_mod,    only : jt_ion_sum
     use ion_band_mod,  only : ion_dnu, nnu_band
     use gas_state_mod, only : gas_xHI, gas_xHII
     implicit none
     integer,       intent(in)  :: il
     real(kind=wp), intent(out) :: pdf(:), esum
-    real(kind=wp) :: vol, extra, xh, xhp, wd, wpah
+    real(kind=wp) :: extra, xh, xhp, wd, wpah
     integer :: b, k
 
     pdf  = 0.0_wp
     esum = 0.0_wp
-    vol  = (2.0_wp*leaf_half(il)*par%distance2cm)**3
     !--- J_lambda [SI, W/m^2/sr/m] of this leaf on the band bins.
     do b = 1, nnu_band
        !--- J_nu = jt/(4 pi V_code d_cm^2 dnu); J_lambda = J_nu c/lambda^2
-       Jlam_b(b) = jt_ion_sum(b,il)/(fourpi*(vol/par%distance2cm**3) &
+       Jlam_b(b) = jt_ion_sum(b,il)/(fourpi*leaf_volume(il) &
                    *par%distance2cm**2*ion_dnu(b)) &
                    * (2.99792458e14_wp/lam_b(b)**2)      ! cgs per um
        Jlam_b(b) = Jlam_b(b)*1.0e3_wp                     ! -> SI per m
@@ -327,7 +326,8 @@ contains
   subroutine sedust_compute_write(heat_dust)
     use mpi
     use memory_mod, only : sum_to_root
-    use octree_mod, only : amr_grid, leaf_half
+    use octree_mod, only : amr_grid
+    use cellinfo_mod, only : leaf_volume
     use utility,         only : get_base_name, is_finite
     implicit none
     real(kind=wp), intent(in) :: heat_dust(:)
@@ -364,7 +364,7 @@ contains
              '/', nmine, ' (', (100*ndone)/nmine, '%), ', &
              MPI_Wtime() - t_start, ' s'
        if (heat_dust(il) <= 0.0_wp) cycle
-       vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+       vol = leaf_volume(il)*par%distance2cm**3
        Labs = heat_dust(il)*vol
        call sedust_leaf_spectrum(il, pdf, esum)
        if (esum <= 0.0_wp) cycle
@@ -440,7 +440,8 @@ contains
   ! flux-conserving column map of these blocks IS the dust-band image.
   !=========================================================================
   subroutine dustemis_write(em_band, band_wl, nband)
-    use octree_mod, only : amr_grid, leaf_half, leaf_cx, leaf_cy, leaf_cz
+    use octree_mod, only : amr_grid, leaf_cx, leaf_cy, leaf_cz
+    use cellinfo_mod, only : write_leaf_size, write_medium_keywords
     use iofile_mod
     use utility,    only : get_base_name, abort_run
     implicit none
@@ -448,7 +449,7 @@ contains
     integer,       intent(in) :: nband
     type(io_file_type) :: file
     character(len=PATH_LEN) :: outname
-    real(kind=wp), allocatable :: lxyz(:,:), tmp(:)
+    real(kind=wp), allocatable :: lxyz(:,:)
     real(kind=wp) :: wl_A(nband)
     integer :: il, ic, status
 
@@ -458,21 +459,17 @@ contains
               trim(io_file_extension(par%file_format))
     call io_open_new(file, trim(outname), status)
 
-    allocate(lxyz(amr_grid%nleaf,3), tmp(amr_grid%nleaf))
+    allocate(lxyz(amr_grid%nleaf,3))
     do il = 1, amr_grid%nleaf
        lxyz(il,1) = leaf_cx(il)
        lxyz(il,2) = leaf_cy(il)
        lxyz(il,3) = leaf_cz(il)
-       tmp(il)    = 2.0_wp*leaf_half(il)
     end do
     call io_append_image(file, lxyz, status, bitpix=-64)
     call io_put_keyword(file,'EXTNAME','LeafXYZ', &
          'leaf center x,y,z (code units)',status)
-    call io_put_keyword(file,'DIST_CM', par%distance2cm, &
-         'distance unit (cm)', status)
-    call io_append_image(file, tmp, status, bitpix=-64)
-    call io_put_keyword(file,'EXTNAME','LeafSize', &
-         'leaf edge length (code units)',status)
+    call write_medium_keywords(file, status)
+    call write_leaf_size(file, status)
     call io_append_image(file, em_band(1:nband,:), status, bitpix=-64)
     call io_put_keyword(file,'EXTNAME','emis_dust', &
          'dust band emissivity [erg/s/cm^3/um]',status)
@@ -481,7 +478,7 @@ contains
     call io_put_keyword(file,'EXTNAME','wl_dust', &
          'band wavelengths [A]',status)
     call io_close(file, status)
-    deallocate(lxyz, tmp)
+    deallocate(lxyz)
     if (status /= 0) call abort_run('failed to write dust-emissivity file: '//trim(outname))
     write(*,'(2a)') ' SEDU: dust band emissivities written to: ', trim(outname)
   end subroutine dustemis_write

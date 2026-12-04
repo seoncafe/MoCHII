@@ -14,11 +14,17 @@ module raytrace_amr_mod
 ! par%xy_periodic / xy_symmetry /
 ! xyz_symmetry (no frequency shift for grey dust); a space-filling octree has
 ! no refinement gaps, so amr_next_leaf alone suffices for the transport walk.
+!
+! MoCHII: the three ionizing-band walks (raytrace_ion_to_edge_amr,
+! raytrace_ion_to_tau_amr, raytrace_ion_tau_only_amr) are the entry points
+! for every medium; a clump medium (amr_grid%clump) is handed to
+! raytrace_clump_mod before any leaf lookup, the 'car' raster with
+! par%car_walk = 'dda' to the DDA walks below.  transport_ion_packet is
+! shared by all media.
 !---------------------------------------------------------------------------
   use utility, only : abort_run
   use octree_mod
-  use jtally_mod, only : jt_on, jt_first, jt_sum, &
-                         slab_tally_on, slab_bnd_add
+  use jtally_mod, only : slab_tally_on, slab_bnd_add
   use ion_score_mod, only : score_ion_path, ion_score_energy_packet, &
                             ion_score_scattered_escape, ion_score_lost_weight, &
                             ion_score_forced_interaction, ion_score_interaction, &
@@ -29,12 +35,15 @@ module raytrace_amr_mod
                             FLIGHT_STOPPED_IN_GRID, FLIGHT_ESCAPED, FLIGHT_LOST
   use ion_packet_mod, only : build_ion_packet_physics, ion_packet_opacity, &
                              ion_packet_gas_opacity, ion_packet_absorber_opacities
+  use raytrace_clump_mod, only : raytrace_ion_to_edge_clump, raytrace_ion_to_tau_clump, &
+                                 raytrace_ion_tau_only_clump
   implicit none
   private
 
   public :: raytrace_to_tau_amr
   public :: raytrace_to_edge_amr
   public :: raytrace_ion_to_edge_amr
+  public :: raytrace_ion_to_tau_amr
   public :: raytrace_ion_tau_only_amr
   public :: transport_ion_packet
   public :: slab_walk_report
@@ -99,11 +108,10 @@ contains
     integer  :: il, il_new, icell, iface
     real(wp) :: x, y, z, kx, ky, kz
     real(wp) :: tau, t_exit, d_step, rhokap
-    !--- Lucy pathlength J tally for unforced flights (nscatt > 0); the forced
-    !--- first flight is tallied analytically in raytrace_to_edge_amr.
-    logical  :: do_tally
 
-    do_tally = jt_on .and. photon%nscatt > 0
+    !--- cube geometry only: no MoCHII path binds this walk to a clump medium
+    if (amr_grid%clump) call abort_run('raytrace_to_tau_amr walks cube leaves; '// &
+       'it is not defined for par%grid_type = ''clump''.')
 
     x  = photon%x;    y  = photon%y;    z  = photon%z
     kx = photon%kx;   ky = photon%ky;   kz = photon%kz
@@ -129,7 +137,6 @@ contains
         else
           d_step = t_exit
         end if
-        if (do_tally) jt_sum(photon%il,il) = jt_sum(photon%il,il) + photon%wgt*photon%Lpacket*d_step
         x = x + d_step * kx
         y = y + d_step * ky
         z = z + d_step * kz
@@ -137,7 +144,6 @@ contains
         exit
       end if
 
-      if (do_tally) jt_sum(photon%il,il) = jt_sum(photon%il,il) + photon%wgt*photon%Lpacket*t_exit
       tau = tau + t_exit * rhokap
       x = x + t_exit * kx
       y = y + t_exit * ky
@@ -188,13 +194,12 @@ contains
 
     integer  :: il, il_new, icell, iface
     real(wp) :: x, y, z, kx, ky, kz, t_exit, rhokap
-    !--- analytic first-flight J tally (jt_first): running exp(-s*tau).
-    real(wp) :: jt_expo, alpha, expo_out
 
+    if (amr_grid%clump) call abort_run('raytrace_to_edge_amr walks cube leaves; '// &
+       'it is not defined for par%grid_type = ''clump''.')
     x  = photon0%x;    y  = photon0%y;    z  = photon0%z
     kx = photon0%kx;   ky = photon0%ky;   kz = photon0%kz
     il = photon0%icell_amr
-    jt_expo = 1.0_wp
 
     tau = 0.0_wp
     if (il <= 0) then
@@ -206,19 +211,6 @@ contains
       icell  = leaf_cell(il)
       call amr_cell_exit(icell, x, y, z, kx, ky, kz, t_exit, iface)
       rhokap = amr_grid%rhokap(il)
-      if (jt_first) then
-        alpha = rhokap*photon0%s_ext
-        if (alpha*t_exit > 0.0_wp) then
-          !--- jt_expo (1 - e^-alpha t)/alpha: full relative accuracy at
-          !--- every optical depth (define::extinguished_fraction)
-          expo_out = jt_expo*exp(-alpha*t_exit)
-          jt_sum(photon0%il,il) = jt_sum(photon0%il,il) + photon0%wgt*photon0%Lpacket &
-             *jt_expo*extinguished_fraction(alpha*t_exit)/alpha
-          jt_expo = expo_out
-        else
-          jt_sum(photon0%il,il) = jt_sum(photon0%il,il) + photon0%wgt*photon0%Lpacket*jt_expo*t_exit
-        end if
-      end if
       tau = tau + t_exit * rhokap
       if (tau >= tau_huge) return
 
@@ -587,6 +579,11 @@ contains
     logical  :: do_tally
 
     flight_end = FLIGHT_STOPPED_IN_GRID
+    !--- the clump medium has no cells: its own walk, before any leaf lookup
+    if (amr_grid%clump) then
+       call raytrace_ion_to_tau_clump(photon, tau_in, flight_end)
+       return
+    end if
     if (amr_grid%car .and. trim(par%car_walk) /= 'amr') then
        call raytrace_ion_to_tau_car(photon, tau_in, flight_end)
        return
@@ -689,6 +686,10 @@ contains
     real(wp) :: tau, expo, expo_out, wl
 
     flight_end = FLIGHT_ESCAPED
+    if (amr_grid%clump) then
+       call raytrace_ion_to_edge_clump(photon0, tau_edge_out, flight_end)
+       return
+    end if
     if (amr_grid%car .and. trim(par%car_walk) /= 'amr') then
        call raytrace_ion_to_edge_car(photon0, tau_edge_out, flight_end)
        return
@@ -955,11 +956,12 @@ contains
     end if
   end subroutine raytrace_ion_to_tau_car
 
-  subroutine raytrace_ion_tau_only_car(photon0, tau_out)
+  subroutine raytrace_ion_tau_only_car(photon0, tau_out, complete)
     use define
     implicit none
     type(photon_type), intent(in)  :: photon0
     real(wp),          intent(out) :: tau_out
+    logical,           intent(out) :: complete
     integer  :: ix, iy, iz, stp(3), a, il, inu, nx, ny, nz, nstep
     real(wp) :: tmax(3), tdel(3), t_cur, seg, tau
     logical  :: ok
@@ -969,11 +971,12 @@ contains
     nx = amr_grid%nx;  ny = amr_grid%ny;  nz = amr_grid%nz
     inu = photon0%inu
     tau = 0.0_wp;  t_cur = 0.0_wp
+    complete = .true.
     nstep = 0
     do
       nstep = nstep + 1
       if (nstep > MAX_WALK_STEPS) then
-        slab_walk_kills = slab_walk_kills + 1;  exit
+        slab_walk_kills = slab_walk_kills + 1;  complete = .false.;  exit
       end if
       il  = 1 + ix + nx*(iy + ny*iz)
       a   = minloc(tmax, dim=1)
@@ -1003,17 +1006,26 @@ contains
   ! edge along the photon direction at its band bin — NO tally (the peel
   ! contribution is virtual; tallying it would double count).
   !=========================================================================
-  subroutine raytrace_ion_tau_only_amr(photon0, tau_out)
+  subroutine raytrace_ion_tau_only_amr(photon0, tau_out, complete)
     use define
     implicit none
     type(photon_type), intent(in)  :: photon0
     real(wp),          intent(out) :: tau_out
+    !--- .false. when a walk stopped at its step limit (MAX_WALK_STEPS, or the
+    !--- clump limit): tau_out is then only the depth up to the stop and the
+    !--- caller must not use it as the optical depth to the edge
+    logical,           intent(out) :: complete
 
     integer  :: il, il_new, icell, iface, inu, nstep
     real(wp) :: x, y, z, kx, ky, kz, t_exit, tau
 
+    complete = .true.
+    if (amr_grid%clump) then
+       call raytrace_ion_tau_only_clump(photon0, tau_out, complete)
+       return
+    end if
     if (amr_grid%car .and. trim(par%car_walk) /= 'amr') then
-       call raytrace_ion_tau_only_car(photon0, tau_out)
+       call raytrace_ion_tau_only_car(photon0, tau_out, complete)
        return
     end if
 
@@ -1034,7 +1046,7 @@ contains
     do
       nstep = nstep + 1
       if (nstep > MAX_WALK_STEPS) then
-        slab_walk_kills = slab_walk_kills + 1;  exit
+        slab_walk_kills = slab_walk_kills + 1;  complete = .false.;  exit
       end if
       icell = leaf_cell(il)
       call amr_cell_exit(icell, x, y, z, kx, ky, kz, t_exit, iface)

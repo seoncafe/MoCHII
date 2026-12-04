@@ -1,135 +1,150 @@
-! MoCHII: copied from MoCafe_v2.00/src/cellinfo_mod.f90 (2026-07-11)
+! MoCHII: began as a copy of MoCafe_v2.00/src/cellinfo_mod.f90 (2026-07-11);
+! none of the MoCafe routines remain.
 module cellinfo_mod
-!--- Grid-agnostic cell accessors so the dust-emission stages
-!--- (J_lambda tally, dust emission, B&W, MRW, all-sky) treat the Cartesian
-!--- grid and the AMR octree the same way.  A "cell" is addressed by a linear
-!--- id: for 'car' it is (k-1)*nx*ny + (j-1)*nx + i over the regular grid; for
-!--- 'amr' it is the leaf index (1..nleaf).  Opacity, code-unit volume, and
-!--- center are returned per cell; the photon's current cell id is derived from
-!--- its Cartesian indices ('car') or its leaf index ('amr').
+!--- Shape of a state holder.
+!---
+!--- The leaf-shape routines leaf_volume, leaf_extent, leaf_random_position,
+!--- leaf_at_point, write_leaf_size and write_medium_keywords are the only
+!--- place in MoCHII that knows the shape of the region a leaf index
+!--- il = 1..nleaf stands for.  Every estimator normalization, emission
+!--- table, volume weight, launch position, characteristic length and writer
+!--- asks them; only the cube walks and the octree construction and
+!--- re-refinement use the cell half-width directly. For cube media ch is the
+!--- half-width. For clumps it is the sphere radius.
   use define
-  use octree_mod, only : amr_grid, leaf_cell, leaf_half, &
-                         cell_cx, cell_cy, cell_cz, cell_ch
+  use clump_mod, only : clump_at_point
+  use octree_mod, only : amr_grid, leaf_half, leaf_cx, leaf_cy, leaf_cz, &
+                         amr_find_leaf
   implicit none
   public
 
 contains
-  !---------------------------------------------------------------
-  integer function ncell_total(grid) result(n)
-  type(grid_type), intent(in) :: grid
-  if (trim(par%grid_type) == 'amr' .or. trim(par%grid_type) == 'car') then
-     n = amr_grid%nleaf
+  !=========================================================================
+  ! Volume of leaf il [code length^3]; multiply by par%distance2cm**3 for
+  ! cm^3.  Cube leaf: (2 h)^3.  Spherical clump: (4 pi/3) r_c^3.
+  !=========================================================================
+  pure real(wp) function leaf_volume(il)
+  integer, intent(in) :: il
+  if (amr_grid%clump) then
+     leaf_volume = (fourpi/3.0_wp)*amr_grid%ch(il)**3
   else
-     n = grid%nx*grid%ny*grid%nz
-  endif
-  end function ncell_total
+     leaf_volume = (2.0_wp*leaf_half(il))**3
+  end if
+  end function leaf_volume
 
-  !---------------------------------------------------------------
-  !--- linear cell id of a photon's current cell.
-  integer function cell_id_of_photon(photon, grid) result(ic)
-  type(photon_type), intent(in) :: photon
-  type(grid_type),   intent(in) :: grid
-  if (trim(par%grid_type) == 'amr' .or. trim(par%grid_type) == 'car') then
-     ic = photon%icell_amr
+  !=========================================================================
+  ! Characteristic length of leaf il [code length]: the length across the
+  ! zone that the optical-depth tests (He I 584 A trapping, the He II
+  ! on-the-spot thin-gas flag) and the 'LeafSize' outputs use.  Cube leaf:
+  ! the edge 2 h.  Spherical clump: diameter 2 r_c.
+  !=========================================================================
+  pure real(wp) function leaf_extent(il)
+  integer, intent(in) :: il
+  leaf_extent = 2.0_wp*leaf_half(il)
+  end function leaf_extent
+
+  !=========================================================================
+  ! Append the 'LeafSize' section (leaf_extent of every leaf, code length)
+  ! to an output file, with the comment that states the shape. The four
+  ! leaf writers (rates, emis, dustemis, heimeta) call this one routine, so
+  ! the dataset and its comment cannot differ between them.  The comment
+  ! fits the 47 characters a FITS card leaves after a string value.
+  ! Cube leaf: edge length [code length], V = (size*DIST_CM)^3 cm^3.
+  ! Spherical clump: diameter 2 r_c [code length],
+  ! V = (pi/6)(size*DIST_CM)^3 cm^3.
+  !=========================================================================
+  subroutine write_leaf_size(file, status)
+  use iofile_mod, only : io_file_type, io_append_image, io_put_keyword
+  type(io_file_type), intent(inout) :: file
+  integer,            intent(inout) :: status
+  real(kind=wp), allocatable :: size_code(:)
+  integer :: il
+  allocate(size_code(amr_grid%nleaf))
+  do il = 1, amr_grid%nleaf
+     size_code(il) = leaf_extent(il)
+  end do
+  call io_append_image(file, size_code, status, bitpix=-64)
+  if (amr_grid%clump) then
+     call io_put_keyword(file, 'EXTNAME', 'LeafSize', &
+          'sphere diameter; V = (pi/6)(size*DIST_CM)^3', status)
   else
-     ic = (photon%kcell-1)*grid%nx*grid%ny + (photon%jcell-1)*grid%nx + photon%icell
-  endif
-  end function cell_id_of_photon
+     call io_put_keyword(file, 'EXTNAME', 'LeafSize', &
+          'cube edge; V = (size*DIST_CM)^3', status)
+  end if
+  deallocate(size_code)
+  end subroutine write_leaf_size
 
-  !---------------------------------------------------------------
-  real(kind=wp) function cell_rhokap(grid, ic) result(rhk)
-  type(grid_type), intent(in) :: grid
-  integer,         intent(in) :: ic
-  integer :: i, j, k
-  if (trim(par%grid_type) == 'amr' .or. trim(par%grid_type) == 'car') then
-     rhk = amr_grid%rhokap(ic)
-  else
-     call car_ijk(grid, ic, i, j, k)
-     rhk = grid%rhokap(i,j,k)
-  endif
-  end function cell_rhokap
+  !=========================================================================
+  ! Header keywords of the medium, written on the section of each leaf
+  ! output file that carries DIST_CM: GRIDTYPE (par%grid_type) and DIST_CM
+  ! in every medium; in a clump medium also N_CLUMPS, SPHERE_R, RMIN, F_VOL
+  ! and F_AREA from the clump radii (clump_population_mod, the same values
+  ! as the population table).
+  !=========================================================================
+  subroutine write_medium_keywords(file, status)
+  use iofile_mod, only : io_file_type, io_put_keyword
+  use clump_population_mod, only : put_clump_keywords
+  type(io_file_type), intent(inout) :: file
+  integer,            intent(inout) :: status
+  real(kind=wp), allocatable :: radius(:)
+  integer :: il
+  call io_put_keyword(file, 'GRIDTYPE', trim(par%grid_type), &
+       'spatial medium: car, amr or clump', status)
+  call io_put_keyword(file, 'DIST_CM', par%distance2cm, 'distance unit (cm)', status)
+  if (amr_grid%clump) then
+     allocate(radius(amr_grid%nleaf))
+     do il = 1, amr_grid%nleaf
+        radius(il) = 0.5_wp*leaf_extent(il)
+     end do
+     call put_clump_keywords(file, radius, status)
+     deallocate(radius)
+  end if
+  end subroutine write_medium_keywords
 
-  !---------------------------------------------------------------
-  real(kind=wp) function cell_volume(grid, ic) result(vol)
-  type(grid_type), intent(in) :: grid
-  integer,         intent(in) :: ic
-  integer :: icell
-  if (trim(par%grid_type) == 'amr' .or. trim(par%grid_type) == 'car') then
-     vol   = (2.0_wp*leaf_half(ic))**3
-  else
-     vol   = grid%dx*grid%dy*grid%dz
-  endif
-  end function cell_volume
-
-  !---------------------------------------------------------------
-  subroutine cell_center(grid, ic, x, y, z)
-  type(grid_type), intent(in)  :: grid
-  integer,         intent(in)  :: ic
-  real(kind=wp),   intent(out) :: x, y, z
-  integer :: i, j, k, icell
-  if (trim(par%grid_type) == 'amr' .or. trim(par%grid_type) == 'car') then
-     icell = leaf_cell(ic)
-     x = cell_cx(icell);  y = cell_cy(icell);  z = cell_cz(icell)
-  else
-     call car_ijk(grid, ic, i, j, k)
-     x = (grid%xface(i)+grid%xface(i+1))*0.5_wp
-     y = (grid%yface(j)+grid%yface(j+1))*0.5_wp
-     z = (grid%zface(k)+grid%zface(k+1))*0.5_wp
-  endif
-  end subroutine cell_center
-
-  !---------------------------------------------------------------
-  !--- sample a uniform random position inside cell ic and set the photon's
-  !--- cell indices (car) or leaf index (amr) accordingly.
-  subroutine cell_random_position(grid, ic, photon)
-  use random, only : rand_number
-  type(grid_type),   intent(in)    :: grid
-  integer,           intent(in)    :: ic
-  type(photon_type), intent(inout) :: photon
-  integer :: i, j, k, icell
+  !=========================================================================
+  ! A point (x, y, z) [code length] uniformly distributed in leaf il, from
+  ! three uniforms u(1:3) in [0,1).  Cube leaf: u(1), u(2), u(3) set x, y,
+  ! z in turn, each as center + (2u - 1) h, the order and arithmetic every
+  ! launch had, so a Mersenne Twister stream and the Sobol dimensions keep
+  ! their meaning.  Spherical clumps map the same three uniforms (radius, polar cosine, azimuth).
+  !=========================================================================
+  pure subroutine leaf_random_position(il, u, x, y, z)
+  integer,       intent(in)  :: il
+  real(kind=wp), intent(in)  :: u(3)
+  real(kind=wp), intent(out) :: x, y, z
   real(kind=wp) :: h
-  if (trim(par%grid_type) == 'amr' .or. trim(par%grid_type) == 'car') then
-     icell = leaf_cell(ic)
-     h = cell_ch(icell)
-     photon%x = cell_cx(icell) + (2.0_wp*rand_number()-1.0_wp)*h
-     photon%y = cell_cy(icell) + (2.0_wp*rand_number()-1.0_wp)*h
-     photon%z = cell_cz(icell) + (2.0_wp*rand_number()-1.0_wp)*h
-     photon%icell_amr = ic
-  else
-     call car_ijk(grid, ic, i, j, k)
-     photon%x = grid%xface(i) + grid%dx*rand_number()
-     photon%y = grid%yface(j) + grid%dy*rand_number()
-     photon%z = grid%zface(k) + grid%dz*rand_number()
-     photon%icell = i;  photon%jcell = j;  photon%kcell = k
-  endif
-  end subroutine cell_random_position
+  real(wp) :: r, mu, transverse, phi
+  if (amr_grid%clump) then
+     r = amr_grid%ch(il)*u(1)**(1.0_wp/3.0_wp)
+     mu = 2.0_wp*u(2) - 1.0_wp
+     transverse = r*sqrt(max(0.0_wp,1.0_wp-mu*mu))
+     phi = twopi*u(3)
+     x = amr_grid%cx(il) + transverse*cos(phi)
+     y = amr_grid%cy(il) + transverse*sin(phi)
+     z = amr_grid%cz(il) + r*mu
+     return
+  end if
+  h = leaf_half(il)
+  x = leaf_cx(il) + (2.0_wp*u(1) - 1.0_wp)*h
+  y = leaf_cy(il) + (2.0_wp*u(2) - 1.0_wp)*h
+  z = leaf_cz(il) + (2.0_wp*u(3) - 1.0_wp)*h
+  end subroutine leaf_random_position
 
-  !---------------------------------------------------------------
-  !--- place a photon at the center of cell ic and set its cell/leaf index
-  !--- (used by the emergent-SED ray tracing, which then walks via the
-  !--- raytrace_to_edge procedure pointer).
-  subroutine cell_center_photon(grid, ic, photon)
-  type(grid_type),   intent(in)    :: grid
-  integer,           intent(in)    :: ic
-  type(photon_type), intent(inout) :: photon
-  integer :: i, j, k
-  call cell_center(grid, ic, photon%x, photon%y, photon%z)
-  if (trim(par%grid_type) == 'amr' .or. trim(par%grid_type) == 'car') then
-     photon%icell_amr = ic
+  !=========================================================================
+  ! Index of the leaf containing the point (x, y, z) [code length]; 0 when
+  ! the point lies outside every leaf.  Cube media: the octree / raster
+  ! locator amr_find_leaf.  Clumps: return the
+  ! sphere containing the point, else 0.  The cube walks of
+  ! raytrace_amr and amr_pole_tau call amr_find_leaf themselves: they are
+  ! cube geometry.
+  !=========================================================================
+  integer function leaf_at_point(x, y, z) result(il)
+  real(kind=wp), intent(in) :: x, y, z
+  if (amr_grid%clump) then
+     il = clump_at_point(x,y,z)
   else
-     call car_ijk(grid, ic, i, j, k)
-     photon%icell = i;  photon%jcell = j;  photon%kcell = k
-  endif
-  end subroutine cell_center_photon
-
-  !---------------------------------------------------------------
-  pure subroutine car_ijk(grid, ic, i, j, k)
-  type(grid_type), intent(in)  :: grid
-  integer,         intent(in)  :: ic
-  integer,         intent(out) :: i, j, k
-  k = (ic-1)/(grid%nx*grid%ny) + 1
-  j = mod((ic-1)/grid%nx, grid%ny) + 1
-  i = mod(ic-1, grid%nx) + 1
-  end subroutine car_ijk
+     il = amr_find_leaf(x, y, z)
+  end if
+  end function leaf_at_point
 
 end module cellinfo_mod

@@ -47,16 +47,17 @@ private :: c_expm1, c_log1p
 ! speed of light in km/s
   real(kind=wp), parameter :: speedc  = 2.99792458e5_wp
 
-! h_planck = Planck's constant in m^2 kg/s
+! h_planck = Planck's constant in m^2 kg/s (exact, SI 2019)
 ! massH    = Hydrogen mass in kg
-  real(kind=wp), parameter :: h_planck = 6.62607004e-34_wp
+  real(kind=wp), parameter :: h_planck = 6.62607015e-34_wp
   real(kind=wp), parameter :: massH    = 1.6737236e-27_wp
   real(kind=wp), parameter :: g0       = h_planck/massH
 
-! distances
-  real(kind=wp), parameter :: pc2cm  = 3.0856776e18_wp
+! distances: au exact by IAU 2012 Resolution B2; pc = (648000/pi) au by
+! IAU 2015 Resolution B2
+  real(kind=wp), parameter :: au2cm  = 1.495978707e13_wp
+  real(kind=wp), parameter :: pc2cm  = 3.0856775814913673e18_wp
   real(kind=wp), parameter :: kpc2cm = pc2cm * 1e3_wp
-  real(kind=wp), parameter :: au2cm  = 1.4960e13_wp
   real(kind=wp), parameter :: ang2m  = 1.0e-10_wp
   real(kind=wp), parameter :: ang2km = 1.0e-13_wp
   real(kind=wp), parameter :: um2m   = 1.0e-6_wp
@@ -66,7 +67,12 @@ private :: c_expm1, c_log1p
   real(kind=wp), parameter :: h_planck_cgs = 6.62607015e-27_wp   ! erg s
   real(kind=wp), parameter :: clight_cgs   = 2.99792458e10_wp    ! cm/s
   real(kind=wp), parameter :: ev2erg       = 1.602176634e-12_wp  ! erg/eV
-  real(kind=wp), parameter :: hc_evAng     = 12398.42_wp         ! eV*Angstrom (h*c)
+  !--- h c from the exact SI 2019 values of h, c and e:
+  !--- 1.239841984332e-4 eV cm = 1.239841984332 eV um = 12398.41984332 eV Angstrom
+  real(kind=wp), parameter :: hc_ergcm     = h_planck_cgs*clight_cgs ! erg cm
+  real(kind=wp), parameter :: hc_eVcm      = hc_ergcm/ev2erg     ! eV cm
+  real(kind=wp), parameter :: hc_eVum      = 1.0e4_wp*hc_eVcm    ! eV um
+  real(kind=wp), parameter :: hc_evAng     = 1.0e8_wp*hc_eVcm    ! eV Angstrom
   real(kind=wp), parameter :: kboltz_cgs   = 1.380649e-16_wp     ! erg/K
   real(kind=wp), parameter :: me_cgs       = 9.1093837015e-28_wp ! g, electron mass
   real(kind=wp), parameter :: eth_HI       = 13.598_wp           ! eV, H I ionization threshold
@@ -134,7 +140,7 @@ private :: c_expm1, c_log1p
      real(kind=wp) :: nx,ny,nz
      real(kind=wp) :: mx,my,mz
      integer       :: icell,jcell,kcell
-     integer       :: icell_amr   = 0    ! current leaf index (0 = unknown/outside; amr grid only)
+     integer       :: icell_amr   = 0    ! current leaf index (0 = unknown/outside; in a clump medium 0 = between clumps)
      integer       :: nscatt
      real(kind=wp) :: wgt
      logical       :: inside
@@ -450,9 +456,9 @@ private :: c_expm1, c_log1p
      character(len=PATH_LEN) :: kext_file       = ''
      character(len=PATH_LEN) :: source_spectrum = ''
      real(kind=wp)      :: tstar           = -999.0_wp
-     !--- mean-intensity tally J_lambda(x,y,z) in each cell (Lucy 1999
-     !--- pathlength estimator); writes '<base>_jlam.<ext>'.  Requires
-     !--- use_sed and the plain Cartesian grid.
+     !--- MoCafe's switch of its J_lambda(cell) tally (<base>_jlam.<ext>).
+     !--- MoCHII has no such tally; the key is kept so a MoCafe input parses,
+     !--- and setup_mod::refuse_unused_mocafe_items refuses it when set.
      logical            :: save_jlam       = .false.
      !--- dust thermal emission via the SEDust library (Mode 1, Lucy
      !--- 1999; non-iterative first version).  Requires use_sed + save_jlam.
@@ -616,8 +622,8 @@ private :: c_expm1, c_log1p
      logical            :: use_mrw       = .false.
      real(kind=wp)      :: mrw_gamma     = 2.0_wp
      !--- grid-type selector: 'car' = single-level Cartesian with the DDA walk
-     !--- (default), 'amr' = octree.  read_input maps 'uniform' onto 'car' and
-     !--- rejects anything else.
+     !--- (default), 'amr' = octree, 'clump' = spherical zones in vacuum.
+     !--- read_input accepts 'uniform' as an alias for 'car'.
      character(len=8) :: grid_type        = 'car'
      logical          :: use_amr_grid     = .false.
      !--- AMR octree grid.  Leaf data are read from a generic AMR
@@ -625,7 +631,8 @@ private :: c_expm1, c_log1p
      !--- amr_type='ramses' is rejected (convert to 'generic' first).  The
      !--- dust opacity of each leaf follows dust_density_law: 'global_dgr'
      !--- (nH*cext_dust*DGR), 'from_file' (ndust column), or 'laursen09'
-     !--- ((Z/Z_ref)*(nHI+f_ion*nHII), requires an xHI column).
+     !--- ((Z/Z_ref)*(nHI+f_ion*nHII)). Cube leaf files supply xHI. Clumps use
+     !--- the input XHI column when present and xHI_init otherwise.
      character(len=32)  :: amr_type   = 'generic'
      character(len=PATH_LEN) :: amr_file   = ''
      character(len=32)  :: dust_density_law = 'global_dgr'
@@ -633,6 +640,42 @@ private :: c_expm1, c_log1p
      real(kind=wp)      :: Z_global   = 0.0134_wp
      real(kind=wp)      :: Z_ref      = 0.0134_wp
      real(kind=wp)      :: f_ion_dust = 0.01_wp
+     ! Base sphere radius (code length), required for generation.
+     real(wp) :: clump_radius = -1
+     ! Base hydrogen density inside a sphere (cm^-3), required for generation.
+     real(wp) :: clump_nH = -1
+     ! Target shell volume fraction, used after explicit count and before covering factor.
+     real(wp) :: clump_f_vol = -1
+     ! Target mean intersections on a radial ray, used when count and volume fraction are unset.
+     real(wp) :: clump_f_cov = -1
+     ! Radius law exponent, factor proportional to distance^(-alpha) outside the central core.
+     real(wp) :: clump_radius_alpha = 0
+     ! Radius law scale in code length. A nonpositive value selects rmax.
+     real(wp) :: clump_radius_r0 = -1
+     ! Hydrogen density law exponent, factor proportional to distance^(-alpha) outside the core.
+     real(wp) :: clump_density_alpha = 0
+     ! Hydrogen density scale in code length. A nonpositive value selects rmax.
+     real(wp) :: clump_density_r0 = -1
+     ! Number density law exponent, factor proportional to distance^(-alpha) outside the core.
+     real(wp) :: clump_number_alpha = 0
+     ! Number density scale in code length. A nonpositive value selects rmax.
+     real(wp) :: clump_number_r0 = -1
+     ! Positive explicit population count takes precedence over both fraction targets.
+     integer :: clump_N_clumps = -1
+     ! Seed of the placement stream, independent of packet seed iseed.
+     integer :: clump_seed = 12345
+     ! Radial law for sphere radius: constant, powerlaw, gaussian, exponential or file.
+     character(len=20) :: clump_radius_profile = 'constant'
+     ! Radial law for hydrogen density, with the same choices as clump_radius_profile.
+     character(len=20) :: clump_density_profile = 'constant'
+     ! Radial law for number density of centers, with the same five choices.
+     character(len=20) :: clump_number_profile = 'constant'
+     ! ASCII columns: distance, radius factor, density factor, unused temperature, number factor.
+     character(len=PATH_LEN) :: clump_profile_file = ''
+     ! FITS/HDF5 columns X,Y,Z,R_CLUMP,NH, optional XHI,TE,NDUST. Empty selects generation.
+     character(len=PATH_LEN) :: clump_input_file = ''
+     ! Write the realized population in the selected output format.
+     logical :: save_clump_info = .false.
      real(kind=wp) :: cone_opening    = 0.0_wp
      !--- output-related parameters
      logical       :: save_direc0   = .false.

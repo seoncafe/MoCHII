@@ -59,7 +59,9 @@ point where the ionizing photons are absorbed (\S\ref{sec:reemission},
 2026-11-13) reproduces the default Str\"omgren radius to $-0.039\%$ at level 5
 and $+0.001\%$ at level 6, $L({\rm H}\beta)$ of the Lexington benchmarks to
 $-0.04\%$ and $-0.004\%$ (HII20 not converged in the new mode), and moves the neutral-edge [O\,\textsc{i}] and
-[N\,\textsc{i}] lines by 2--6\%.
+[N\,\textsc{i}] lines by 2--6\%.  A clump medium (\S\ref{sec:clump}) holds
+the gas, dust and radiation-field state in non-overlapping spherical clumps
+in vacuum, each one uniform zone.
 \end{abstract}
 
 \begin{sloppypar}
@@ -3501,7 +3503,7 @@ runs do not change.
 
 \begin{figure}[ht]
 \centering
-\includegraphics[width=0.95\textwidth]{../results/heii_on_the_spot/heii_ots_profiles.pdf}
+\includegraphics[width=0.95\textwidth]{figures/heii_ots_profiles.pdf}
 \caption{Spherically averaged $T_e$, $x({\rm H^0})$, $x({\rm He^+})$ and
 $x({\rm He^{2+}})$ of the three runs of Section~\ref{sec:ots-heii}
 (\code{results/heii\_on\_the\_spot/plot\_profiles.py}).}
@@ -3896,9 +3898,11 @@ few-percent difference has the leverage to matter, which is consistent with
 the radial signature below and with the metal-opacity mechanism of
 \S\ref{sec:metalop}.  The budget also closes geometrically: with the leaf
 volume computed correctly the summed gas volume matches the geometric shell
-$0.972$--$4.729$~pc to $0.25\%$.  (\code{LeafSize} in the output is the leaf
-\emph{full} width, and the residual analysis script had used
-$(2\,\mathrm{size})^3$, eight times the cell volume.  Because it enters only
+$0.972$--$4.729$~pc to $0.25\%$.  (\code{LeafSize} in the output is the
+\emph{full} width of a leaf, the edge of a cube leaf, whose volume is
+$\mathrm{size}^3$; in a clump medium it is the clump diameter and the volume
+$(\pi/6)\,\mathrm{size}^3$, \S\ref{sec:clump-output}.  The residual
+analysis script had used $(2\,\mathrm{size})^3$, eight times the cell volume.  Because it enters only
 as a relative weight within a shell, every front position reported from it is
 unaffected and re-running after the fix reproduces all of them identically;
 the expression was nevertheless wrong and is now $\mathrm{size}^3$.  The
@@ -4970,7 +4974,9 @@ the ray is stepped:
 \end{itemize}
 
 Everything downstream is untouched (the gas modules only consume
-leaf-indexed arrays) and \code{refine\_front} is octree-only.
+leaf-indexed arrays) and \code{refine\_front} is octree-only.  The third
+medium, \code{par\%grid\_type = 'clump'}, holds the state in spherical clumps
+instead of cubes (\S\ref{sec:clump}).
 
 \subsection{Plane-parallel slab illumination}
 \label{sec:slab}
@@ -5506,6 +5512,499 @@ two-photon term of the fifth channel, \code{par\%heii\_diffuse}
 (Section~\ref{sec:heiicascade}).  It is not transported alone: it is one of
 three paths a He\,\textsc{iii} case-B recombination takes, and the smallest
 of the three that matters.
+
+%==========================================================================
+\section{Clump medium}
+\label{sec:clump}
+\begin{sloppypar}\noindent
+\code{par\%grid\_type = 'clump'} is the third medium beside \code{'car'} and
+\code{'amr'}: a sphere of radius $r_{\max}$ (\code{par\%rmax}, code length)
+about the origin that holds $N$ non-overlapping spherical clumps, with
+vacuum between them.  The geometry (the population, its placement, the
+search structure and the alternation of clump chords and interclump flights
+along a ray) follows the clump medium of the MoCafe v2.00 dust code, from
+which \code{clump\_population\_mod}, \code{clump\_mod} and
+\code{raytrace\_clump\_mod} were adapted (their file headers name the
+origin).  A MoCafe clump carries one gray dust opacity; a MoCHII clump
+carries the whole state a leaf of the cube media carries.
+\end{sloppypar}
+
+\subsection{Model and assumptions}
+\label{sec:clump-model}
+\begin{itemize}
+\item \emph{One uniform zone for each clump.}  Clump $i$ (center
+  $\mathbf{c}_i$, radius $r_i$, $i = 1\dots N$) is leaf $i$:
+  $n_{\rm leaf} = N$, and every state, rate, tally and emission array is
+  indexed by it as for a leaf.  It holds $n_{\rm H}$, $n_e$, $T_e$, the H
+  and He fractions, the metal stage fractions, the reference dust
+  extinction $\rho\kappa_i$ and $T_{\rm d}$, the path tallies of the
+  radiation field, the rates, the cooling and the emissivities.  Nothing
+  varies inside a clump; the ionization, thermal and grain solvers and the
+  writers run over the leaf index and are the same code as for the cube
+  media.
+\item \emph{Vacuum between clumps:} no opacity, no emission, no tally.
+\item \emph{Global abundances.}  The elemental abundances
+  (\code{par\%abund\_*}) and the metallicity \code{Z\_global} of the dust
+  laws are single scalars for the whole domain; a metallicity column in a
+  clump table is refused.
+\item \emph{Shape functions.}  Everything that depends on the shape of a
+  leaf goes through \code{cellinfo\_mod}: the volume
+  $V_i = \tfrac{4\pi}{3}r_i^3$ (\code{leaf\_volume}; a cube leaf has
+  $(2h)^3$), the characteristic length $2r_i$ (\code{leaf\_extent}, used by
+  the \code{LeafSize} output and by the two optical-depth tests that take
+  the edge of a cube leaf: the He\,\textsc{i} 584~\AA\ trapping length and
+  the He\,\textsc{ii} on-the-spot thin-gas flag), a point uniform in the
+  sphere (\code{leaf\_random\_position}) and the clump containing a point,
+  or 0 (\code{leaf\_at\_point}).  The physical volume is
+  $V_i\,d_{\rm cm}^3$ with $d_{\rm cm}$ = \code{par\%distance2cm}.
+\end{itemize}
+Every clump lies wholly inside the shell,
+$|\mathbf{c}_i| + r_i \le r_{\max}$ and, with $r_{\min} > 0$,
+$|\mathbf{c}_i| - r_i \ge r_{\min}$, and no two clumps overlap,
+$|\mathbf{c}_i - \mathbf{c}_j| \ge (r_i + r_j)(1 - 10^{-12})$ (clumps that
+touch are accepted).
+
+\subsection{The population}
+\label{sec:clump-population}
+A population is either generated (\code{clump\_population\_mod}) or read
+from a table (\code{par\%clump\_input\_file}, columns \code{X}, \code{Y},
+\code{Z}, \code{R\_CLUMP} in code length, \code{NH} in cm$^{-3}$, and
+optionally \code{XHI}, \code{TE} [K], \code{NDUST}).  Both are built on MPI
+rank 0, checked (containment, overlap, finite values,
+$r_i > 0$, $n_{\rm H} \ge 0$, $0 \le x_{\rm HI} \le 1$, $T_e > 0$,
+$n_{\rm dust} \ge 0$) and broadcast.
+
+\paragraph{Radial laws.}  A generated clump at center distance $d$ has
+radius $r_c(d) = r_c^0\,g_r(d)$ and density
+$n_{\rm H}(d) = n_{\rm H}^0\,g_n(d)$ (\code{clump\_radius},
+\code{clump\_nH}), and the number density of centers is proportional to
+$g_N(d)$.  Each $g$ is one of
+\begin{equation}
+  g(d) = 1,\quad
+  \left(\frac{\max(d, 0.05\,r_0)}{r_0}\right)^{-\alpha},\quad
+  e^{-(d/r_0)^2},\quad
+  e^{-d/r_0},
+  \label{eq:clump-laws}
+\end{equation}
+(\code{'constant'}, \code{'powerlaw'}, \code{'gaussian'},
+\code{'exponential'}), with its own $\alpha$ and $r_0$
+(\code{clump\_<x>\_alpha}, \code{clump\_<x>\_r0}; $r_0 \le 0$ takes
+$r_{\max}$), or \code{'file'}, linear interpolation in a five-column table
+(distance, radius factor, density factor, an unused column, number factor),
+held at the end values outside it.  The radius factor must be positive
+everywhere.  No other quantity varies from clump to clump in a generated
+population; arbitrary variation comes through a table.
+
+\paragraph{Count.}  \code{clump\_N\_clumps} $> 0$ gives $N$ directly; else
+a volume filling factor $f_{\rm vol}$ (\code{clump\_f\_vol}) or, third, a
+covering statistic $f_{\rm cov}$ (\code{clump\_f\_cov}) sets it,
+\begin{equation}
+  N = f_{\rm vol}\,(r_{\max}^3 - r_{\min}^3)\,
+      \frac{\int g_N\,d^2\,{\rm d}d}{\int g_N\,r_c^3\,d^2\,{\rm d}d},
+  \qquad
+  N = 4 f_{\rm cov}\,
+      \frac{\int g_N\,d^2\,{\rm d}d}{\int g_N\,r_c^2\,{\rm d}d},
+  \label{eq:clump-count}
+\end{equation}
+rounded to the nearest integer (at least 1); the integrals run over
+$[r_{\min}, r_{\max}]$ (composite Simpson rule, 16384 intervals).  The first
+sets the expected clump volume $N\langle\tfrac{4\pi}{3}r_c^3\rangle$ to
+$f_{\rm vol}$ times the shell volume.  The second sets the expected number
+of clumps whose projected disk covers a radial line from the center: with
+the center density $\nu(d) = N g_N/(4\pi\!\int\! g_N d^2\,{\rm d}d)$, a
+radial line meets $\int \nu\,\pi r_c^2\,{\rm d}d$ clumps.  Neither integral
+knows the containment, the overlap rejection or a cone, so the realized
+values differ; \code{F\_VOL} and \code{F\_AREA} (\S\ref{sec:clump-output})
+give them.  With a cone the count is still computed for the whole shell
+and the clumps are then placed inside the cone only, and \code{F\_VOL} and
+\code{F\_AREA} are still referred to the whole shell; the clumps inside the
+cone are therefore denser than the targets read as shell averages suggest.
+This is the convention of MoCafe v2.00 as well.
+
+\paragraph{Placement.}  Random sequential addition without overlap.  A
+trial draws $d = [r_{\min}^3 + u\,(r_{\max}^3 - r_{\min}^3)]^{1/3}$
+(uniform in the shell volume) and accepts it with probability
+$g_N(d)/\max g_N$ (the maximum over $d = 0$, $r_{\max}$ and the table
+knots, which bounds the monotone analytic laws and the piecewise linear
+table); it rejects a clump that crosses $r_{\max}$ or $r_{\min}$, draws a
+direction uniform on the sphere, rejects a clump that leaves the cone
+(below), and rejects an overlap with any clump already placed (a hash grid
+of cell width $\ge 2\max r_c$, so 27 cells are searched).  After 5\,000\,000
+consecutive rejected trials the run stops with the requested and the
+reached count.  With \code{cone\_opening} $\theta_c$ in $(0^\circ,
+90^\circ)$ the direction is uniform in solid angle inside the two cones of
+half-opening $\theta_c$ about $\pm z$, and the whole clump must lie inside:
+$d\,\sin(\theta_c - \theta) \ge r_c$ with $\theta$ the angle from the
+nearer pole; 0 or $90^\circ$ places no cone.  The trials use their own
+xoshiro256** stream, seeded by SplitMix64 from \code{clump\_seed}, on rank
+0 only, so the population does not depend on \code{iseed}, on the packet
+sequence or on the number of MPI tasks.
+
+How dense a population can be placed was measured with equal radii
+$r_c = 0.05\,r_{\max}$, $r_{\min} = 0$ (2026-12-04, one task): the targets
+$f_{\rm vol} = 0.25$, 0.30 and 0.33 were placed (2000, 2400 and 2640
+clumps), and $f_{\rm vol} = 0.36$ (2880 clumps) stopped at 2830 clumps,
+$f_{\rm vol} = 0.354$, after 12~s.
+
+\subsection{Transport}
+\label{sec:clump-transport}
+The three ionizing-band walks (the edge walk of Eq.~(\ref{eq:edgewalk}), the
+walk to a sampled optical depth and the optical-depth walk of the peel-off)
+hand a clump medium to \code{raytrace\_clump\_mod} before any cube lookup;
+\code{transport\_ion\_packet} (forced first interaction, albedo weighting,
+Henyey--Greenstein scattering, Russian roulette, re-emission at the
+absorption point) is unchanged.
+
+\paragraph{Holder and segments.}  The packet holder
+(\code{photon\%icell\_amr}) is the clump containing the packet, a point on
+its surface included, or 0 between clumps.  Membership of the domain is a
+separate test: the walk continues while the forward distance to the sphere
+$r = r_{\max}$ is positive, that is for $r < r_{\max}$, or $r = r_{\max}$
+with an inward direction.  A ray $\mathbf{p}_0 + t\,\hat{\mathbf{k}}$ is
+followed by segments: inside clump $i$ the forward chord to its surface;
+between clumps the vacuum flight to the next entry point, found on a
+uniform search grid ($n_g^3$ cubic cells over the box
+$\pm(r_{\max} + \max r_i)$, $n_g = \min[512, \max(32, \lfloor N^{1/3}\rfloor
++ 1)]$, with the list of clumps whose bounding box touches each cell) along
+which the ray is stepped cell by cell until the nearest entry is known.
+The clump just left is skipped in the next search, and a clump containing
+the search point, or one entered from its surface, enters at distance zero.
+Leaving the sphere ends the flight as escaped, also for a ray that meets
+no clump.
+
+\paragraph{Estimator.}  In a chord of length $t$ through clump $i$ with
+$\kappa = \kappa_i(E)$ of Eq.~(\ref{eq:packet-opacity}) the edge walk adds
+Eq.~(\ref{eq:edgewalk}),
+\begin{equation}
+  w\,L_{\rm pkt}\,e^{-\tau_{\rm in}}\,\frac{1 - e^{-\kappa t}}{\kappa}
+  \quad (\kappa t > 0), \qquad
+  w\,L_{\rm pkt}\,e^{-\tau_{\rm in}}\,t \quad (\kappa t = 0),
+  \label{eq:clump-chord}
+\end{equation}
+to the path tally of clump $i$ (a transparent clump still receives its
+field), and stops scoring at $\tau = 745.2$, where $e^{-\tau}$ underflows.
+The rates are Eq.~(\ref{eq:rates}) with $V = V_i\,d_{\rm cm}^3$, the sphere
+volume; nothing else in the estimator depends on the medium.  After an
+interaction, the flights score their segments with the plain path length,
+and the event point $d = (\tau_{\rm target} - \tau)/\kappa$ always lies
+inside a clump.
+
+\paragraph{Launch positions.}  A point source takes as holder the clump
+that contains it, or 0 between clumps; a source outside $r_{\max}$ is
+refused.  The diffuse-field packets and the dust infrared packets of clump
+$i$ start at a point uniform in the sphere, mapped from the same three
+uniforms a cube launch uses,
+$r = r_i u_1^{1/3}$, $\cos\theta = 2u_2 - 1$, $\phi = 2\pi u_3$, so the
+Sobol dimensions of the diffuse launch keep their meaning.  An external
+field enters through the bounding sphere (\code{ext\_geometry = 'sph'};
+\code{'rec'} is refused): the packet starts exactly on $r = r_{\max}$ with
+holder 0, and the inward shift of $10^{-6}$ of the box that the cube media
+apply is not made, because it could carry the packet past a small clump
+tangent to the boundary and changes the impact parameter of an oblique ray.
+The entering ionizing-band power is $\pi J\,4\pi r_{\max}^2$ (code length
+in cm).  The Cartesian box $[-r_{\max}, r_{\max}]^3$ remains the frame of
+the observer and the image, with zero opacity.
+
+\paragraph{Accuracy of the sphere intersection.}  Every intersection of a
+flight is computed on the ray from its fixed start point (the distance
+already travelled is subtracted from the roots), so the moved point adds no
+rounding, and a chord comes from one root evaluation, $2\sqrt{D}/a$, not
+from the difference of two distances.  With $\mathbf{r} = \mathbf{p}_0 -
+\mathbf{c}$, $a = \hat{\mathbf{k}}\cdot\hat{\mathbf{k}}$,
+$b = \mathbf{r}\cdot\hat{\mathbf{k}}$ and $c = |\mathbf{r}|^2 - R^2$, the
+quarter discriminant is formed as $D = b^2 - ac$ near a surface
+($|c| \ll R^2$) and as $D = aR^2 - |\mathbf{r}\times\hat{\mathbf{k}}|^2$
+far from a small sphere ($|\mathbf{r}| \gg R$), whichever has the smaller
+rounding bound (\code{clump\_mod::sphere\_roots}).  When the binary64
+bounds do not guarantee a relative chord error below $10^{-11}$, the
+residual $c$ is recomputed in real128 from the original operands (within
+about $2{\times}10^{-4}R$ of a surface), and if the bounds still fail
+(near tangency, or a sphere smaller than about $4{\times}10^{-4}$ of its
+distance) the roots are computed wholly in real128.  The run prints the
+shares (\code{CLUMP: sphere intersections ...}).  A walk that exceeds
+$4N + 64$ segments (a ray crosses each clump at most once) ends as a lost
+flight and is reported; an optical-depth walk stopped there is incomplete,
+and the peel-off drops and counts that contribution (in every medium).
+
+\subsection{Dust}
+\label{sec:clump-dust}
+The reference extinction $\rho\kappa_i$ (per code length at
+$\lambda_{\rm ref}$) of clump $i$ is set by \code{par\%dust\_density\_law}
+as for a leaf (\code{grid\_mod\_amr}, \code{gas\_opacity\_mod}), with
+$s = Z_{\rm global}/Z_{\rm ref}$, $c = C_{\rm ext}\,d_{\rm cm}$
+(\code{cext\_dust}) and $\mathcal{N}$ the normalization factor below:
+\begin{align}
+  \code{'none'}:&\quad \rho\kappa_i = 0, \nonumber\\
+  \code{'global\_dgr'}:&\quad \rho\kappa_i = n_{\rm H}\,c\,{\rm DGR}\,\mathcal{N},
+     \nonumber\\
+  \code{'from\_file'}:&\quad \rho\kappa_i = n_{\rm dust}\,c\,\mathcal{N},
+     \nonumber\\
+  \code{'laursen09'}:&\quad \rho\kappa_i = s\,n_{\rm H}\,[x + f_{\rm ion}(1 - x)]\,c\,\mathcal{N},
+     \label{eq:clump-dust}\\
+  \code{'laursen09\_live'}:&\quad \rho\kappa_i = s\,n_{\rm H}
+     \big[(1 - f_{\rm PAH})(\xHI + f_{\rm ion}\,x_{\rm HII})
+     + f_{\rm PAH}(\xHI + f_{\rm ion,PAH}\,x_{\rm HII})\big]\,c\,{\rm DGR}\,\mathcal{N},
+     \nonumber
+\end{align}
+with $f_{\rm ion}$ = \code{f\_ion\_dust}, $f_{\rm PAH}$ = \code{f\_pah},
+$f_{\rm ion,PAH}$ = \code{f\_ion\_pah}.  \code{'from\_file'} needs the
+\code{NDUST} column of a table (a generated population is refused).
+\code{'laursen09'} is evaluated once, at setup, on the input start state:
+$x$ is the \code{XHI} column or, without one, \code{xHI\_init} (the cube
+media require an \code{xHI} column of the leaf file instead).
+\code{'laursen09\_live'} is evaluated at setup on the same start state and
+again in every iteration on the current $\xHI$, $x_{\rm HII}$ of the clump.
+The hydrogen weighting of both laws is the model of Laursen,
+Sommer-Larsen \& Andersen (2009, ApJ 704, 1640, Eq.~5),
+\begin{equation}
+  n_{\rm d} = (n_{\rm HI} + f_{\rm ion}\,n_{\rm HII})\,
+  \frac{\sum_i Z_i}{\sum_i Z_{i,0}},
+  \label{eq:laursen09}
+\end{equation}
+with $Z_i$ the metallicity of element $i$ and $Z_{i,0}$ that of the galaxy
+whose extinction curve is applied; MoCHII takes the ratio of the two sums as
+the one global ratio $s = Z_{\rm global}/Z_{\rm ref}$, and the paper's
+adopted $f_{\rm ion} = 0.01$ is the default of \code{f\_ion\_dust}.  The
+factor DGR and the PAH split ($f_{\rm PAH}$, $f_{\rm ion,PAH}$) of
+\code{'laursen09\_live'} are MoCHII's own, not part of the paper's
+expression.  As coded, \code{'laursen09'} carries no factor DGR while
+\code{'global\_dgr'} and \code{'laursen09\_live'} do: before normalization
+(no positive \code{taumax} or \code{tauhomo}, $\mathcal{N} = 1$), for neutral
+gas at $Z_{\rm global} = Z_{\rm ref}$, \code{'laursen09'} gives $1/{\rm DGR}$
+times the extinction of \code{'global\_dgr'} (100 with the default
+DGR $= 0.01$), in every medium.  With a positive target the factor
+$\mathcal{N}$ is solved for the law in use, so two opacity fields that are
+proportional to each other (as these two are for neutral gas) end at the same
+extinction under the same target.
+
+\paragraph{Normalization to a system optical depth.}  One factor
+$\mathcal{N}$ is solved on rank 0 from the start state, stored and
+reapplied in every live refresh.  The two targets mean in a clump medium:
+\begin{itemize}
+\item \code{taumax}: the depth of the pole ray from the center along $+z$
+  to $r_{\max}$, $\tau_{\rm pole} = \sum_i \rho\kappa_i\,\ell_i$ with
+  $\ell_i$ the chord of that ray through clump $i$ (the cube media start
+  the ray with a small transverse offset and go to the box face).  A
+  positive target whose pole ray meets no dusty clump is refused, with a
+  message that points to \code{tauhomo}.
+\item \code{tauhomo}: the radial depth of the homogenized shell,
+  \begin{equation}
+    \tau_{\rm shell} = \frac{\sum_i \rho\kappa_i V_i}{V_{\rm shell}}\,
+    (r_{\max} - r_{\min})
+    = \frac{\sum_i \rho\kappa_i\,r_i^3}{r_{\max}^2 + r_{\max}r_{\min}
+      + r_{\min}^2}.
+    \label{eq:clump-tauhomo}
+  \end{equation}
+  This is a different quantity from the cube \code{tauhomo}, the opacity
+  averaged over the dusty volume only times the half box.  A positive
+  target with zero total opacity is refused.
+\end{itemize}
+\code{taumax} takes precedence when both are set.  After the
+normalization both realized depths are printed (\code{Clump derived:
+taumax (pole)}, \code{tauhomo (shell)}).  On a restart the grid and its dust
+are built before the saved state is read, so the static \code{'laursen09'}
+dust and $\mathcal{N}$ always belong to the input start state; the live law
+then follows the restored state with the same $\mathcal{N}$.
+
+The grain heating is the path tally of the clump with its volume;
+$T_{\rm d}$, the grain photoelectric heating, the gas--grain exchange, the
+SEDust emission and the infrared transport (\S\ref{sec:dust},
+\S\ref{sec:sedust}) then run for a clump as for a leaf, the infrared
+packets starting uniformly inside the emitting clump.
+
+\subsection{Convergence and restart}
+\label{sec:clump-restart}
+The stopping tests of the gas iteration are those of the cube media:
+\code{conv\_crit = 'cell'} takes the worst clump, \code{'cell\_fraction'}
+the share of clumps, and \code{'vol'} weights by $V_i$.
+\code{refine\_front} needs the octree and is refused.
+
+A rates file carries \code{GRIDTYPE}; a file without it (written before
+this keyword existed) is a cube file.  A clump run with a cube file, or a
+cube run with a clump file, is refused.  A clump state is matched by clump
+index after checking the count and, for every clump, the center and radius
+in physical units (code length times the \code{DIST\_CM} of the file and of
+the run) to within $10^{-10} r_{\max}\,d_{\rm cm}$; a reordered or
+different population is refused.  A restart therefore needs the same
+population: the same table, or the same generation keys with the same
+\code{clump\_seed}.  What is restored, and with which rules, is what the
+cube restart restores (\code{previous\_state\_mod}); $n_{\rm H}$ comes from
+the current input, and \code{Tau\_LyEdge} is not read.
+
+\subsection{Outputs}
+\label{sec:clump-output}
+All leaf datasets are written over the clump index with their usual names;
+\code{LeafXYZ} holds the centers and \code{LeafSize} the diameter $2r_i$
+(code length), so $V_i = (\pi/6)(\code{LeafSize}\cdot d_{\rm cm})^3$; the
+\code{LeafSize} keyword comment states the shape of the file's own medium
+(cube: $V = (\code{size}\cdot d_{\rm cm})^3$).  The keyword \code{GRIDTYPE}
+(\code{car}, \code{amr} or \code{clump}) and \code{DIST\_CM} are written in
+the rates, emissivity, dust-emissivity and He\,\textsc{i} 2$^3$S files of
+every medium; a clump file adds \code{N\_CLUMPS}, \code{SPHERE\_R}
+($r_{\max}$), \code{RMIN}, and
+\begin{equation}
+  \code{F\_VOL} = \frac{\sum_i r_i^3}{r_{\max}^3 - r_{\min}^3},
+  \qquad
+  \code{F\_AREA} = \frac34\,
+    \frac{\sum_i r_i^2}{r_{\max}^2 + r_{\max}r_{\min} + r_{\min}^2},
+  \label{eq:clump-factors}
+\end{equation}
+both evaluated in units of $r_{\max}$ with the shell thickness formed
+directly, so a thin shell keeps its volume to rounding.
+
+\paragraph{What \code{F\_AREA} is.}  It is a projected-area statistic.  For
+clumps whose centers are spread uniformly in the shell, the expected number
+of clumps on a radial line of sight is
+$\nu\,\sum\pi r_i^2\,(r_{\max} - r_{\min})/N$ with
+$\nu = N/V_{\rm shell}$, which is Eq.~(\ref{eq:clump-factors}); this is the
+quantity \code{clump\_f\_cov} sets for constant laws.  A finite sample
+realizes instead the average over directions of the number of clumps a
+radial line meets, $\sum_i \Omega_i/4\pi$ with $\Omega_i$ the solid angle
+of clump $i$ seen from the center, which depends on the actual center
+distances and is not in \code{F\_AREA}.  With a radial number law the
+requested \code{clump\_f\_cov} is normalized by the radial integral of
+Eq.~(\ref{eq:clump-count}), and the realized number of interceptions again
+depends on the clump distances.  \code{F\_AREA} is never the covered
+fraction of the sky: where projections overlap a direction is counted once
+for each clump on it, and \code{F\_AREA} can exceed 1.
+
+\paragraph{What \code{Tau\_LyEdge} is.}  The rates file (and its iterate
+checkpoint) of a clump run carries the dataset
+\begin{equation}
+  \code{Tau\_LyEdge}_i = 2r_i\,d_{\rm cm}\,n_{\rm H}\,\xHI\,
+  \sigma_{\rm HI}(13.598~{\rm eV})
+  \label{eq:clump-taulyedge}
+\end{equation}
+on the written state, the H\,\textsc{i} photoionization depth along a
+diameter at the Lyman edge ($\sigma_{\rm HI}$ the hydrogenic cross section
+of \S\ref{sec:photo}).  It measures neutral hydrogen at one energy only.
+In a clump that is illuminated, $\code{Tau\_LyEdge} \gg 1$ indicates that
+the H-ionizing field may be absorbed within part of the clump, so that a
+resolved clump could have an ionized skin and a neutral core which the
+single-zone state averages.  The photons the clump absorbs are still
+counted in its rates and balanced by its recombinations, so the photon
+budget is conserved, but its one temperature and one set of ion fractions
+can then give inaccurate line emission.  A large value alone does not
+establish such a skin: a neutral clump in the shadow of others, which
+receives little ionizing radiation, also has a large value.  Nor does a
+small value alone establish that one uniform zone is adequate.  That needs
+the clump to be optically thin, across its diameter, to everything that
+shapes the field inside it at the energies that matter (H$^0$ at and above
+13.6~eV, He$^0$ and He$^+$ above their edges at 24.6 and 54.4~eV, and the
+dust), and the field that reaches it to vary little across it: near an
+embedded or nearby source, where the clump radius is not small compared with
+its distance from the source, the $1/d^2$ variation across the clump is
+not resolved either.
+
+\paragraph{The population table.}  \code{save\_clump\_info} writes
+\code{<base>\_clumps.h5} (or \code{.fits.gz}) with the columns of the input
+table in binary64 and the keywords above, \code{DISTUNIT} and
+\code{DIST\_CM}; \code{clump\_input\_file} reads it back unchanged.
+
+\subsection{Limits}
+\label{sec:clump-limits}
+\begin{enumerate}
+\item One zone for each clump; see \code{Tau\_LyEdge} above for the
+  conditions under which that holds.  Structure inside a clump needs a cube
+  medium.
+\item The interclump medium is vacuum.
+\item Clumps do not overlap; random sequential addition stops at high
+  filling factors (\S\ref{sec:clump-population}: $f_{\rm vol} = 0.33$
+  placed and 0.354 reached for $r_c = 0.05\,r_{\max}$).
+\item Static: no velocities, no clump motion or evolution.
+\item The Monte Carlo error of a clump falls with the number of packet rays
+  that cross it, about $N_{\rm pkt}\,r_i^2/(4d_i^2)$ direct rays from a
+  central source; a population of many small distant clumps needs
+  correspondingly more packets.
+\item The domain is a sphere: no periodic or symmetric boundaries, no slab
+  illumination, no \code{refine\_front}.
+\item In a generated population only $r_c$, $n_{\rm H}$ and the number
+  density vary, and only with radius; any other variation between clumps
+  comes from a table.
+\end{enumerate}
+
+\subsection{Measured checks of the implementation}
+\label{sec:clump-checks}
+The implementation was checked on 2026-12-04 (step reports
+\code{md/CLUMP\_MEDIUM\_S\{1..4\}\_REPORT\_*.md} and
+\code{md/CLUMP\_MEDIUM\_S5\_GATES\_REPORT\_codex.md}, with the check files
+under \code{tests/clump\_medium/}); the recorded numbers, ensembles of eight
+independent realizations where a standard error is given:
+\begin{itemize}
+\item Walks against a real128 brute-force loop over all clumps, 100\,869
+  rays in 16 categories (starts between clumps, inside, on surfaces, near
+  tangency, touching clumps, external entry, clumps of radius down to
+  $10^{-13}r_{\max}$): none outside the tolerance
+  $10^{-12} + 10^{-10}\tau$, the worst at 0.48 of it.  The mean chord of
+  $10^6$ rays uniform over the projected area of one sphere was
+  $1.332944\,r_c$, 0.83 standard errors from $4r_c/3$.
+\item Direct field of 100 optically thin clumps around a central source:
+  $\Gamma_{\rm HI}$ of every clump against
+  $Q_\sigma\langle 1/4\pi d^2\rangle_V$ averaged over the sphere volume,
+  mean deviation $-5.1{\times}10^{-5}$, the self-absorption of the clumps
+  (eight Sobol replicates).
+\item Photon budget of 1000 optically thick clumps (pure H, fixed $T_e$):
+  recombinations minus collisional ionizations plus escape equal the source
+  rate to $-6.9{\times}10^{-5}$ (on the spot) and $-4.4{\times}10^{-5}$
+  (transported).
+\item Dust laws and normalization (five laws, both targets, restarts):
+  $\rho\kappa_i$ equal to Eq.~(\ref{eq:clump-dust}) to
+  $3.5{\times}10^{-16}$; restart of the saved state exact in HDF5 and FITS,
+  the refused cases refused.
+\item \code{F\_VOL}, \code{F\_AREA} and \code{Tau\_LyEdge} recomputed from
+  the written datasets to $3{\times}10^{-16}$.
+\item Dust heating of one gas-free sphere of radius 0.8~pc in an isotropic
+  external field (zero albedo): the absorbed share of the intercepted
+  luminosity against the chord-averaged analytic absorption, integrated over
+  the incident spectrum, 0.1302588915 against 0.1302588888, 0.6819321265
+  against 0.6819321271 and 0.9914758559 against 0.9914760246 for radius
+  depths 0.1, 1 and 10 (standard errors $3.0{\times}10^{-9}$,
+  $2.1{\times}10^{-8}$, $1.2{\times}10^{-7}$); \code{Heat\_dust} integrated over
+  the sphere equal to the absorption ledger to $4{\times}10^{-14}$; $T_{\rm d}$
+  from the grain balance to $3{\times}10^{-6}$.
+\item Dust scattering against MoCafe v2.00 (grey, albedo 0.5, $g = 0.3$,
+  central source): 100 fixed ray depths through the same tables identical;
+  a concentric sphere, escape fraction 0.576271 against 0.576302 (combined
+  standard error $4.7{\times}10^{-5}$) and the scattered surface brightness in
+  ten annuli agreeing within their errors; a population of 256 clumps seen by
+  two observers, one with a clear line of sight (direct $4\pi D^2\!\int\!
+  I\,d\Omega/L$ = 1.000000000002 and 1.000000000004, scattered 0.124868 and
+  0.124988, combined standard error $4.4{\times}10^{-5}$) and one behind two
+  clumps (direct 0.0949713630253 and 0.0949713630249 against the analytic
+  transmission 0.0949713630255, scattered 0.118858 and 0.118965, combined
+  standard error $5.9{\times}10^{-5}$), all 40 annular comparisons (direct
+  and scattered profiles of the two observers, ten annuli each) agreeing.
+\item Full physics on 128 clumps around a central source (H, He, N, O,
+  dust, transported diffuse field, \code{solve\_te}): relative standard
+  errors of $L({\rm H}\beta)$, [O\,\textsc{iii}]~5007, [N\,\textsc{ii}]~6584, the
+  volume-mean $x_{\rm HII}$ and $T_e$ of 0.016\%, 0.021\%, 0.056\%, 0.015\% and
+  0.005\%; every line luminosity equal to the sum of emissivity times sphere
+  volume within its printed rounding.
+\item Shape independence: one sphere and one cube leaf of the same optically
+  thin state ($\tau \le 3.74{\times}10^{-8}$) in the same isotropic field;
+  all 23 field-linear rates (H, He and O photoionization and heating, dust
+  heating, $J_\nu$) agree within their combined errors and the 0.2\% bias
+  allowance, e.g.\ $\Gamma_{\rm HI}$ $2.9989731{\times}10^{-10}$ against
+  $2.9989495{\times}10^{-10}$~s$^{-1}$ (combined standard error
+  $3.9{\times}10^{-15}$).
+\item Dust infrared emission and transport on two dusty clumps: absorbed
+  infrared power from the path tally $1.620129{\times}10^{35}$ against emitted
+  minus escaped $1.619809{\times}10^{35}$~erg\,s$^{-1}$ (paired difference
+  $3.2{\times}10^{31}$, standard error $8.8{\times}10^{31}$), no lost flight.
+\item Launch and images: Mersenne Twister against Sobol launch and 1
+  against 8 MPI tasks, $\Gamma_{\rm HI}$ of five unequal clumps (one
+  containing the source) and the escaping energy and photon rates agreeing
+  within their errors (largest relative $\Gamma_{\rm HI}$ difference 0.55\%,
+  escaping photon rates to $4.1{\times}10^{-5}$).  Peel-off images, each over
+  an aperture containing the whole sphere and in its own band: a transparent
+  central source at 10\,000 and 20\,000~pc gives $4\pi D^2\!\int\!
+  I\,d\Omega = 1.00000000000047$ times its luminosity at both distances; a
+  source in a concentric dusty clump seen from 10\,000~pc gives direct and
+  scattered image luminosities of 0.367879441170 and 0.208409788526 of the
+  source (ionizing band; ledger 0.367879441171 and 0.208391126710, paired
+  standard error $7.5{\times}10^{-5}$) and 0.367879441170 and 0.208398314828
+  (FUV band; ledger 0.367879441171 and 0.208405240605, $6.3{\times}10^{-5}$).
+\end{itemize}
 
 %==========================================================================
 \section{Diffuse field re-emitted at the absorption point}
@@ -6919,6 +7418,9 @@ lines (that run's metastable column is optically thick, $\tau_0 \sim
   distribution of $t>1$ histories, the count-residual offsets, the hydrogen-only
   scope of the imaging and restart gates, and the unconverged HII20 comparison are listed in
   \S\ref{sec:reem-limits}.
+\item \emph{Clump medium}: one uniform zone for each clump, vacuum between
+  clumps, no overlap, a static spherical domain, and radial-only variation of
+  a generated population (\S\ref{sec:clump-limits}).
 \item Further metal ions as science needs them.
 \end{itemize}
 

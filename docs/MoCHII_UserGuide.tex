@@ -224,7 +224,7 @@ parameter & default & meaning \\
 \endhead
 \bottomrule
 \endlastfoot
-\code{grid\_type} & 'car' & \code{'amr'} (octree) or \code{'car'} (single-level Cartesian, leaf list in raster order; no tree and no geometry arrays in memory --- cell centers and half-widths are computed analytically from the raster index; \code{refine\_front} unavailable).  \code{'uniform'} is accepted as an alias for \code{'car'} \\
+\code{grid\_type} & 'car' & \code{'amr'} (octree), \code{'car'} (single-level Cartesian, leaf list in raster order; no tree and no geometry arrays in memory --- cell centers and half-widths are computed analytically from the raster index; \code{refine\_front} unavailable) or \code{'clump'} (spherical clumps in vacuum, \S\ref{sec:clumps}; the keys of this table other than \code{rmax}, \code{rmin} and \code{distance\_unit} do not apply, and \code{nx/ny/nz}, \code{xmax/ymax/zmax}, \code{nH\_const}, \code{amr\_file}, \code{density\_file} and \code{xy\_periodic} are refused).  \code{'uniform'} is accepted as an alias for \code{'car'} \\
 \code{car\_walk}  & 'dda' & car-grid traversal: \code{'dda'} (default) = dedicated incremental Amanatides--Woo walks ($t_{\rm max}$/$t_\Delta$ per axis, comparisons and additions only --- the fastest car walk); \code{'amr'} = the octree walks with integer index arithmetic replacing the neighbor table, a verification mode that is bit-identical to the single-level octree (\code{grid\_type\,=\,'amr'}) \\
 \code{amr\_file}  & ''    & generic AMR leaf file (FITS/HDF5/text): columns x, y, z, level, nH [, metallicity, xHI, ndust].  If empty, a \code{'car'} grid is built from the namelist instead (\code{'amr'} requires the file) \\
 \code{nx, ny, nz} & 1, 1, 11 & \code{'car'}-from-namelist cell counts (cubic cells required: $2\,x_{\max}/n_x = 2\,y_{\max}/n_y = 2\,z_{\max}/n_z$) \\
@@ -232,7 +232,7 @@ parameter & default & meaning \\
 \code{nH\_const} & $-1$ & if $\ge 0$, override every leaf's $n_{\rm H}$ with this uniform value [cm$^{-3}$] (both \code{'car'} and \code{'amr'}); $<0$ keeps the file/column density \\
 \code{density\_file} & '' & read the leaf $n_{\rm H}$ from a uniform 3D density cube onto a \code{'car'} grid (FITS 3D image, or the MoCHII HDF5 image format; NAXIS$1/2/3 = n_x/n_y/n_z$, values $n_{\rm H}$ [cm$^{-3}$]).  $n_x/n_y/n_z$ come from the file, the box is \code{xmax/ymax/zmax}; an alternative to \code{amr\_file}.  \code{reduce\_factor}$>1$ downsamples it (next row); a \code{rmax/rmin} cut can mask the cube to a sphere \\
 \code{reduce\_factor}, \code{centering} & 1, 0 & integer downsampling of \code{density\_file} and its anchor \\
-\code{rmax, rmin} & $-999$, 0 & spherical density cut on leaf centers (both grids): $n_{\rm H}=0$ for $r>r_{\max}$ (\code{rmax}$>0$) and for $r<r_{\min}$ (\code{rmin}$>0$; a shell); radii in \code{distance\_unit} \\
+\code{rmax, rmin} & $-999$, 0 & spherical density cut on leaf centers (\code{'car'} and \code{'amr'}): $n_{\rm H}=0$ for $r>r_{\max}$ (\code{rmax}$>0$) and for $r<r_{\min}$ (\code{rmin}$>0$; a shell); with \code{'clump'}, the radius of the sphere (required) and the inner radius of the clump shell; radii in \code{distance\_unit} \\
 \code{distance\_unit} & 'kpc' & length unit of the grid and of every position: 'kpc'/'pc'/'au', or '' for cm; anything else stops the run \\
 \code{xy\_periodic} & F & periodic boundaries in $x$ and $y$: a packet leaving a side face re-enters through the opposite one (the $z$ faces stay open).  Required by \code{source\_geometry = 'slab'} (\S\ref{sec:slab}); allows \code{nx} $=1$ on a \code{'car'} grid built from the namelist (otherwise \code{nx} $\ge 2$); refused together with \code{ion\_peel} \\
 \end{longtable}
@@ -249,10 +249,10 @@ parameter & default & meaning \\
 \endhead
 \bottomrule
 \endlastfoot
-\code{dust\_density\_law} & 'global\_dgr' & leaf gray opacity: \code{'none'}, \code{'global\_dgr'} ($n_{\rm H}c_{\rm ext}{\cdot}$DGR), \code{'from\_file'} (ndust column), \code{'laursen09'} (static xHI column), \code{'laursen09\_live'} (computed $x_{\rm HI}$, refreshed each iteration); any other value is refused (it used to fall through to \code{'global\_dgr'}) \\
+\code{dust\_density\_law} & 'global\_dgr' & leaf gray opacity: \code{'none'}, \code{'global\_dgr'} ($n_{\rm H}c_{\rm ext}{\cdot}$DGR), \code{'from\_file'} (ndust column), \code{'laursen09'} (static: the xHI column of the leaf file, or in a clump medium the \code{XHI} column or \code{xHI\_init}; no DGR factor), \code{'laursen09\_live'} (computed $x_{\rm HI}$, refreshed each iteration); the clump formulas are in \S\ref{sec:clumps}; any other value is refused (it used to fall through to \code{'global\_dgr'}) \\
 \code{cext\_dust} & $-1$ & reference extinction per H [cm$^2$] at \code{lambda\_ref}, which every leaf's gray opacity is $n_{\rm dust}$ times.  It is a property of the grains the run carries, so NEGATIVE (the default) takes it from them --- from \code{dust\_model}, or from the table \code{ion\_dust\_kext} names --- before the grid is built, and the run prints the value it took.  A positive value is taken as given, for reproducing a published normalization, and is then printed beside the grains' own number with the ratio, with a warning past 1\%.  A run with \code{ion\_add\_dust = .false.} carries no grains in the band and resolves a negative value to 0 \\
 \code{lambda\_ref} & 0.55 & reference wavelength [$\mu$m] of \code{cext\_dust}; the band opacity at each packet energy is the gray opacity times $C_{\rm ext}(E)/C_{\rm ext}(\lambda_{\rm ref})$ of the grains \\
-\code{taumax}, \code{tauhomo} & $-999$ & optional renormalization of the gray dust opacity at \code{lambda\_ref}, applied once at grid setup: \code{taumax}$>0$ scales every leaf so the optical depth from the center along $+z$ to the box face is this value, else \code{tauhomo}$>0$ so the opacity averaged over the dusty volume times the box half-width is; unset keeps \code{cext\_dust} as it is.  The run prints both realized values \\
+\code{taumax}, \code{tauhomo} & $-999$ & optional renormalization of the gray dust opacity at \code{lambda\_ref}, applied once at grid setup: \code{taumax}$>0$ scales every leaf so the optical depth from the center along $+z$ to the box face is this value, else \code{tauhomo}$>0$ so the opacity averaged over the dusty volume times the box half-width is; unset keeps \code{cext\_dust} as it is.  In a clump medium the pole ray ends at \code{rmax} and \code{tauhomo} is the depth of the homogenized shell (\S\ref{sec:clumps}).  The run prints both realized values \\
 \code{DGR}, \code{Z\_global}, \code{Z\_ref} & 1e-2, 0.0134, 0.0134 & dust-model scalings \\
 \code{f\_ion\_dust} & 0.01 & laursen09 survival of dust in ionized gas \\
 \code{f\_pah}, \code{f\_ion\_pah} & 0, 0 & PAH share of the reference extinction (laursen09\_live) and the PAH survival in ionized gas: the PAH grains are weighted by $x_{\rm HI} + f_{\rm ion,pah}\,x_{\rm HII}$ in the \code{grain\_pe} heating always and in the emission with \code{sed\_pah\_live}; 0 = PAHs destroyed in ionized gas \\
@@ -327,7 +327,7 @@ parameter & default & meaning \\
 \bottomrule
 \endlastfoot
 \code{ext\_intensity} & $-1$ & band-integrated mean intensity $J$ [erg\,s$^{-1}$\,cm$^{-2}$\,sr$^{-1}$] of the external field; the field is ON when $>0$ and adds to the internal sources; entering ionizing power $L = \pi J A_{\rm surf}$.  With a physical-type \code{ext\_spectrum} file or an ISRF preset it is optional: unset $=$ the absolute $J$ is DERIVED from the file/preset, set $=$ the field is RESCALED to this band $J$, and a note gives the file's or preset's own band $J$ and this target \\
-\code{ext\_geometry} & 'rec' & illuminating surface: \code{'rec'} (box faces, face-area-weighted --- correct for a non-cubic box) or \code{'sph'} (bounding sphere of radius \code{rmax} about the box center; needs \code{rmax}$>0$) \\
+\code{ext\_geometry} & 'rec' & illuminating surface: \code{'rec'} (box faces, face-area-weighted --- correct for a non-cubic box) or \code{'sph'} (bounding sphere of radius \code{rmax} about the box center; needs \code{rmax}$>0$; required with an external field in a clump medium) \\
 \code{ext\_tstar} & $-999$ & external-field Planck temperature [K]; read only while the field is ON (otherwise ignored with a note) \\
 \code{ext\_spectrum} & '' & external-field spectrum: a 2-column file (units set by \code{spectrum\_type}, \S\ref{sec:specfmt}; column 2 is an intensity density $J$) OR a reserved ISRF preset name \code{'draine'}/\code{'habing'}/\code{'mathis'} (FUV-only, absolute, needs \code{add\_fuv}); priority \code{ext\_spectrum} $>$ \code{ext\_tstar} $>$ the global spectrum.  A \code{'shape\_ev'} file does not switch the field ON; without \code{ext\_intensity}$>0$ it is ignored with a note \\
 \code{ext\_scale} & 1.0 & dimensionless multiplier on an ISRF preset (ignored when \code{ext\_intensity}$>0$, which rescales the preset to a target band $J$, and without a preset; a value $\ne 1$ that is ignored is noted) \\
@@ -509,7 +509,7 @@ parameter & default & meaning \\
 \endlastfoot
 \code{xHI\_init} & 1.0 & initial $x_{\rm HI} = n_{\rm HI}/n_{\rm H}$ of every leaf, in [0, 1] (an \code{xHI} file column wins), $x_{\rm HII} = 1 - x_{\rm HI}$; an ionized start (1e-3) converges much faster than neutral \\
 \code{xHeI\_init}, \code{xHeII\_init} & 1, 0 & initial He fractions $x_{\rm HeI}$, $x_{\rm HeII}$ ($\ge 0$, sum $\le 1$; $x_{\rm HeIII} = 1 - $ \code{xHeI\_init} $-$ \code{xHeII\_init}).  With \code{conv\_crit = 'cell\_fraction'} and both left out of the input, helium starts as hydrogen does in each leaf, $x_{\rm HeI} = x_{\rm HI}$, $x_{\rm HeII} = 1 - x_{\rm HI}$, $x_{\rm HeIII} = 0$ (MOCASSIN's start); either one given is the start of both (the other at its default).  The metal stages of that mode are in \S\ref{sec:convergence} \\
-\code{restart\_file} & '' & start from a previous run's \code{<base>\_rates} file (HDF5 or FITS): $x_{\rm HI}$, $x_{\rm HII}$, $x_{\rm HeI}$, $x_{\rm HeII}$, $x_{\rm HeIII}$, $T_e$, $n_e$, the metal photoionization rates and (with \code{hei\_metastable\_coupling}) $\Phi_3$, leaf by leaf, matched by position (each new leaf takes the previous leaf containing its center), so the grid may differ; leaves with no previous counterpart keep the \code{*\_init} values, and so does gas whose previous leaf was vacuum: stored \code{n\_H} $= 0$, or, in a file without \code{n\_H} (written before 2026-11-13), stored $n_e = 0$ with ionized fractions, a state gas cannot have (the log names the rule; such a file cannot tell a vacuum leaf of a fully neutral initial state from neutral gas).  Stored gas with $n_e \le 0$ (an unsolved neutral state) is restored with the ion-balance floor $n_e = 10^{-30}\,n_{\rm H}$.  A file written before 2026-09-26 carries no \code{x\_HII} and no \code{x\_HeIII}; they are then taken as $1 - x_{\rm HI}$ and $\max(0, 1 - x_{\rm HeI} - x_{\rm HeII})$ with a printed note each (beyond the ionization fronts those values have lost their digits until the first cell solve recovers them).  The composition histories restart unless \code{restart\_iteration\_history} is set.  The temperature history always starts empty: the optional temperature extrapolation needs eight fresh updates, and the temperature floor test needs 24 (\S\ref{sec:convergence}).  Gate \code{tests/restart/} \\
+\code{restart\_file} & '' & start from a previous run's \code{<base>\_rates} file (HDF5 or FITS): $x_{\rm HI}$, $x_{\rm HII}$, $x_{\rm HeI}$, $x_{\rm HeII}$, $x_{\rm HeIII}$, $T_e$, $n_e$, the metal photoionization rates and (with \code{hei\_metastable\_coupling}) $\Phi_3$, leaf by leaf, matched by position (each new leaf takes the previous leaf containing its center), so the grid may differ (a clump medium instead needs the same population and matches by clump index, and a cube file and a clump file cannot be interchanged, \S\ref{sec:clumps}); leaves with no previous counterpart keep the \code{*\_init} values, and so does gas whose previous leaf was vacuum: stored \code{n\_H} $= 0$, or, in a file without \code{n\_H} (written before 2026-11-13), stored $n_e = 0$ with ionized fractions, a state gas cannot have (the log names the rule; such a file cannot tell a vacuum leaf of a fully neutral initial state from neutral gas).  Stored gas with $n_e \le 0$ (an unsolved neutral state) is restored with the ion-balance floor $n_e = 10^{-30}\,n_{\rm H}$.  A file written before 2026-09-26 carries no \code{x\_HII} and no \code{x\_HeIII}; they are then taken as $1 - x_{\rm HI}$ and $\max(0, 1 - x_{\rm HeI} - x_{\rm HeII})$ with a printed note each (beyond the ionization fronts those values have lost their digits until the first cell solve recovers them).  The composition histories restart unless \code{restart\_iteration\_history} is set.  The temperature history always starts empty: the optional temperature extrapolation needs eight fresh updates, and the temperature floor test needs 24 (\S\ref{sec:convergence}).  Gate \code{tests/restart/} \\
 \code{rates\_write\_interval} & 0 & every this many gas iterations, write the iterate to \code{<base>\_rates\_iterate} (the \code{\_rates} layout; header \code{CONVERGD} F, \code{STATESOL} F, \code{NITERDON} the iteration, \code{FINALDX}/\code{FINALDTE} that iteration's step), replacing the previous one through a temporary file and a rename, so a run stopped at any point can be resumed with \code{restart\_file}.  Not written at the last iteration or after convergence, where \code{\_rates} follows.  0 or negative = never \\
 \code{restart\_iteration\_history} & F & with \code{restart\_file}: also take the stopping-test histories the file carries (\code{ConvHist\_*}), so a resumed run of the same physics continues the composition histories instead of refilling them.  The temperature history is not saved or restored and always needs fresh updates.  Off by default: after a change of binary, physics or packet count the old steps say nothing about the new iteration.  A file without the histories (written before 2026-10-13) is refused; without \code{restart\_file} the input is refused \\
 \code{abund\_He} & 0.1 & $n_{\rm He}/n_{\rm H}$ \\
@@ -906,7 +906,8 @@ the analytic density and source geometries (\code{geometry},
 \code{density\_zprofile}, \code{spiral\_m/pitch/amp}, \code{source\_zscale},
 \code{source\_rscale}, \code{src\_zscale}, \code{src\_rscale},
 \code{src\_sersic\_index}, \code{src\_reff}, \code{src\_axial\_ratio},
-\code{src\_boxiness}, \code{src\_spectrum}, \code{nr}, \code{cone\_opening}),
+\code{src\_boxiness}, \code{src\_spectrum}, \code{nr}, and \code{cone\_opening}
+except in a clump medium, \S\ref{sec:clumps}),
 the reflecting symmetries (\code{xyz\_symmetry}, \code{z\_symmetry}),
 the SED mode (\code{use\_sed}, \code{nlambda}, \code{lambda\_min},
 \code{lambda\_max}, \code{lambda0}, \code{kext\_file}, \code{source\_spectrum},
@@ -955,7 +956,7 @@ extension & content \\
 \code{Gamma\_<el>\_stages}, \code{Heat\_<el>\_stages} & metal photoionization rates [s$^{-1}$] and photoheating [erg\,s$^{-1}$ per ion] (transition, leaf) (with \code{use\_metals}); \code{restart\_file} reads the rates back \\
 \code{J\_nu} & band mean intensity (bin, leaf) [erg/s/cm$^2$/Hz/sr], with \code{jnu\_output} \\
 \code{E\_bin}, \code{dE\_bin} & band grid [eV] \\
-\code{LeafXYZ}, \code{LeafSize} & leaf centers and full widths (code units; for slices/cutouts) \\
+\code{LeafXYZ}, \code{LeafSize} & leaf centers and full widths (code units; for slices/cutouts): the edge of a cube leaf, the diameter of a clump (\S\ref{sec:clumps}) \\
 \code{SourceLuminosity} & with \code{luminosity\_reference='full\_spectrum'}, seven values per internal point source: $E_{\min}$, $E_{\max}$, $L_{\rm full}$, $L_{\rm ion,transport}$, $L_{\rm FUV,transport}$, $L_{\rm outside}$, $L_{\rm transport}$.  HDF5 shape is (source, 7); FITS axes are (7, source).  Energies are in eV and luminosities in erg/s; $E_{\max}=-1$ means infinity for a Planck source \\
 \bottomrule
 \end{tabular}
@@ -1216,8 +1217,10 @@ $n$-level file has been made.\normalsize
 
 \paragraph{State blocks.}  Beyond the emissivities, \code{<base>\_emis}
 carries the state a map needs without the rates file: \code{LeafXYZ} (leaf
-centers) with the \code{DIST\_CM} keyword, \code{LeafSize} (leaf edge length;
-$V = ($\code{LeafSize}$\cdot$\code{DIST\_CM}$)^3$), \code{n\_H}, \code{n\_e},
+centers) with the \code{DIST\_CM} and \code{GRIDTYPE} keywords, \code{LeafSize}
+(cube media: the leaf edge, $V = ($\code{LeafSize}$\cdot$\code{DIST\_CM}$)^3$;
+clump medium: the clump diameter,
+$V = (\pi/6)($\code{LeafSize}$\cdot$\code{DIST\_CM}$)^3$), \code{n\_H}, \code{n\_e},
 \code{T\_e}, \code{x\_HI}, \code{x\_HII}, \code{x\_HeI}, \code{x\_HeII}, \code{x\_HeIII}, and,
 with \code{use\_metals}, the \code{x\_<el>\_stages} fractions.
 The \code{Gamma\_<el>\_stages} and \code{Heat\_<el>\_stages} arrays are in
@@ -1318,7 +1321,9 @@ fig, ax = d.plot_line_slice("o_3", 5007., axis="z")   # emissivity slice
 Exact slices need the leaf full widths: the \code{\_emis.h5} file always
 carries \code{LeafSize}, and \code{\_rates.h5} does too; a rates file
 written before \code{LeafSize} existed falls back to a nearest-leaf
-slice (a one-time note is printed).  The command line takes
+slice (a one-time note is printed).  Slices and projected maps paint
+leaves as cubes and are refused for a clump-medium file
+(\S\ref{sec:clumps}).  The command line takes
 \code{--slice FIELD --axis z --coord 0} on either file.
 
 \subsection{He\,\textsc{i} 2$^3$S metastable and 10833~\AA\ absorption}
@@ -1371,6 +1376,294 @@ HDF5/FITS/\code{.fits.gz}/text with columns \code{x,y,z,level,nH}
 sphere/shell CLI).  \code{AMRGrid} carries the same
 \code{slice}/\code{plot\_slice}/\code{cutout} so a grid can be inspected
 before a run.
+
+%==========================================================================
+\section{Running a clump medium}
+\label{sec:clumps}
+\code{grid\_type = 'clump'} replaces the grid by a sphere of radius
+\code{rmax} about the origin that holds non-overlapping spherical clumps in
+vacuum.  Each clump is one uniform zone with the full state of a leaf (gas
+density, $T_e$, H, He and metal ionization, dust amount and temperature,
+rates, emissivities); the elemental abundances are the global
+\code{abund\_*}.  The physics, the formulas and the limits are in the
+Physics document, Section ``Clump medium''.  A population is either
+generated from the namelist or read from a table.
+
+\subsection{Keys}
+All lengths are in \code{distance\_unit}.  The count is set by the first of
+\code{clump\_N\_clumps}, \code{clump\_f\_vol}, \code{clump\_f\_cov} that is
+positive.
+{\small
+\begin{longtable}{p{3.9cm}lp{8.2cm}}
+\toprule
+parameter & default & meaning \\
+\midrule
+\endfirsthead
+\toprule
+parameter & default & meaning \\
+\midrule
+\endhead
+\bottomrule
+\endlastfoot
+\code{grid\_type} & 'car' & \code{'clump'} selects the clump medium \\
+\code{rmax} & $-999$ & radius of the sphere; required, $> 0$ \\
+\code{rmin} & 0 & inner radius of the clump shell, $0 \le$ \code{rmin} $<$ \code{rmax}; every clump lies wholly in \code{rmin} $\le d \le$ \code{rmax} \\
+\code{clump\_radius} & $-1$ & clump radius $r_c^0$; required for generation, $> 0$ \\
+\code{clump\_nH} & $-1$ & hydrogen density $n_{\rm H}^0$ inside a clump [cm$^{-3}$]; required for generation, $\ge 0$ \\
+\code{clump\_N\_clumps} & $-1$ & number of clumps (first priority) \\
+\code{clump\_f\_vol} & $-1$ & target volume filling factor of the shell (second): $N = f_{\rm vol}(r_{\max}^3 - r_{\min}^3)\int g_N d^2\,{\rm d}d/\!\int g_N r_c^3 d^2\,{\rm d}d$ \\
+\code{clump\_f\_cov} & $-1$ & target mean number of clumps on a radial line of sight (third): $N = 4 f_{\rm cov}\int g_N d^2\,{\rm d}d/\!\int g_N r_c^2\,{\rm d}d$ \\
+\code{clump\_radius\_profile}, \code{clump\_density\_profile}, \code{clump\_number\_profile} & 'constant' & radial laws $g_r$, $g_n$, $g_N$ of the clump radius $r_c = r_c^0 g_r(d)$, the density $n_{\rm H} = n_{\rm H}^0 g_n(d)$ and the number density of centers, $d$ the distance of the center: \code{'constant'} 1, \code{'powerlaw'} $(\max(d, 0.05 r_0)/r_0)^{-\alpha}$, \code{'gaussian'} $e^{-(d/r_0)^2}$, \code{'exponential'} $e^{-d/r_0}$, \code{'file'} (\code{clump\_profile\_file}).  Another name stops the run \\
+\code{clump\_radius\_alpha}, \code{clump\_density\_alpha}, \code{clump\_number\_alpha} & 0 & $\alpha$ of the power law \\
+\code{clump\_radius\_r0}, \code{clump\_density\_r0}, \code{clump\_number\_r0} & $-1$ & scale $r_0$; $\le 0$ takes \code{rmax} \\
+\code{clump\_profile\_file} & '' & text table of the \code{'file'} laws (below) \\
+\code{cone\_opening} & 0 & half-opening angle [deg] of a bicone about $\pm z$; clumps are placed wholly inside it.  0 or 90: no cone; outside [0, 90] refused.  The count from \code{clump\_f\_vol} or \code{clump\_f\_cov} is computed for the whole shell, and \code{F\_VOL} and \code{F\_AREA} are referred to the whole shell as well (the convention of MoCafe), so the clumps inside the cone are denser than these numbers read as shell averages.  Refused in the cube media \\
+\code{clump\_seed} & 12345 & seed of the placement stream; the population does not depend on \code{iseed} or on the number of MPI tasks \\
+\code{clump\_input\_file} & '' & read the population from a table (HDF5 or FITS, below) instead of generating it \\
+\code{save\_clump\_info} & F & write the population to \code{<base>\_clumps.h5} (or \code{.fits.gz} with \code{file\_format = 'fits'}) \\
+\end{longtable}
+}
+Keys with a role in a clump medium: \code{distance\_unit},
+\code{xHI\_init} (start of every clump without an \code{XHI} column),
+\code{te\_start}/\code{te\_fixed}, \code{dust\_density\_law} and its
+parameters, \code{taumax}/\code{tauhomo} (meaning below),
+\code{ext\_geometry}, the source positions.
+
+\paragraph{Refused with \code{grid\_type = 'clump'}}  (each was run;
+the message is quoted where it helps):
+\code{nH\_const} or \code{amr\_file} (\code{Clumps require clump density
+inputs.}); \code{density\_file}; \code{refine\_front}; \code{xy\_periodic}
+and \code{source\_geometry = 'slab'} (\code{Clumps require spherical
+boundaries.}); an external field with \code{ext\_geometry = 'rec'} (the
+default; set \code{'sph'}); a point source farther than \code{rmax} from the
+origin; \code{rmin} $\ge$ \code{rmax}; \code{cone\_opening} outside [0, 90];
+for a generated population, no count, \code{clump\_radius} $\le 0$,
+\code{clump\_nH} $< 0$, \code{dust\_density\_law = 'from\_file'} (no
+\code{NDUST}), and a placement that cannot reach the count (\code{Clump
+placement stalled: requested $N$, reached $n$ after 5000000 consecutive
+rejected trials}); any generation key (\code{clump\_radius},
+\code{clump\_nH}, \code{clump\_N\_clumps}, \code{clump\_f\_vol},
+\code{clump\_f\_cov}, \code{clump\_seed}, the profiles, their $\alpha$ and
+$r_0$, \code{clump\_profile\_file}, \code{cone\_opening}) together with
+\code{clump\_input\_file}, even at its default value; the table refusals
+listed below; \code{taumax} $> 0$ when the pole ray meets no dusty clump;
+\code{tauhomo} $> 0$ with zero dust; a restart file of the other medium or of
+another population; any of the six cube dimensions \code{nx}, \code{ny},
+\code{nz}, \code{xmax}, \code{ymax}, \code{zmax} given in the input, even at its
+default value (\code{Omit nx, ny, nz, xmax, ymax and zmax for clumps. Use
+rmax.}): the box of a clump medium is always $[-r_{\max}, r_{\max}]^3$.
+Whether a key is given is decided by reading the namelist twice, so an
+explicit default counts as given.
+
+\paragraph{Refused in the cube media} (\code{'car'}, \code{'amr'},
+\code{'uniform'}): every clump key given in the input, even at its default
+value, with \code{Clump population keys require grid\_type = clump.} ---
+the generation keys and \code{cone\_opening} as above,
+\code{clump\_input\_file} and \code{save\_clump\_info} (each was run, among
+them \code{clump\_radius}, \code{cone\_opening = 0},
+\code{clump\_input\_file = ''}, \code{save\_clump\_info = .false.}).  In a
+clump medium a table and \code{save\_clump\_info} go together (the table is
+written back).
+
+\paragraph{The profile file} (\code{clump\_profile\_file}) has five
+columns on each line: distance [\code{distance\_unit}], radius factor $g_r$
+($> 0$), density factor $g_n$ ($\ge 0$), a temperature column that is read
+and ignored (kept for the MoCafe and LaRT format), and number factor $g_N$
+($\ge 0$).  Blank lines and lines starting with \code{\#} are skipped, text
+after \code{\#} is a comment, at least two rows are needed, the distances
+must increase strictly, and between rows the factors are interpolated
+linearly; outside the table the end values hold.  The file is read only for
+the laws set to \code{'file'}.
+
+\subsection{The clump table}
+\code{clump\_input\_file} is an HDF5 or FITS file whose first section (an
+HDF5 group of one-dimensional datasets, or a FITS binary table) has one row
+for each clump:
+\begin{center}\small
+\begin{tabular}{llp{8.6cm}}
+\toprule
+column & unit & content \\
+\midrule
+\code{X}, \code{Y}, \code{Z} & code length & center (origin at the center of the sphere) \\
+\code{R\_CLUMP} & code length & radius, $> 0$ \\
+\code{NH} & cm$^{-3}$ & hydrogen density, $\ge 0$ \\
+\code{XHI} (optional) & --- & starting $x_{\rm HI}$ in [0, 1]; else \code{xHI\_init} \\
+\code{TE} (optional) & K & starting $T_e$, $> 0$; only with \code{solve\_te = T}, else refused (\code{te\_fixed} holds every clump); without it \code{te\_start} \\
+\code{NDUST} (optional) & cm$^{-3}$ & dust amount for \code{dust\_density\_law = 'from\_file'} ($\rho\kappa = n_{\rm dust}\,C_{\rm ext}\,d_{\rm cm}$), $\ge 0$; required by that law \\
+\bottomrule
+\end{tabular}
+\end{center}
+Optional keywords: \code{N\_CLUMPS}, which must equal the number of rows,
+and \code{DIST\_CM}, which must equal the cm of the current
+\code{distance\_unit} to $10^{-12}$; both are checked when present.  The
+columns are read in binary64.  Refused (each was run): a clump that crosses
+\code{rmax} (\code{Clump outside outer shell boundary, row} $i$) or, with
+\code{rmin} $> 0$, \code{rmin} (\code{Clump crosses inner shell boundary,
+row} $i$); two clumps that overlap, $|{\bf c}_i - {\bf c}_j| <
+(r_i + r_j)(1 - 10^{-12})$ (\code{Overlapping clumps in population, row}
+$j$), while touching clumps are accepted; a \code{METALLICITY} or
+\code{Z\_GLOBAL} column (abundances are global); \code{XHI} outside [0, 1];
+a \code{TE} column with \code{solve\_te = F}; a missing required column; a
+mismatched \code{N\_CLUMPS} or \code{DIST\_CM}.  The table that
+\code{save\_clump\_info} writes has these columns (with \code{XHI},
+\code{TE}, \code{NDUST} when the input table had them), in binary64, with
+the keywords \code{GRIDTYPE}, \code{N\_CLUMPS}, \code{SPHERE\_R},
+\code{RMIN}, \code{F\_VOL}, \code{F\_AREA}, \code{DISTUNIT},
+\code{DIST\_CM}; it can be read back unchanged by \code{clump\_input\_file}
+(the example below does so; the FITS form \code{<base>\_clumps.fits.gz}
+was read back as well).  A table written by another tool needs only the
+five required columns, for example with \code{h5py}:
+\begin{verbatim}
+import h5py
+with h5py.File("my_clumps.h5", "w") as f:
+    g = f.create_group("CLUMPS")
+    for name, col in (("X", x), ("Y", y), ("Z", z),
+                      ("R_CLUMP", r), ("NH", nh)):
+        g.create_dataset(name, data=col)    # float64 arrays
+\end{verbatim}
+
+\subsection{Other options with clumps}
+\begin{itemize}
+\item Sources: point sources anywhere inside \code{rmax} (between clumps or
+  inside one), several sources, an external field through the sphere
+  (\code{ext\_geometry = 'sph'}; the packets enter exactly on
+  $r = r_{\max}$).
+\item Transport and physics: the gas, metal and dust physics run on the
+  clumps as on leaves.  Run with clumps during the implementation: the
+  transported and the on-the-spot diffuse field, \code{diffuse\_launch =
+  'absorption\_reemission'}, Sobol and Mersenne Twister launch, dust
+  scattering, metals with \code{solve\_te}, SEDust emission
+  (\code{dust\_sed}, \code{dust\_emis\_bands}), dust emission transport,
+  \code{hei\_metastable}, \code{emis\_output}, \code{jnu\_output},
+  \code{rates\_write\_interval} and the peel-off images (the image frame is
+  the box $[-r_{\max}, r_{\max}]^3$).  The images were checked with an
+  aperture containing the whole sphere, each in its own band
+  (Physics document, Section ``Measured checks of the implementation''): a
+  transparent central source at 10\,000 and 20\,000~pc returned
+  $4\pi D^2\!\int\! I\,d\Omega = 1.00000000000047$ times its luminosity at
+  both distances, and a source in a concentric dusty clump seen from
+  10\,000~pc returned its escaped direct and scattered luminosities in the
+  ionizing band (0.367879441170 and 0.208409788526 of the source, against
+  0.367879441171 and 0.208391126710 from the energy ledger, paired standard
+  error $7.5{\times}10^{-5}$) and in the FUV band (0.367879441170 and
+  0.208398314828, against 0.367879441171 and 0.208405240605, $6.3{\times}
+  10^{-5}$); against MoCafe v2.00, the direct and scattered images of a
+  256-clump population agreed for two observers (for the one behind two
+  clumps the direct image of both codes lies within $5.3{\times}10^{-13}$ of
+  the analytic transmission 0.0949714).
+\item Dust laws (\code{dust\_density\_law}), with $s = Z_{\rm
+  global}/Z_{\rm ref}$ and $c = $ \code{cext\_dust}$\,d_{\rm cm}$:
+  \code{'global\_dgr'} $n_{\rm H}c\,$DGR; \code{'from\_file'}
+  $n_{\rm dust}c$ (table column \code{NDUST}); \code{'laursen09'}
+  $s\,n_{\rm H}[x + f_{\rm ion}(1 - x)]\,c$ on the start state, $x$ from the
+  \code{XHI} column or \code{xHI\_init} (no DGR factor, as in the cube
+  media); \code{'laursen09\_live'} $s\,n_{\rm H}[(1 - f_{\rm PAH})(x_{\rm
+  HI} + f_{\rm ion}x_{\rm HII}) + f_{\rm PAH}(x_{\rm HI} + f_{\rm ion,PAH}
+  x_{\rm HII})]\,c\,$DGR, refreshed every iteration; \code{'none'}.
+\item \code{taumax} $> 0$ scales the dust so the optical depth at
+  \code{lambda\_ref} along the ray from the center along $+z$ to
+  \code{rmax}, through the clumps it crosses, is the target.
+  \code{tauhomo} $> 0$ scales it so the radial depth of the shell
+  homogenized over its volume, $\sum_i \rho\kappa_i r_i^3/(r_{\max}^2 +
+  r_{\max} r_{\min} + r_{\min}^2)$, is the target; this is not the cube
+  \code{tauhomo} (mean over the dusty volume times the half box).
+  \code{taumax} wins when both are set; the log prints both realized values
+  (\code{Clump derived: taumax (pole)}, \code{tauhomo (shell)}).
+\item Convergence: \code{conv\_crit} counts clumps (\code{'cell'},
+  \code{'cell\_fraction'}) or weights them by their volume (\code{'vol'}).
+\item Restart: \code{restart\_file} needs a rates file of the same
+  population (same table, or same generation keys and \code{clump\_seed}):
+  the clumps are matched by index after the count, centers and radii are
+  compared in physical units to $10^{-10}$\,\code{rmax}; a cube rates file
+  into a clump run, a clump file into a cube run, and a different
+  population are refused.
+\item Not available: \code{refine\_front}, \code{xy\_periodic}, the slab
+  source, a reflecting symmetry.
+\end{itemize}
+
+\subsection{Outputs}
+The leaf datasets of every file are written over the clump index.
+\code{LeafXYZ} holds the centers and \code{LeafSize} the diameter $2r_i$,
+so the volume of clump $i$ is $V_i = (\pi/6)(\code{LeafSize}_i\cdot
+\code{DIST\_CM})^3$ (a cube leaf has $(\code{LeafSize}\cdot
+\code{DIST\_CM})^3$).  The rates, emissivity, dust-emissivity and
+He\,\textsc{i} 2$^3$S files carry \code{GRIDTYPE} (\code{car}, \code{amr}
+or \code{clump}, every medium) on the section that carries \code{DIST\_CM}
+(the first image of \code{\_rates}, \code{LeafXYZ} of \code{\_emis} and
+\code{\_dustemis}, \code{n\_2s3} of \code{\_heimeta}), and in a clump run
+\begin{center}\small
+\begin{tabular}{lp{10.4cm}}
+\toprule
+name & content \\
+\midrule
+\code{N\_CLUMPS} & number of clumps \\
+\code{SPHERE\_R}, \code{RMIN} & \code{rmax} and \code{rmin} [code length] \\
+\code{F\_VOL} & $\sum_i r_i^3/(r_{\max}^3 - r_{\min}^3)$, the realized volume filling factor \\
+\code{F\_AREA} & $\frac34\sum_i r_i^2/(r_{\max}^2 + r_{\max}r_{\min} + r_{\min}^2)$, a projected-area statistic: for clumps spread uniformly in the shell, the expected number of clumps on a radial line of sight (what \code{clump\_f\_cov} sets for constant laws).  A finite sample realizes instead $\sum_i\Omega_i/4\pi$ ($\Omega_i$ the solid angle of clump $i$ seen from the center), which depends on the center distances, and with a radial number law the requested value is normalized by the radial integral of the count and the realized number again depends on the distances.  Never the covered fraction of the sky: overlapping projections are counted once for each clump, and it can exceed 1 \\
+\code{Tau\_LyEdge} & dataset of \code{\_rates} (and \code{\_rates\_iterate}): $2r_i\,d_{\rm cm}\,n_{\rm H}\,x_{\rm HI}\,\sigma_{\rm HI}(13.598~{\rm eV})$, $\sigma_{\rm HI} = 6.30{\times}10^{-18}$~cm$^2$, the H\,\textsc{i} optical depth along a diameter at the Lyman edge on the written state.  Neutral hydrogen at one energy only: in an illuminated clump $\gg 1$ indicates H-ionizing structure inside the clump (an ionized skin around a neutral core) that the single state may not resolve; the photon budget is conserved, but the line emission can be inaccurate.  A shadowed neutral clump also has $\gg 1$, and $\lesssim 1$ alone does not make one zone adequate: that also needs optical thinness across the clump to He$^0$, He$^+$ and dust at the energies that matter, and a field that varies little across the clump (not a clump close to a source compared with its radius).  Not read by \code{restart\_file} \\
+\bottomrule
+\end{tabular}
+\end{center}
+The \code{LeafSize} keyword comment states the shape of the file's own
+medium (\code{sphere diameter; V = (pi/6)(size*DIST\_CM)\^{}3} or
+\code{cube edge; V = (size*DIST\_CM)\^{}3}).  The log ends the run with a
+line \code{CLUMP: sphere intersections ...} giving the share of ray--sphere
+intersections computed in real128.
+
+\paragraph{Reading the outputs in Python.}  \code{mochii\_output.py}
+reads \code{GRIDTYPE} (absent: a cube file) and takes the sphere volumes for
+a clump file: \code{EmisData.vol\_cm3}, \code{line\_luminosity} and the
+\code{HeiMetaData} volumes are right, and \code{info()} of the three classes
+prints the medium.  The routines that paint leaves as cubes stop with
+\code{NotImplementedError} on a clump file: \code{line\_map},
+\code{field\_map}, \code{column\_map}, \code{tau10833\_map}, the
+\code{plot\_*} map routines built on them, \code{slice\_field},
+\code{slice\_line}, the command-line \code{--line}, \code{--field},
+\code{--column}, \code{--tau10833}; \code{heimeta\_to\_lart.py} refuses a
+clump file.  \code{cutout\_mask} selects the clumps that overlap a box.  The
+leaf arrays themselves (\code{RatesData.fields}, \code{.xyz}, \code{.size})
+are read as for any medium, which is what the example below plots.
+
+\subsection{Example: \code{examples/clump\_sphere}}
+\label{sec:clump-example}
+\begin{verbatim}
+   cd examples/clump_sphere
+   ./run.sh        # two runs on 8 MPI tasks, then the figure
+\end{verbatim}
+\code{clump\_sphere.in} generates 300 clumps of radius 0.15~pc and
+$n_{\rm H} = 300$~cm$^{-3}$ in the shell 0.3--4~pc
+(\code{F\_VOL} $= 0.0158$, \code{F\_AREA} $= 0.293$; $\sum_i\Omega_i/4\pi
+= 0.290$) around a $4{\times}10^4$~K blackbody of $3{\times}10^{38}$~erg/s in
+the 13.6--100~eV band, with He, C, N, O, Ne, S, astrodust grains
+(\code{global\_dgr}, DGR $= 1$, scattering on), \code{solve\_te} and the
+transported diffuse field, $2^{19}$ packets, and writes the population
+(\code{save\_clump\_info}).  \code{clump\_table.in} reads that table back
+with \code{dust\_density\_law = 'laursen09\_live'}.
+\code{plot\_clump\_sphere.py} prints the medium keywords and
+$L({\rm H}\beta)$ summed from the emissivities with the sphere volumes, and
+draws Fig.~\ref{fig:clump-example}.  Measured on 2026-12-04 (8 MPI tasks):
+the two runs converged (\code{conv\_crit = 'vol'}) after 39 and 41
+iterations in 2.2 and 2.1~min of wall time, of which the setup before the
+first transport pass (atomic and grain tables) took 1.8 and 1.7~min.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/clump_sphere_example.pdf}
+\caption{\code{examples/clump\_sphere}: $x_{\rm HII}$ and $T_e$ of each
+clump against the distance of its center from the star, colored by
+$\log_{10}$\code{Tau\_LyEdge}; open circles: $x_{\rm HII}$ of the run with
+the table and \code{laursen09\_live}.  Inside 2~pc every clump has
+$x_{\rm HII} \ge 0.968$; farther out the mean state of a clump falls to a
+median $x_{\rm HII} = 0.58$ beyond 3.5~pc, where \code{Tau\_LyEdge} reaches
+a median of 743: in these illuminated clumps the H-ionizing field may be
+absorbed in a skin that the single zone does not resolve, so their one
+$T_e$ (median 8126~K there) and one set of ion fractions are averages over
+structure the model does not have (\code{Tau\_LyEdge} above).  Each of the 60
+points more than 0.1 below the median $x_{\rm HII}$ of its distance bin has
+a nearer clump whose projection, seen from the star, overlaps its own: they
+lie in partial shadow.}
+\label{fig:clump-example}
+\end{figure}
 
 %==========================================================================
 \section{Worked examples (the regression tests)}

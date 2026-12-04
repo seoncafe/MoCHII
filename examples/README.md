@@ -7,7 +7,8 @@ with the `out_file` basename.
 
 Most cases build a uniform-density sphere or shell directly from the namelist
 (`grid_type='car'` with `nx/ny/nz`, `xmax/ymax/zmax`, `nH_const`, and `rmax` or
-`rmin`+`rmax`), so no grid file is needed. The cases that read a grid or density
+`rmin`+`rmax`), so no grid file is needed; `clump_sphere` generates its clump
+population from the namelist. The cases that read a grid or density
 file keep that file in their own directory.
 
 | Example | What it demonstrates |
@@ -26,3 +27,4 @@ file keep that file in their own directory.
 | `isrf_cloud` | A dense neutral cloud bathed in the standard interstellar radiation field (an ISRF preset, `par%ext_spectrum='draine'`, FUV-only, requires `add_fuv`): the FUV field carries no ionizing photons but photoionizes low-threshold carbon and magnesium in a dust-attenuated skin, leaving a C II skin over a C I-dominated core (`par%metal_ne` supplies the electrons that let carbon recombine). |
 | `multiple_sources` | Two stars of different temperature and luminosity in one uniform medium (`par%nsource=2`, `src_lum`/`src_tstar`): overlapping H II regions of different size, with an He III core and a larger He II zone around the hotter star; `make_two_spectra.py` writes the tabulated multi-column spectrum alternative (`par%src_spectrum_file`). |
 | `hei_metastable` | He I 2^3S metastable diagnostic (`par%hei_metastable`): the 2^3S population, the 10833 A line-center absorption opacity, and the 2^3S photoionization rate. Three runs contrast the low-density radiative limit, the high-density collisional plateau, and soft-UV (`add_fuv`) depletion of the metastable reservoir near the star. `par%hei_metastable` writes the population; it also feeds back into the ionization balance, the thermal balance and the He I recombination photons through `par%hei_metastable_coupling` (on by default; set explicitly in these examples), and the band extends to the 4.78 eV 2^3S edge unless the input sets `add_fuv` itself (`hei_low_density` turns it off for the contrast). |
+| `clump_sphere` | Clump medium (`par%grid_type='clump'`): a central star ionizes 300 dense spherical clumps in vacuum (H, He, five metals, dust, `solve_te`). `clump_sphere.in` generates the population and writes it with `save_clump_info`; `clump_table.in` reads that table back (`clump_input_file`) with the ionization-dependent dust law `laursen09_live`. `plot_clump_sphere.py` plots x_HII and T_e of each clump against its distance from the star, colored by `Tau_LyEdge`. |

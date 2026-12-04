@@ -1002,7 +1002,7 @@ contains
   end subroutine ion_score_report_ledger
 
   subroutine ion_score_apply_hhe(gHI, gHeI, gHeII, hHI, hHeI, hHeII)
-    use octree_mod, only : leaf_half
+    use cellinfo_mod, only : leaf_volume
     implicit none
     !--- inout: each rank writes its share of a node-shared array
     real(kind=wp), intent(inout) :: gHI(:), gHeI(:), gHeII(:)
@@ -1014,7 +1014,7 @@ contains
        call abort_run('H/He path estimators are not allocated')
     !--- node-shared output: the node's ranks take disjoint leaves
     do il = shared_host_rank() + 1, score_nleaf, shared_host_size()
-       fac = 1.0_wp / ((2.0_wp*leaf_half(il))**3 * par%distance2cm**2)
+       fac = 1.0_wp / (leaf_volume(il) * par%distance2cm**2)
        gHI(il)   = hhe_rate_sum(I_GHI,il)*fac
        gHeI(il)  = hhe_rate_sum(I_GHEI,il)*fac
        gHeII(il) = hhe_rate_sum(I_GHEII,il)*fac
@@ -1039,7 +1039,8 @@ contains
     !--- transport form of
     !---   heat_dust = 4 pi J_abs rhokap / distance2cm,
     !--- since jt_ion_sum = Sum path_lum gives 4 pi J dnu after the same factor.
-    use octree_mod, only : leaf_half, amr_grid
+    use octree_mod, only : amr_grid
+    use cellinfo_mod, only : leaf_volume
     implicit none
     real(kind=wp), intent(out) :: heat_dust(:)
     real(kind=wp) :: fac
@@ -1048,7 +1049,7 @@ contains
     if (.not. allocated(dust_abs_path)) &
        call abort_run('dust-absorption path estimator is not allocated')
     do il = 1, score_nleaf
-       fac = 1.0_wp / ((2.0_wp*leaf_half(il))**3 * par%distance2cm**2)
+       fac = 1.0_wp / (leaf_volume(il) * par%distance2cm**2)
        heat_dust(il) = dust_abs_path(il)*fac &
                        * amr_grid%rhokap(il)/par%distance2cm
     end do
@@ -1301,7 +1302,7 @@ contains
     !--- turns Sum(path_lum coeff) into Int 4 pi J_nu coeff dnu, as for the
     !--- photoheating.  Summed over k it is the part of heat_* whose
     !--- photoelectrons exceed E_SECONDARY.
-    use octree_mod, only : leaf_half
+    use cellinfo_mod, only : leaf_volume
     implicit none
     real(kind=wp), intent(inout) :: edep(:,:,:)   ! node-shared, this rank's share
     real(kind=wp) :: fac
@@ -1311,7 +1312,7 @@ contains
        call abort_run('secondary-ionization path estimators are not allocated')
     !--- node-shared output: the node's ranks take disjoint leaves
     do il = shared_host_rank() + 1, score_nleaf, shared_host_size()
-       fac = 1.0_wp / ((2.0_wp*leaf_half(il))**3 * par%distance2cm**2)
+       fac = 1.0_wp / (leaf_volume(il) * par%distance2cm**2)
        edep(:,:,il) = reshape(sec_ion_sum(:,il)*fac, [N_EDEP, 3])
     end do
   end subroutine ion_score_apply_sec

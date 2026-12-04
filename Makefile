@@ -98,6 +98,8 @@ OBJS	= \
 	read_mod.o \
 	physics_amr_mod.o \
 	octree_mod.o \
+	clump_mod.o \
+	clump_population_mod.o \
 	read_generic_amr.o \
 	sed_mod.o \
 	cellinfo_mod.o \
@@ -126,6 +128,7 @@ OBJS	= \
 	ion_packet_mod.o \
 	hei_metastable_mod.o \
 	ion_score_mod.o \
+	raytrace_clump.o \
 	raytrace_amr.o \
 	ion_peel_mod.o \
 	grid_mod_car.o \

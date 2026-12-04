@@ -104,7 +104,7 @@ module diffuse_mod
   use define
   use memory_mod,    only : shared_owner, allocate_shared, free_shared, publish_shared, shared_is_live, &
                            shared_host_rank, shared_host_size
-  use octree_mod,    only : amr_grid, leaf_half, leaf_cx, leaf_cy, leaf_cz
+  use cellinfo_mod,  only : leaf_volume, leaf_random_position
   use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, &
                             gas_xHeIII, gas_ne, gas_Te, gas_nleaf
   use recomb_mod
@@ -286,7 +286,7 @@ contains
        if (nH <= 0.0_wp) cycle
        T  = gas_Te(il)
        ne = gas_ne(il)
-       vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+       vol = leaf_volume(il)*par%distance2cm**3
        kT_eV  = kboltz_cgs*T/ev2erg
        xHeIII = gas_xHeIII(il)
        nHII    = nH*gas_xHII(il)
@@ -344,7 +344,7 @@ contains
           call previous_photoionizations(il, nabs, valid)
           T   = gas_Te(il)
           ne  = gas_ne(il)
-          vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+          vol = leaf_volume(il)*par%distance2cm**3
           nplus = gas_nH(il)*[gas_xHII(il), par%abund_He*gas_xHeII(il), &
                               par%abund_He*gas_xHeIII(il)]
           !--- the case-A coefficients of the ion balance (transported
@@ -383,7 +383,7 @@ contains
     absorbed584 = 0.0_LUMINOSITY_SUM_KIND
     if (associated(dif_hei)) then
        do il = 1, gas_nleaf
-          vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+          vol = leaf_volume(il)*par%distance2cm**3
           absorbed584 = absorbed584 + real(dif_hei(4,il)*vol, LUMINOSITY_SUM_KIND)
        end do
     end if
@@ -414,7 +414,7 @@ contains
         trim(par%metal_recombination_photons) == 'valence_fractions') then
        do il = 1, gas_nleaf
           if (gas_nH(il) <= 0.0_wp) cycle
-          vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+          vol = leaf_volume(il)*par%distance2cm**3
           metal_valence_luminosity_outside = metal_valence_luminosity_outside &
              + gas_ne(il)*vol*metal_valence_outside(il, gas_Te(il))
        end do
@@ -521,7 +521,7 @@ contains
     use ion_band_mod, only : ion_bin_of
     implicit none
     type(photon_type), intent(inout) :: photon
-    real(kind=wp) :: u, cost, sint, phi, half, eph
+    real(kind=wp) :: u, upos(3), cost, sint, phi, eph
     integer :: lo, hi, mid, il, ch
 
     !--- leaf from the CDF (binary search)
@@ -536,12 +536,10 @@ contains
        end if
     end do
     il = lo
-    half = leaf_half(il)
 
-    !--- uniform position within the leaf
-    photon%x = leaf_cx(il) + (2.0_wp*rand_number() - 1.0_wp)*half
-    photon%y = leaf_cy(il) + (2.0_wp*rand_number() - 1.0_wp)*half
-    photon%z = leaf_cz(il) + (2.0_wp*rand_number() - 1.0_wp)*half
+    !--- uniform position within the leaf (three draws, for x, y, z in turn)
+    upos(1) = rand_number();  upos(2) = rand_number();  upos(3) = rand_number()
+    call leaf_random_position(il, upos, photon%x, photon%y, photon%z)
 
     cost = 2.0_wp*rand_number() - 1.0_wp
     sint = sqrt(1.0_wp - cost*cost)
@@ -713,7 +711,7 @@ contains
     implicit none
     type(photon_type), intent(inout) :: photon
     real(kind=wp),     intent(in)    :: u(:)
-    real(kind=wp) :: uu, cost, sint, phi, half, eph, kT_eV, w(NCH), ub
+    real(kind=wp) :: uu, cost, sint, phi, eph, kT_eV, w(NCH), ub
     real(kind=wp) :: be3s, be1p, be1s
     integer :: lo, hi, mid, il, ch
 
@@ -729,12 +727,9 @@ contains
        end if
     end do
     il = lo
-    half = leaf_half(il)
 
-    !--- uniform position within the leaf
-    photon%x = leaf_cx(il) + (2.0_wp*u(2) - 1.0_wp)*half
-    photon%y = leaf_cy(il) + (2.0_wp*u(3) - 1.0_wp)*half
-    photon%z = leaf_cz(il) + (2.0_wp*u(4) - 1.0_wp)*half
+    !--- uniform position within the leaf (dimensions 2-4)
+    call leaf_random_position(il, u(2:4), photon%x, photon%y, photon%z)
 
     cost = 2.0_wp*u(5) - 1.0_wp
     sint = sqrt(1.0_wp - cost*cost)

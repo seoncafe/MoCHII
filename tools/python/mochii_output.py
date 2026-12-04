@@ -21,7 +21,14 @@ Notebook / script use — import and plot directly:
 
 Maps are flux-conserving: each leaf's luminosity (emissivity x volume)
 is deposited onto the pixel grid with exact area overlap, then divided
-by the pixel area.  unit='flux' gives surface brightness [erg/s/cm^2];
+by the pixel area.
+
+Media.  A file carries the medium in the keyword GRIDTYPE ('car', 'amr' or
+'clump'); a file without it is a cube file.  A cube leaf of LeafSize s has
+the volume (s DIST_CM)^3; a clump (GRIDTYPE = 'clump') is a sphere of
+diameter s, volume (pi/6)(s DIST_CM)^3.  Volumes, luminosities and the
+cutout mask follow the medium.  The maps and slices paint leaves as cubes
+and stop with a message for a clump file.  unit='flux' gives surface brightness [erg/s/cm^2];
 unit='intensity' gives specific intensity [erg/s/cm^2/sr] (= flux/4pi,
 isotropic emission, optically thin).  Field maps are line-of-sight
 weighted averages (weight = 'EM' n_e^2, 'ne', 'nH', or 'V').
@@ -83,6 +90,49 @@ def read_sections(fname):
     return out
 
 
+def file_keyword(sec, key, default=None):
+    """Value of a header keyword wherever the file carries it.
+
+    The writers put the medium keywords (GRIDTYPE, DIST_CM and the clump
+    keywords) on different sections: the first image of '<base>_rates',
+    LeafXYZ of '<base>_emis' and '<base>_dustemis', n_2s3 of
+    '<base>_heimeta'.  Returns ``default`` when no section has ``key``.
+    """
+    for s in sec.values():
+        if key in s["attrs"]:
+            v = s["attrs"][key]
+            if isinstance(v, (bytes, np.bytes_)):
+                v = v.decode()
+            return v.strip() if isinstance(v, str) else v
+    return default
+
+
+def grid_type(sec):
+    """The medium of a file: GRIDTYPE, or 'car' (cubes) when it is absent."""
+    return str(file_keyword(sec, "GRIDTYPE", "car")).lower()
+
+
+def leaf_volume_cm3(size, dist_cm, medium):
+    """Leaf volumes [cm^3] from LeafSize [code units] and DIST_CM [cm].
+
+    Cube leaf (GRIDTYPE 'car', 'amr', or absent): (size DIST_CM)^3.
+    Clump (GRIDTYPE 'clump'): a sphere of diameter size,
+    (pi/6)(size DIST_CM)^3.
+    """
+    v = (np.asarray(size, float) * dist_cm)**3
+    if medium == "clump":
+        v = (np.pi / 6.0) * v
+    return v
+
+
+def refuse_clump_medium(obj, what):
+    """Stop a routine that paints leaves as cubes on a clump-medium file."""
+    if getattr(obj, "grid_type", "car") == "clump":
+        raise NotImplementedError(
+            f"{obj.fname}: GRIDTYPE = 'clump' (spherical clumps); {what} "
+            "paints leaves as cubes and does not support the clump medium")
+
+
 def read_lines_table(fname):
     """Parse '<base>_lines.txt' -> list of dicts (elem, stage, wl, L, ratio)."""
     rows = []
@@ -118,12 +168,14 @@ def _section_names(fname):
 # planar slices / cutouts over the leaf cells (shared by the file readers)
 # ---------------------------------------------------------------------------
 class _LeafSliceable:
-    """Slice and cutout helpers over the cubic leaf cells.
+    """Slice and cutout helpers over the leaf cells.
 
-    A subclass must set ``self.xyz`` (3, nleaf; code units) and ``self.fields``
-    (name -> 1D leaf array), and may set ``self.size`` (the full cell width;
-    None when unknown, which makes the slice fall back to a nearest-leaf
-    lookup).  A slice is the cell value AT a plane (from leaf_field.leaf_slice),
+    A subclass must set ``self.xyz`` (3, nleaf; code units), ``self.fields``
+    (name -> 1D leaf array) and ``self.grid_type`` (GRIDTYPE), and may set
+    ``self.size`` (the full cell width, or the clump diameter; None when
+    unknown, which makes the slice fall back to a nearest-leaf lookup).
+    Slices paint cubes and are refused for a clump medium; the cutout mask
+    handles both shapes.  A slice is the cell value AT a plane (from leaf_field.leaf_slice),
     distinct from the line-of-sight projection maps.
     """
 
@@ -158,6 +210,7 @@ class _LeafSliceable:
         ``bounds`` = (umin, umax, vmin, vmax) with a ``coord`` inside the box
         to render a cutout.
         """
+        refuse_clump_medium(self, "slice_field")
         value = np.asarray(self.fields[name], float)
         if value.ndim != 1:
             raise ValueError(f"'{name}' is not a scalar leaf field")
@@ -187,11 +240,19 @@ class _LeafSliceable:
         """Boolean leaf mask, True where a leaf overlaps the axis-aligned box
         (xmin, xmax, ymin, ymax, zmin, zmax).
 
-        A cutout FOR PLOTTING is obtained instead by passing ``bounds`` to
-        slice_field / plot_field_slice with a ``coord`` inside the box.
+        A cube leaf overlaps the box when the two boxes overlap; a clump when
+        the distance from its center to the box is at most its radius.  A
+        cutout FOR PLOTTING is obtained instead by passing ``bounds`` to
+        slice_field / plot_field_slice with a ``coord`` inside the box (cube
+        media only).
         """
         half = self._half
         h = half if half is not None else 0.0
+        if getattr(self, "grid_type", "car") == "clump":
+            lo = np.asarray(box[0::2], float)[:, None]
+            hi = np.asarray(box[1::2], float)[:, None]
+            gap = np.clip(lo - self.xyz, 0.0, None) + np.clip(self.xyz - hi, 0.0, None)
+            return np.sum(gap**2, axis=0) <= np.asarray(h, float)**2
         return leaf_box_mask(self.xyz[0], self.xyz[1], self.xyz[2], h, box)
 
 
@@ -202,8 +263,9 @@ class _LeafProjectable(_LeafSliceable):
     """Flux-conserving projection of a leaf field onto a pixel grid.
 
     A subclass must set ``self.xyz`` (3, nleaf; code units), ``self.size`` (the
-    full cell width, 1D), ``self.dist_cm`` (cm per code unit), and
-    ``self.vol_cm3`` (leaf volume [cm^3]).  Each leaf's total (value x volume)
+    cube width or clump diameter, 1D), ``self.dist_cm`` (cm per code unit), ``self.vol_cm3``
+    (leaf volume [cm^3]) and ``self.grid_type``.  The deposit paints each leaf
+    as a cube and is refused for a clump medium.  Each leaf's total (value x volume)
     is deposited onto the grid with exact area overlap and conserved to machine
     precision (sum of the deposit = sum of the leaf totals).  This is the same
     deposit the emissivity maps use; ``column_map`` reuses it for a line-of-
@@ -226,6 +288,7 @@ class _LeafProjectable(_LeafSliceable):
         """Flux-conserving deposit of leaf totals [any units] onto the image
         grid; returns (sum image, extent, pixel area cm^2).  The sum image
         conserves the input (sum over pixels = sum over leaves)."""
+        refuse_clump_medium(self, "the projected map (cube-footprint deposit)")
         ia, iu, iv = self._axes(axis)
         edges, extent = self._grid(iu, iv, npix)
         dpix = edges[1] - edges[0]
@@ -295,7 +358,8 @@ class EmisData(_LeafProjectable):
         self.xyz = np.asarray(xyz, dtype=float)      # (3, nleaf), code units
         self.nleaf = self.xyz.shape[1]
         self.size = np.asarray(sec["LeafSize"]["data"], float).ravel()
-        self.dist_cm = float(sec["LeafXYZ"]["attrs"].get("DIST_CM", 1.0))
+        self.dist_cm = float(file_keyword(sec, "DIST_CM", 1.0))
+        self.grid_type = grid_type(sec)
 
         self.fields = {}      # state arrays (nleaf,)
         self.emis = {}        # block -> (nl, nleaf) [erg/s/cm^3]
@@ -321,12 +385,12 @@ class EmisData(_LeafProjectable):
                     if arr.shape[0] == self.nleaf:
                         arr = arr.T
                     self.fields[name] = arr
-        self.vol_cm3 = (self.size * self.dist_cm)**3
+        self.vol_cm3 = leaf_volume_cm3(self.size, self.dist_cm, self.grid_type)
 
     def info(self):
         """Print a summary (nice in a notebook)."""
         nlines = sum(len(w) for w in self.wl.values())
-        print(f"{self.fname}: {self.nleaf} leaves, "
+        print(f"{self.fname}: {self.nleaf} leaves ({self.grid_type}), "
               f"{len(self.emis)} emissivity blocks, {nlines} lines")
         print("blocks:", ", ".join(sorted(self.emis)))
         print("fields:", ", ".join(sorted(self.fields)))
@@ -472,8 +536,9 @@ class EmisData(_LeafProjectable):
         value = the leaf emissivity of the line nearest ``wl`` [A] in
         ``block`` ('o_3', 'h', ...); returns (img, extent).  The emissivity
         file always carries leaf sizes, so the exact containing-cell slice is
-        used.
+        used.  Cube media only.
         """
+        refuse_clump_medium(self, "slice_line")
         k = self.find_line(block, wl)
         value = self.emis[block][k]
         return leaf_slice(self.xyz[0], self.xyz[1], self.xyz[2], self._half,
@@ -501,7 +566,7 @@ class RatesData(_LeafSliceable):
     carries LeafXYZ plus scalar leaf fields).
 
     Inherits the slice / cutout helpers of _LeafSliceable.  ``self.size`` is
-    the 'LeafSize' block (full cell width) when the file has one, else None --
+    the 'LeafSize' block (cube width or clump diameter) when the file has one, else None --
     in which case the slice falls back to a nearest-leaf lookup.
     """
 
@@ -517,7 +582,8 @@ class RatesData(_LeafSliceable):
             xyz = xyz.T
         self.xyz = np.asarray(xyz, dtype=float)      # (3, nleaf), code units
         self.nleaf = self.xyz.shape[1]
-        self.dist_cm = float(sec["LeafXYZ"]["attrs"].get("DIST_CM", 1.0))
+        self.dist_cm = float(file_keyword(sec, "DIST_CM", 1.0))
+        self.grid_type = grid_type(sec)
 
         if "LeafSize" in sec and sec["LeafSize"]["data"] is not None:
             self.size = np.asarray(sec["LeafSize"]["data"], float).ravel()
@@ -539,7 +605,8 @@ class RatesData(_LeafSliceable):
     def info(self):
         """Print a summary (nice in a notebook)."""
         has = "yes" if self.size is not None else "no"
-        print(f"{self.fname}: {self.nleaf} leaves, LeafSize present: {has}")
+        print(f"{self.fname}: {self.nleaf} leaves ({self.grid_type}), "
+              f"LeafSize present: {has}")
         print("fields:", ", ".join(sorted(self.fields)))
 
     def __repr__(self):
@@ -603,7 +670,8 @@ class HeiMetaData(_LeafProjectable):
         self.xyz = np.asarray(xyz, dtype=float)      # (3, nleaf), code units
         self.nleaf = self.xyz.shape[1]
         self.size = np.asarray(sec["LeafSize"]["data"], float).ravel()
-        self.dist_cm = float(sec["n_2s3"]["attrs"].get("DIST_CM", 1.0))
+        self.dist_cm = float(file_keyword(sec, "DIST_CM", 1.0))
+        self.grid_type = grid_type(sec)
         self.a31 = float(sec["n_2s3"]["attrs"].get("A31", np.nan))
 
         self.fields = {}
@@ -611,12 +679,12 @@ class HeiMetaData(_LeafProjectable):
                      "T_e"):
             if name in sec and sec[name]["data"] is not None:
                 self.fields[name] = np.asarray(sec[name]["data"], float).ravel()
-        self.vol_cm3 = (self.size * self.dist_cm)**3
+        self.vol_cm3 = leaf_volume_cm3(self.size, self.dist_cm, self.grid_type)
         self.lines10833 = read_line10833(atomic_dir)     # (3, 3): lam[A], f, A
 
     def info(self):
         n3 = self.fields["n_2s3"]
-        print(f"{self.fname}: {self.nleaf} leaves, "
+        print(f"{self.fname}: {self.nleaf} leaves ({self.grid_type}), "
               f"max n_2s3 = {n3.max():.3e} cm^-3, "
               f"max Phi_3 = {self.fields['Phi_3'].max():.3e} s^-1")
         print("fields:", ", ".join(sorted(self.fields)))

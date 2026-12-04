@@ -120,7 +120,7 @@ contains
     !--- floor; at and above it the packets would be band photons.
     E_floor = par%eion_min
     if (par%add_fuv) E_floor = par%efuv_min
-    lam_floor = 1.23984_wp/E_floor
+    lam_floor = hc_eVum/E_floor
 
     if (from_sedust) then
        call sedust_setup()
@@ -133,7 +133,7 @@ contains
        do k = 1, nl_emis
           lam_emis(k) = lam_start*(LAM_BB_MAX/lam_start) &
                         **(real(k-1,wp)/real(nl_emis-1,wp))
-          sabs_emis(k) = ion_dust_sabs_at(1.23984_wp/lam_emis(k))
+          sabs_emis(k) = ion_dust_sabs_at(hc_eVum/lam_emis(k))
        end do
     end if
 
@@ -148,7 +148,7 @@ contains
     kpass = 0
     do k = 1, nl_emis
        if (lam_emis(k) < lam_floor) cycle
-       if (gas_absorption_at(1.23984_wp/lam_emis(k)) <= 0.0_wp) then
+       if (gas_absorption_at(hc_eVum/lam_emis(k)) <= 0.0_wp) then
           kpass = k
           exit
        end if
@@ -179,7 +179,7 @@ contains
        end if
        write(*,'(a,es11.3,a,f8.3,a)') &
           ' DUSTRT: emission cut below ', lam_hardest, ' um (', &
-          1.23984_wp/lam_hardest, ' eV: band floor and gas thresholds cleared)'
+          hc_eVum/lam_hardest, ' eV: band floor and gas thresholds cleared)'
     end if
   end subroutine dust_emis_transport_setup
 
@@ -212,7 +212,8 @@ contains
   subroutine transport_dust_emission(heat_dust)
     use mpi
     use random,           only : rand_number
-    use octree_mod,       only : amr_grid, leaf_half
+    use octree_mod,       only : amr_grid
+    use cellinfo_mod,     only : leaf_volume
     use jtally_mod,       only : slab_tally_on
     use dust_temp_mod,    only : dust_temp_compute
     use dust_ir_band_mod, only : transported_band, BAND_IONIZING, BAND_DUST_IR, &
@@ -252,7 +253,7 @@ contains
        !--- rank: heat_dust is the reduced, global array).
        lcum(0) = 0.0_wp
        do il = 1, nleaf
-          vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+          vol = leaf_volume(il)*par%distance2cm**3
           lcum(il) = lcum(il-1) + max(heat_dust(il), 0.0_wp)*vol
        end do
        L_tot = lcum(nleaf)
@@ -330,7 +331,7 @@ contains
        L_abs_path = 0.0_wp
        L_new      = 0.0_wp
        do il = 1, nleaf
-          vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+          vol = leaf_volume(il)*par%distance2cm**3
           L_abs_path = L_abs_path + heat_ir(il)*vol
           L_new      = L_new + heat_dust(il)*vol
        end do
@@ -532,19 +533,18 @@ contains
   !=========================================================================
   subroutine launch_and_transport(il, cdf, pdf, Lpacket)
     use random,           only : rand_number
-    use octree_mod,       only : leaf_cx, leaf_cy, leaf_cz, leaf_half
+    use cellinfo_mod,     only : leaf_random_position
     use raytrace_amr_mod, only : transport_ion_packet
     implicit none
     integer,       intent(in) :: il
     real(kind=wp), intent(in) :: cdf(:), pdf(:), Lpacket
     type(photon_type) :: photon
-    real(kind=wp) :: u, ulo, ubin, cost, sint, phi, half, lam
+    real(kind=wp) :: u, upos(3), ulo, ubin, cost, sint, phi, lam
     integer :: lo, hi, mid, k
 
-    half = leaf_half(il)
-    photon%x = leaf_cx(il) + (2.0_wp*rand_number() - 1.0_wp)*half
-    photon%y = leaf_cy(il) + (2.0_wp*rand_number() - 1.0_wp)*half
-    photon%z = leaf_cz(il) + (2.0_wp*rand_number() - 1.0_wp)*half
+    !--- three draws, for x, y, z in turn
+    upos(1) = rand_number();  upos(2) = rand_number();  upos(3) = rand_number()
+    call leaf_random_position(il, upos, photon%x, photon%y, photon%z)
 
     cost = 2.0_wp*rand_number() - 1.0_wp
     sint = sqrt(1.0_wp - cost*cost)
@@ -572,7 +572,7 @@ contains
                                      pdf(k), pdf(k+1), ubin)
 
     photon%lambda    = lam
-    photon%energy_eV = 1.23984_wp/lam
+    photon%energy_eV = hc_eVum/lam
     photon%inu       = 1          ! no ionizing-band bin: the infrared
                                   ! estimators never address jt_ion_path
     photon%il        = k

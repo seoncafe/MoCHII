@@ -38,8 +38,8 @@ module previous_state_mod
 ! the diffuse emission, the metal stage fractions, the PAH survival factor.
 ! All of them are written to the rates file already.
 !
-! Leaves are matched by position: each new leaf takes the values of the
-! previous leaf that contains its center, so the new grid may differ from the
+! Cube leaves are matched by position: each new leaf takes the values of
+! the previous leaf that contains its center, so the new grid may differ from the
 ! old one (refined, coarsened, extended).  A new leaf with no previous
 ! counterpart -- outside the old domain, or gas where the old leaf was
 ! vacuum -- keeps the par%*_init values.  A file that carries n_H (written
@@ -58,7 +58,10 @@ module previous_state_mod
 ! state.  New vacuum leaves take the matched stored values whatever they
 ! are (they carry no gas and enter no rate).  The lookup is a hash on
 ! the integer position of the containing cell, one table per distinct leaf
-! size, so a deep octree costs no dense lattice.
+! size, so a deep octree costs no dense lattice. Clump states instead require
+! the same ordered population, checked by count, physical centers, and radii;
+! a cube state and a clump state cannot be interchanged. GRIDTYPE absent from
+! an older rates file identifies a cube state.
 !
 ! The convergence history (fixed_point_distance_mod) starts empty, and the
 ! stopping test needs NWIN = 8 iterations of the new run before it can pass,
@@ -94,7 +97,8 @@ contains
     character(len=*), intent(in) :: fname
 
     type(io_file_type) :: file
-    character(len=64)  :: extname
+    character(len=64)  :: extname, saved_grid_type
+    real(kind=wp) :: saved_distance_cm
     real(kind=wp), allocatable :: oxyz(:,:), osize(:), ox1(:), ox1p(:), ox2(:), &
                                   ox3(:), ox4(:), one(:), ote(:), g(:,:), &
                                   ophi3(:), hx(:,:), hhe1(:,:), hhe3(:,:), onh(:)
@@ -125,6 +129,22 @@ contains
        status = 0
        call io_open_old(file, trim(fname), status)
        if (status /= 0) call abort_run('restart_file: cannot open '//trim(fname))
+       ! GRIDTYPE is on the first image, together with DIST_CM. Older
+       ! rates files describe cubes and retain position-based matching.
+       saved_grid_type = ''
+       call io_get_keyword(file, 'GRIDTYPE', saved_grid_type, status)
+       if (status /= 0) saved_grid_type = ''
+       status = 0
+       if ((trim(par%grid_type) == 'clump') .neqv. &
+           (trim(saved_grid_type) == 'clump')) call abort_run( &
+          'restart_file: cube and clump states cannot be interchanged')
+       saved_distance_cm = par%distance2cm
+       if (trim(par%grid_type) == 'clump') then
+          call io_get_keyword(file, 'DIST_CM', saved_distance_cm, status)
+          if (status /= 0 .or. .not. (saved_distance_cm > 0.0_wp)) &
+             call abort_run('restart_file: clump state requires positive DIST_CM')
+       end if
+       status = 0
        do
           extname = ''
           call io_get_keyword(file, 'EXTNAME', extname, status)
@@ -169,6 +189,8 @@ contains
              allocate(ophi3(n1));  call io_read_image(file, ophi3, status)
              have_phi3 = .true.
           case default
+             ! Every other section is not part of the restored state; the
+             ! clump diagnostic Tau_LyEdge, for one, is recomputed on output.
              if (extname(1:6) == 'Gamma_' .and. index(extname, '_stages') > 0 &
                  .and. nr < size(orates)) then
                 nr = nr + 1
@@ -209,7 +231,11 @@ contains
     allocate(nx1(gas_nleaf), nx1p(gas_nleaf), nx2(gas_nleaf), nx3(gas_nleaf), &
              nx4(gas_nleaf), nne(gas_nleaf), nte(gas_nleaf), match(gas_nleaf))
     if (mpar%p_rank == 0) then
-       call match_leaves(oxyz, osize, match)
+       if (trim(par%grid_type) == 'clump') then
+          call match_clumps(oxyz, osize, saved_distance_cm, match)
+       else
+          call match_leaves(oxyz, osize, match)
+       end if
        nmatched = 0;  ngas_new = 0;  nunmatched_gas = 0;  nneutral = 0
        do il = 1, gas_nleaf
           j = match(il)
@@ -404,6 +430,36 @@ contains
     call hei_phi3_assign(restart_phi3, zero)
     deallocate(restart_phi3, zero)
   end subroutine restore_hei_phi3
+
+  ! A clump state belongs to the indexed population, not to containing
+  ! volumes. Compare the saved diameter and centers in physical units;
+  ! division by the current DIST_CM expresses the prescribed tolerance in
+  ! current code length without changing that physical comparison.
+  subroutine match_clumps(oxyz, osize, saved_distance_cm, match)
+    use octree_mod, only : leaf_cx, leaf_cy, leaf_cz
+    use cellinfo_mod, only : leaf_extent
+    use gas_state_mod, only : gas_nleaf
+    use utility, only : abort_run
+    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
+    real(kind=wp), intent(in) :: oxyz(:,:), osize(:), saved_distance_cm
+    integer, intent(out) :: match(:)
+    real(kind=wp) :: scale, tolerance, center(3), radius
+    integer :: il
+    if (size(osize) /= gas_nleaf .or. size(oxyz,1) /= gas_nleaf .or. &
+        size(oxyz,2) /= 3) call abort_run('restart_file: clump population count differs')
+    scale = saved_distance_cm/par%distance2cm
+    tolerance = 1.0e-10_wp*par%rmax
+    do il = 1, gas_nleaf
+       center = oxyz(il,:)*scale
+       radius = 0.5_wp*osize(il)*scale
+       if (.not. all(ieee_is_finite(center)) .or. .not. ieee_is_finite(radius)) &
+          call abort_run('restart_file: nonfinite clump population geometry')
+       if (norm2(center - [leaf_cx(il), leaf_cy(il), leaf_cz(il)]) > tolerance .or. &
+           abs(radius - 0.5_wp*leaf_extent(il)) > tolerance) &
+          call abort_run('restart_file: clump population centers or radii differ at the saved index')
+       match(il) = il
+    end do
+  end subroutine match_clumps
 
   !=========================================================================
   ! match(il) = the previous leaf whose cube contains the center of new leaf

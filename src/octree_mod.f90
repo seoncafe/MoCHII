@@ -56,6 +56,7 @@ module octree_mod
     ! no neighbor table are built; the leaf finder and the face-neighbor
     ! step become integer arithmetic (the DDA traversal — amr_cell_exit
     ! already computes the exact plane-crossing step).
+    logical  :: clump = .false.
     logical  :: car = .false.
     integer  :: nx = 0, ny = 0, nz = 0
     real(wp) :: dcell = 0.0_wp
@@ -155,7 +156,7 @@ contains
 
   pure integer function leaf_cell(il)      ! leaf index -> cell index
     integer, intent(in) :: il
-    if (amr_grid%car) then
+    if (amr_grid%car .or. amr_grid%clump) then
        leaf_cell = il
     else
        leaf_cell = amr_grid%icell_of_leaf(il)
@@ -723,7 +724,39 @@ contains
     call move_alloc(tmp_r, t_ch)
   end subroutine grow_local_arrays
 
-  ! The caller finishes every old-tree reader before entering release.
+  ! Each sphere owns a geometric zone and an opacity slot with the same index.
+  subroutine amr_build_clump(n, x, y, z, r)
+    integer, intent(in) :: n
+    real(wp), intent(in) :: x(n), y(n), z(n), r(n)
+    amr_grid%car = .false.
+    amr_grid%clump = .true.
+    amr_grid%nleaf = n
+    amr_grid%ncells = n
+    amr_grid%levelmax = 0
+    amr_grid%L_box = 2*par%rmax
+    amr_grid%xmin = -par%rmax
+    amr_grid%xmax = par%rmax
+    amr_grid%xrange = amr_grid%L_box
+    amr_grid%ymin = -par%rmax
+    amr_grid%ymax = par%rmax
+    amr_grid%yrange = amr_grid%L_box
+    amr_grid%zmin = -par%rmax
+    amr_grid%zmax = par%rmax
+    amr_grid%zrange = amr_grid%L_box
+    call allocate_shared(amr_grid%storage(5), amr_grid%cx, [n])
+    call allocate_shared(amr_grid%storage(6), amr_grid%cy, [n])
+    call allocate_shared(amr_grid%storage(7), amr_grid%cz, [n])
+    call allocate_shared(amr_grid%storage(8), amr_grid%ch, [n])
+    if (mpar%h_rank == 0) then
+       amr_grid%cx(:) = x
+       amr_grid%cy(:) = y
+       amr_grid%cz(:) = z
+       amr_grid%ch(:) = r
+    end if
+    call publish_shared(amr_grid%storage(5:8))
+    call amr_alloc_phys()
+  end subroutine amr_build_clump
+
   subroutine amr_release()
     call free_shared(amr_grid%storage(1), amr_grid%parent)
     call free_shared(amr_grid%storage(2), amr_grid%children)
@@ -738,6 +771,7 @@ contains
     call free_shared(amr_grid%storage(11), amr_grid%rhokap)
     amr_grid%ncells=0
     amr_grid%nleaf=0
+    amr_grid%clump=.false.
   end subroutine amr_release
 
   subroutine amr_opacity_sync()

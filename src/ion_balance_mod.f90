@@ -1126,7 +1126,7 @@ contains
   !=========================================================================
   subroutine hydrogen_balance_residual_grid(eps_max, eps_vol)
     use mpi
-    use octree_mod, only : leaf_half
+    use cellinfo_mod, only : leaf_volume
     implicit none
     real(kind=wp), intent(out) :: eps_max, eps_vol
     real(kind=wp) :: eps, vol, sums(2)
@@ -1143,7 +1143,7 @@ contains
        eps = hydrogen_balance_residual(il, gas_Te(il), gas_nH(il), &
                                        gas_xHI(il), gas_xHII(il), gas_ne(il))
        eps_max = max(eps_max, eps)
-       vol = (2.0_wp*leaf_half(il))**3
+       vol = leaf_volume(il)
        sums(1) = sums(1) + vol*eps
        sums(2) = sums(2) + vol
     end do
@@ -1172,7 +1172,8 @@ contains
   subroutine gas_equilibrium_update(max_dx, dx_vol, dhe_vol, drift_vol, &
                                     xhi_counts)
     use mpi
-    use octree_mod, only : amr_grid, leaf_half
+    use octree_mod, only : amr_grid
+    use cellinfo_mod, only : leaf_volume
     implicit none
     real(kind=wp), intent(out) :: max_dx, dx_vol, dhe_vol(2), drift_vol(3)
     integer,       intent(out) :: xhi_counts(3)
@@ -1236,7 +1237,7 @@ contains
                                                band_path_luminosity(il) > 0.0_wp, &
                                                xhi_counts)
        max_dx = max(max_dx, abs(xHII_new(il) - gas_xHII(il)))
-       vol = (2.0_wp*leaf_half(il))**3
+       vol = leaf_volume(il)
        sums(1) = sums(1) + vol*abs(xHII_new(il) - gas_xHII(il))
        sums(2) = sums(2) + vol*xHII_new(il)
        sums(3) = sums(3) + vol*abs(xHeI_new(il) - gas_xHeI(il))

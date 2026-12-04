@@ -4,7 +4,7 @@
 Source: spec_young_fsps.dat (FSPS SSP, MIST/MILES, solar Z, Kroupa IMF, 10 Myr;
 from MoCafe v2.00 data/), columns lambda[um], L_lambda [shape only].
 MoCHII's par%ion_spectrum wants (E[eV], L_E), so:
-    E[eV]  = 1.23984 / lambda[um]       (= hc/lambda)
+    E[eV]  = 1.239841984332 / lambda[um]       (= hc/lambda)
     L_E    ~ L_lambda * lambda**2        (L_E dE = L_lambda dlambda)
 The absolute scale is arbitrary -- MoCHII renormalizes the shape so the band
 [eion_min, eion_max] carries par%luminosity.
@@ -12,7 +12,7 @@ The absolute scale is arbitrary -- MoCHII renormalizes the shape so the band
 import numpy as np
 src = np.loadtxt('spec_young_fsps.dat')
 lam_um, Llam = src[:, 0], src[:, 1]
-E  = 1.23984 / lam_um
+E  = 1.239841984332 / lam_um
 LE = Llam * lam_um**2
 order = np.argsort(E);  E, LE = E[order], LE[order]
 band = (E >= 10.0) & (E <= 200.0)          # cover 13.6-100 eV with a margin

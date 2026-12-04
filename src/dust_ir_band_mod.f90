@@ -247,13 +247,14 @@ contains
   ! extinction per cm at the reference wavelength that sigma_abs,dust scales.
   !=========================================================================
   subroutine dust_ir_heating(heat_ir)
-    use octree_mod, only : leaf_half, amr_grid
+    use octree_mod, only : amr_grid
+    use cellinfo_mod, only : leaf_volume
     implicit none
     real(kind=wp), intent(out) :: heat_ir(:)
     real(kind=wp) :: fac
     integer :: il
     do il = 1, ir_nleaf
-       fac = 1.0_wp / ((2.0_wp*leaf_half(il))**3 * par%distance2cm**2)
+       fac = 1.0_wp / (leaf_volume(il) * par%distance2cm**2)
        heat_ir(il) = ir_abs_path(il)*fac*amr_grid%rhokap(il)/par%distance2cm
     end do
   end subroutine dust_ir_heating

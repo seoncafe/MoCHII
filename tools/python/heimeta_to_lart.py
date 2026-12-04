@@ -43,6 +43,10 @@ Usage:
   python3 heimeta_to_lart.py <base>_heimeta.h5 [-o out.h5] [--format car|amr]
                              [--field n_2s3] [--verify]
 
+Media: LaRT reads cube cells.  A heimeta file of the clump medium
+(GRIDTYPE = 'clump', spheres of diameter LeafSize in vacuum) has no cube
+layout and is refused; a file without GRIDTYPE is a cube file.
+
 Verification (--verify) re-reads the written file by mirroring the LaRT reader
 logic and confirms the leaf values round-trip (G1).
 """
@@ -54,7 +58,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mochii_output import read_sections
+from mochii_output import read_sections, file_keyword, grid_type
 
 
 # ---------------------------------------------------------------------------
@@ -67,11 +71,15 @@ def load_heimeta(fname):
     code units), size (1D full cell width, code units), dist_cm, a31.
     """
     sec = read_sections(fname)
+    if grid_type(sec) == "clump":
+        raise ValueError(
+            "%s: GRIDTYPE = 'clump' (spherical clumps in vacuum); LaRT grids "
+            "are cube cells, so the clump medium cannot be converted" % fname)
     xyz = np.asarray(sec["LeafXYZ"]["data"], float)
     if xyz.shape[0] != 3:
         xyz = xyz.T
     size = np.asarray(sec["LeafSize"]["data"], float).ravel()
-    dist_cm = float(sec["n_2s3"]["attrs"].get("DIST_CM", 1.0))
+    dist_cm = float(file_keyword(sec, "DIST_CM", 1.0))
     a31 = float(sec["n_2s3"]["attrs"].get("A31", np.nan))
 
     fields = {}

@@ -33,7 +33,7 @@ module grain_model_mod
 ! wavelengths, as a run that transports the ionizing band.
 !
 ! No lam_min is passed, and none is needed.  (a) With include_euv the astrodust
-! axis already reaches 1.0e-4 um (12398.4 eV), so lam_min = 1.23984/par%eion_max
+! axis already reaches 1.0e-4 um (12398.4 eV), so lam_min = hc_eVum/par%eion_max
 ! would do nothing at any par%eion_max below that.  (b) lam_min is a COVERAGE
 ! requirement rather than a grid: a model that cannot reach the asked-for
 ! wavelength refuses to build (Zubko's grid IS its optics table, so it refuses

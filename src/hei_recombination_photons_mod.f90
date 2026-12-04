@@ -257,7 +257,7 @@ contains
   !--- (branching about 1/915); the trapped conversion remains in r2q.
   subroutine hei_leaf_excited_decays(il, T, nH, ne, xHI, xHeI, xHeII, aB, r3s, r1p, r2q, escape584)
     use hei_cascade_mod, only : hei_584_line_is_thin
-    use octree_mod, only : leaf_half
+    use cellinfo_mod, only : leaf_extent
     integer,       intent(in)  :: il
     real(kind=wp), intent(in)  :: T, nH, ne, xHI, xHeI, xHeII, aB
     real(kind=wp), intent(out) :: r3s, r1p, r2q
@@ -266,7 +266,7 @@ contains
     logical :: thin
 
     nHe = par%abund_He*nH
-    thin = hei_584_line_is_thin(T, nHe*xHeI, 2.0_wp*leaf_half(il)*par%distance2cm)
+    thin = hei_584_line_is_thin(T, nHe*xHeI, leaf_extent(il)*par%distance2cm)
     if (par%hei_metastable_coupling) then
        call hei_excited_decays_coupled(il, T, ne, nH*xHI, nHe*xHeI, &
             nHe*xHeII, xHI, xHeI, r3s, r1p, r2q, thin)

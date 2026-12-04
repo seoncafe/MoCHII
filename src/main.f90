@@ -462,6 +462,12 @@ program main
      end if
   end if
   call gas_rates_write()
+  if (amr_grid%clump) then
+     block
+       use raytrace_clump_mod, only : clump_walk_report
+       call clump_walk_report()
+     end block
+  end if
   if (slab_tally_on) then
      call slab_walk_report()
      call slab_tally_reduce()

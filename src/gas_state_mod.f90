@@ -87,11 +87,11 @@ contains
   ! each leaf, as MOCASSIN starts.  T_e starts at par%te_start with
   ! solve_te and is held at par%te_fixed without it.
   !=========================================================================
-  subroutine gas_state_setup(nH, nleaf, xHI)
+  subroutine gas_state_setup(nH, nleaf, xHI, Te)
     implicit none
     real(kind=wp), intent(in)           :: nH(:)
     integer,       intent(in)           :: nleaf
-    real(kind=wp), intent(in), optional :: xHI(:)
+    real(kind=wp), intent(in), optional :: xHI(:), Te(:)
     integer :: il
 
     gas_nleaf = nleaf
@@ -135,6 +135,7 @@ contains
        end do
        if (par%solve_te) then
           gas_Te(:) = par%te_start
+          if (present(Te)) gas_Te(:) = Te
        else
           gas_Te(:) = par%te_fixed
        end if
@@ -143,7 +144,9 @@ contains
 
     if (mpar%p_rank == 0) then
        write(*,'(a,i12)')    ' GAS: leaf state allocated, nleaf = ', nleaf
-       if (present(xHI)) then
+       if (present(xHI) .and. par%grid_type == 'clump') then
+          write(*,'(a)') ' GAS: x_HI initialized from the clump table'
+       else if (present(xHI)) then
           write(*,'(a)')     ' GAS: x_HI initialized from the AMR file column'
        else
           write(*,'(a,es13.6)') ' GAS: x_HI initialized to ', par%xHI_init
@@ -159,7 +162,9 @@ contains
           write(*,'(a,2es13.6)') ' GAS: x_HeI, x_HeII initialized to ', &
                              par%xHeI_init, par%xHeII_init
        end if
-       if (par%solve_te) then
+       if (present(Te) .and. par%solve_te) then
+          write(*,'(a,2es14.5)') ' GAS: min and max initial T_e from clump table [K] ', minval(gas_Te), maxval(gas_Te)
+       else if (par%solve_te) then
           write(*,'(a,f10.1,a)') ' GAS: T_e initialized to ', par%te_start, &
              ' K (te_start, the start of the thermal solve)'
        else

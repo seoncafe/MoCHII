@@ -86,9 +86,9 @@ contains
   !--- grid reads a leaf-list file (par%amr_file); a 'car' grid may instead be
   !--- built from the namelist (par%nx/ny/nz + par%xmax/ymax/zmax).
   if (trim(par%grid_type) == 'uniform') par%grid_type = 'car'
-  if (trim(par%grid_type) /= 'amr' .and. trim(par%grid_type) /= 'car') then
+  if (trim(par%grid_type) /= 'amr' .and. trim(par%grid_type) /= 'car' .and. par%grid_type /= 'clump') then
      call refuse_input( &
-        'MoCHII requires par%grid_type = ''amr'' or ''car''.')
+        'MoCHII requires par%grid_type = ''amr'', ''car'', or ''clump''.')
   endif
   !--- par%density_file: a uniform 3D density cube (FITS/HDF5) for the 'car'
   !--- grid; nx/ny/nz come from the file, so it is an alternative to both the
@@ -101,7 +101,14 @@ contains
      call refuse_input( &
         'set either par%amr_file (leaf list) or par%density_file (cube), not both.')
   endif
-  if (len_trim(par%amr_file) == 0) then
+  if (par%grid_type == 'clump') then
+     if (.not.(par%rmax > 0 .and. par%rmin >= 0 .and. par%rmin < par%rmax)) &
+          call refuse_input('Clumps require 0 <= rmin < rmax.')
+     if (len_trim(par%amr_file) > 0 .or. par%nH_const >= 0) &
+          call refuse_input('Clumps require clump density inputs. Omit amr_file and nH_const.')
+     if (par%xy_periodic .or. par%source_geometry == 'slab') call refuse_input('Clumps require spherical boundaries.')
+     if (.not.(par%cone_opening >= 0 .and. par%cone_opening <= 90)) call refuse_input('cone_opening must be in [0,90].')
+  else if (len_trim(par%amr_file) == 0) then
      if (trim(par%grid_type) == 'amr') then
         call refuse_input( &
            'grid_type=''amr'' requires par%amr_file (refinement structure).')
@@ -125,7 +132,7 @@ contains
            'par%nz>=1, par%ymax>0, and par%zmax>0.')
      end if
   endif
-  if (trim(par%grid_type) == 'car' .and. par%refine_front) then
+  if (trim(par%grid_type) /= 'amr' .and. par%refine_front) then
      call refuse_input( &
         'refine_front needs the octree (par%grid_type = ''amr'').')
   endif
@@ -443,6 +450,8 @@ contains
     !--- the spherical entry surface needs its radius (only when the external
     !--- field is on; the value set of ext_geometry is checked above).
     if (ext_on) then
+       if (par%grid_type == 'clump' .and. par%ext_geometry == 'rec') &
+            call refuse_input('An external field on a clump medium requires ext_geometry = sph.')
        if (trim(par%ext_geometry) == 'sph' .and. par%rmax <= 0.0_wp) then
           call refuse_input( &
              'ext_geometry=''sph'' requires par%rmax > 0.')
@@ -609,6 +618,16 @@ contains
        endif
        if (nset == par%nsource) par%luminosity = sum(par%src_lum(1:par%nsource))  ! informational total
     endif
+
+    if (par%grid_type == 'clump' .and. par%nsource == 1 .and. .not.ext_on) then
+       if (norm2([par%xs_point, par%ys_point, par%zs_point]) > par%rmax) &
+            call refuse_input('Point source outside clump domain rmax.')
+    else if (par%grid_type == 'clump') then
+       do is = 1, par%nsource
+          if (norm2([par%src_x(is),par%src_y(is),par%src_z(is)]) > par%rmax) &
+               call refuse_input('Point source outside clump domain rmax.')
+       end do
+    end if
 
     !--- route the external-only run (no point source) through the legacy
     !--- external fast path by encoding the geometry in source_geometry.
@@ -949,6 +968,7 @@ contains
     logical :: given_hei, given_heii, transported
     logical :: given_fuv, given_efuv, given_nfuv, uses_23s
     logical :: given_pe, given_gge, given_xhei, given_xheii
+    logical :: check_generation_keys, generation_key_given
     logical :: given_tefix, given_testart
     logical :: metal_below_hi_edge, fuv_absorbers
     character(len=128) :: fuv_reasons
@@ -967,8 +987,69 @@ contains
     ab_hi  = abundances()
 
     par = par0
+    check_generation_keys = par_hi%grid_type /= 'clump' .or. par_hi%clump_input_file /= ''
+    if (par_hi%grid_type == 'clump') then
+       par%nx = -1
+       par%ny = -1
+       par%nz = -1
+       par%xmax = -1
+       par%ymax = -1
+       par%zmax = -1
+    else
+       par%clump_input_file = '#absent#'
+       par%save_clump_info = .not.par0%save_clump_info
+    end if
+    if (check_generation_keys) then
+       par%clump_radius = -987654
+       par%clump_nH = -987654
+       par%clump_f_vol = -987654
+       par%clump_f_cov = -987654
+       par%clump_radius_alpha = -987654
+       par%clump_radius_r0 = -987654
+       par%clump_density_alpha = -987654
+       par%clump_density_r0 = -987654
+       par%clump_number_alpha = -987654
+       par%clump_number_r0 = -987654
+       par%clump_N_clumps = -987654
+       par%clump_seed = -987654
+       par%clump_radius_profile = '#absent#'
+       par%clump_density_profile = '#absent#'
+       par%clump_number_profile = '#absent#'
+       par%clump_profile_file = '#absent#'
+       par%cone_opening = -987654
+    end if
     call set_implicit_items(.false., -2.0_wp)
     call read_namelist_file()
+    if (par_hi%grid_type == 'clump') then
+       if (par_hi%nx == par%nx .or. par_hi%ny == par%ny .or. par_hi%nz == par%nz .or. &
+           par_hi%xmax == par%xmax .or. par_hi%ymax == par%ymax .or. par_hi%zmax == par%zmax) &
+           call refuse_input('Omit nx, ny, nz, xmax, ymax and zmax for clumps. Use rmax.')
+    end if
+    if (check_generation_keys) then
+       generation_key_given = par_hi%clump_radius == par%clump_radius .or. &
+           par_hi%clump_nH == par%clump_nH .or. &
+           par_hi%clump_f_vol == par%clump_f_vol .or. &
+           par_hi%clump_f_cov == par%clump_f_cov .or. &
+           par_hi%clump_radius_alpha == par%clump_radius_alpha .or. &
+           par_hi%clump_radius_r0 == par%clump_radius_r0 .or. &
+           par_hi%clump_density_alpha == par%clump_density_alpha .or. &
+           par_hi%clump_density_r0 == par%clump_density_r0 .or. &
+           par_hi%clump_number_alpha == par%clump_number_alpha .or. &
+           par_hi%clump_number_r0 == par%clump_number_r0 .or. &
+           par_hi%clump_N_clumps == par%clump_N_clumps .or. &
+           par_hi%clump_seed == par%clump_seed .or. &
+           par_hi%clump_radius_profile == par%clump_radius_profile .or. &
+           par_hi%clump_density_profile == par%clump_density_profile .or. &
+           par_hi%clump_number_profile == par%clump_number_profile .or. &
+           par_hi%clump_profile_file == par%clump_profile_file .or. &
+           par_hi%cone_opening == par%cone_opening
+       if (par_hi%grid_type == 'clump') then
+          if (generation_key_given) call refuse_input('Generation keys cannot be used with clump_input_file.')
+       else if (generation_key_given .or. par_hi%clump_input_file == par%clump_input_file .or. &
+                (par_hi%save_clump_info .eqv. par%save_clump_info)) then
+          call refuse_input('Clump population keys require grid_type = clump.')
+       end if
+    end if
     ab_lo = abundances()
 
     given_um   = par_hi%use_metals .eqv. par%use_metals
@@ -1313,7 +1394,6 @@ contains
     call item(par%mrw_gamma /= d%mrw_gamma, 'mrw_gamma')
     call item(par%use_amr_grid .neqv. d%use_amr_grid, 'use_amr_grid', &
          'the octree is par%grid_type = ''amr''')
-    call item(par%cone_opening /= d%cone_opening, 'cone_opening')
     call item(par%output_normalization /= d%output_normalization, &
          'output_normalization')
     call item(par%radiation_angular_PDF_file /= d%radiation_angular_PDF_file, &

@@ -244,7 +244,7 @@ contains
   subroutine gas_thermal_update(max_dx, max_dte, dx_vol, dte_vol, dhe_vol, &
                                 drift_vol, xhi_counts, dte_signed)
     use mpi
-    use octree_mod, only : leaf_half
+    use cellinfo_mod, only : leaf_volume, leaf_extent
     use photo_xsec, only : sigma_HI, sigma_HeI
     implicit none
     real(kind=wp), intent(out) :: max_dx, max_dte, dx_vol, dte_vol, dhe_vol(2)
@@ -419,7 +419,7 @@ contains
        call net_rate(il, te, caseA, xHI, xHII, xHeI, xHeII, xHeIII, ne, net_mid, &
                      h_star, h_ots, gterm, ion_settled)
        if (.not. ion_settled) flag_local(7) = flag_local(7) + 1.0_wp
-       vol = (2.0_wp*leaf_half(il))**3
+       vol = leaf_volume(il)
        grain_local(1) = grain_local(1) + vol*h_star
        grain_local(2:4) = grain_local(2:4) + vol*gterm
        flag_local(1) = flag_local(1) + vol
@@ -428,7 +428,7 @@ contains
           flag_local(3) = flag_local(3) + vol
        end if
        if (h_ots > h_star) then
-          tau_leaf = 2.0_wp*leaf_half(il)*par%distance2cm*nH &
+          tau_leaf = leaf_extent(il)*par%distance2cm*nH &
                      *(xHI*sigma_HI(E_HEII_LYA) &
                        + par%abund_He*xHeI*sigma_HeI(E_HEII_LYA))
           if (tau_leaf < TAU_THIN) then

@@ -105,7 +105,8 @@ module hei_metastable_mod
   use memory_mod,   only : shared_owner, allocate_shared, free_shared, publish_shared, shared_is_live, &
                           shared_host_rank, shared_host_size, &
                           sum_into_shared
-  use octree_mod,   only : amr_grid, leaf_half, leaf_cx, leaf_cy, leaf_cz
+  use octree_mod,   only : amr_grid, leaf_cx, leaf_cy, leaf_cz
+  use cellinfo_mod, only : leaf_volume, write_leaf_size, write_medium_keywords
   use photo_xsec,   only : sigma_vfky96
   implicit none
   private
@@ -446,7 +447,7 @@ contains
     call phi3_leaf_windows(n)
     call phi3_leaf_sync()
     do il = shared_host_rank() + 1, n, shared_host_size()
-       fac = 1.0_wp/((2.0_wp*leaf_half(il))**3*par%distance2cm**2)
+       fac = 1.0_wp/(leaf_volume(il)*par%distance2cm**2)
        phi3_leaf(il)  = phi3_sum(il)*fac
        heat3_leaf(il) = heat3_sum(il)*fac
     end do
@@ -610,7 +611,7 @@ contains
 
     call io_append_image(file, n2s3, status, bitpix=-64)
     call io_put_keyword(file,'EXTNAME','n_2s3','He I 2^3S density [cm^-3]',status)
-    call io_put_keyword(file,'DIST_CM',par%distance2cm,'distance unit (cm)',status)
+    call write_medium_keywords(file, status)
     call io_put_keyword(file,'A31',hm_A31,'2^3S->1^1S radiative rate [s^-1]',status)
 
     call io_append_image(file, phi3, status, bitpix=-64)
@@ -618,11 +619,11 @@ contains
 
     call io_append_image(file, a3, status, bitpix=-64)
     call io_put_keyword(file,'EXTNAME','alpha_3', &
-         'recombination into 2^3S, f_3S alpha_B(He II) [cm^3 s^-1]',status)
+         'f_3S alpha_B(He II) into 2^3S [cm^3 s^-1]',status)
 
     call io_append_image(file, heat3, status, bitpix=-64)
     call io_put_keyword(file,'EXTNAME','Gamma_3', &
-         '2^3S photoionization heating [erg s^-1 per atom]',status)
+         '2^3S photoionization heating [erg/s per atom]',status)
 
     allocate(tmp(nleaf))
     tmp = gas_nH(1:nleaf)
@@ -644,14 +645,7 @@ contains
     call io_put_keyword(file,'EXTNAME','LeafXYZ','leaf center x,y,z (code units)',status)
     deallocate(lxyz)
 
-    allocate(tmp(nleaf))
-    do il = 1, nleaf
-       tmp(il) = 2.0_wp*leaf_half(il)                  ! full width, code units
-    end do
-    call io_append_image(file, tmp, status, bitpix=-64)
-    call io_put_keyword(file,'EXTNAME','LeafSize', &
-         'leaf full width (code units); V = (size*DIST_CM)^3',status)
-    deallocate(tmp)
+    call write_leaf_size(file, status)
 
     call io_close(file, status)
     if (status /= 0) call abort_run('failed to write He I metastable file: '//trim(filename))

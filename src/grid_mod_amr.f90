@@ -1,23 +1,19 @@
 ! MoCHII: copied from MoCafe_v2.00/src/grid_mod_amr.f90 (2026-07-11)
 module grid_mod_amr
 !---------------------------------------------------------------------------
-! AMR grid setup (dust-only, par%grid_type = 'amr').
-!
-! Reads a generic AMR file (FITS/HDF5/text) of leaf cells, builds the octree
-! (octree_mod), computes the grey dust opacity of each leaf according to par%dust_density_law,
-! and normalizes it to the system target par%taumax (radial pole) or
-! par%tauhomo (volume average).  A small vestigial Cartesian box grid is then
-! built (grid_create) only so the observer/output code runs unchanged --
-! the transport uses amr_grid, not grid%rhokap.
-!
-! The box is recentered on the origin (box centered at 0).
+! Build the leaf geometry, gas state, reference dust extinction and observer
+! box for Cartesian, octree and spherical clump media. Normalize the dust
+! using the polar column or the optical depth of the homogenized medium.
 !---------------------------------------------------------------------------
   use utility, only : abort_run
   use grid_mod
   use octree_mod
+  use cellinfo_mod, only : leaf_volume
   use read_generic_amr_mod
   use physics_amr_mod
-  use gas_state_mod, only : gas_state_setup   ! MoCHII
+  use clump_mod, only : clump_search_build, clump_release, ray_sphere_isect
+  use clump_population_mod, only : clump_population
+  use gas_state_mod, only : gas_state_setup, gas_xHI   ! MoCHII
   implicit none
 
   public :: grid_create_amr, grid_destroy_amr
@@ -33,6 +29,7 @@ contains
   type(grid_type), intent(inout) :: grid
 
   real(wp), allocatable :: xleaf(:), yleaf(:), zleaf(:)
+  real(wp), allocatable :: radius(:), Te(:)
   integer,  allocatable :: lev(:)
   real(wp), allocatable :: nH(:)
   real(wp), allocatable :: Zarr(:), xHIarr(:), ndustarr(:)
@@ -44,7 +41,15 @@ contains
   real(wp) :: saved_distance2cm
 
   !--- par%amr_type is 'generic' here: setup_mod::read_input refuses the rest.
-  if (len_trim(par%amr_file) > 0) then
+  if (par%grid_type == 'clump') then
+     call clump_population(xleaf,yleaf,zleaf,radius,nH,xHIarr,Te,ndustarr)
+     nleaf = size(nH)
+     half = par%rmax
+     boxlen = 2*half
+     par%xmax = half
+     par%ymax = half
+     par%zmax = half
+  else if (len_trim(par%amr_file) > 0) then
      !--- read leaf data from a file (every rank; identical read-only data).
      call generic_amr_read(trim(par%amr_file), xleaf, yleaf, zleaf, lev, &
           nH, nleaf, boxlen, &
@@ -153,7 +158,10 @@ contains
   !--- build the octree + neighbor table (shared memory), or — for
   !--- grid_type='car' — the raster-ordered Cartesian grid with DDA
   !--- traversal (no tree, no neighbor table).
-  if (trim(par%grid_type) == 'car') then
+  if (par%grid_type == 'clump') then
+     call amr_build_clump(nleaf,xleaf,yleaf,zleaf,radius)
+     call clump_search_build()
+  else if (trim(par%grid_type) == 'car') then
      if (len_trim(par%amr_file) > 0) then
         !--- file 'car' grid: a single-level octree-style leaf list, permuted
         !--- from file row to raster slot so that leaf index = raster index.
@@ -212,16 +220,12 @@ contains
                          -half, half, -half, half, -half, half)
      call amr_build_neighbors
   end if
-  call amr_alloc_phys()
+  if (.not.amr_grid%clump) call amr_alloc_phys()
 
   !--- MoCHII: persist the gas leaf state (nH, ion fractions) BEFORE the
   !--- transient read arrays are deallocated below.  MoCafe deallocates
   !--- nH/xHI after the dust-density step; the gas physics needs them.
-  if (have_xHI) then
-     call gas_state_setup(nH, nleaf, xHI=xHIarr)
-  else
-     call gas_state_setup(nH, nleaf)
-  end if
+  call gas_state_setup(nH, nleaf, xHI=xHIarr, Te=Te)
 
   !--- grey dust opacity of each leaf (h_rank=0 fills the shared array).
   if (mpar%h_rank == 0) then
@@ -251,7 +255,7 @@ contains
            end if
            rho = ndustarr(il) * par%cext_dust * par%distance2cm
         case ('laursen09')
-           if (.not. have_xHI) then
+           if (.not. have_xHI .and. .not.amr_grid%clump) then
               call abort_run( &
                  'dust_density_law=''laursen09'' requires an xHI column '// &
                  '(T->xHI CIE is deferred with temperature).')
@@ -261,7 +265,7 @@ contains
            else
               Zuse = par%Z_global
            end if
-           rho = laursen09_ndust(nH(il), xHIarr(il), Zuse, par%Z_ref, par%f_ion_dust) &
+           rho = laursen09_ndust(nH(il), gas_xHI(il), Zuse, par%Z_ref, par%f_ion_dust) &
                  * par%cext_dust * par%distance2cm
         case default   ! 'global_dgr'
            rho = nH(il) * par%cext_dust * par%DGR * par%distance2cm
@@ -274,13 +278,22 @@ contains
   !--- normalize to the system target (rank 0 computes the factor; broadcast).
   opac_norm = 1.0_wp
   if (mpar%p_rank == 0) then
-     if (par%taumax > 0.0_wp) then
+     if (amr_grid%clump) then
+        call clump_dust_depths(taupole, tauhomo_real)
+        if (par%taumax > 0.0_wp) then
+           if (taupole <= 0.0_wp) call abort_run('Clump pole has zero optical depth. Use tauhomo for shell normalization.')
+           opac_norm = par%taumax/taupole
+        else if (par%tauhomo > 0.0_wp) then
+           if (tauhomo_real <= 0.0_wp) call abort_run('Positive tauhomo requires nonzero clump dust opacity.')
+           opac_norm = par%tauhomo/tauhomo_real
+        end if
+     else if (par%taumax > 0.0_wp) then
         taupole = amr_pole_tau()
         if (taupole > 0.0_wp) opac_norm = par%taumax / taupole
      else if (par%tauhomo > 0.0_wp) then
         volsum = 0.0_wp;  kapsum = 0.0_wp
         do il = 1, nleaf
-           vol = (2.0_wp * leaf_half(il))**3
+           vol = leaf_volume(il)
            if (amr_grid%rhokap(il) > 0.0_wp) then
               volsum = volsum + vol
               kapsum = kapsum + amr_grid%rhokap(il) * vol
@@ -314,11 +327,15 @@ contains
   if (mpar%h_rank == 0) grid%rhokap(:,:,:) = 0.0_wp
   call grid_shared_sync()
 
-  if (mpar%p_rank == 0) then
+  if (mpar%p_rank == 0 .and. amr_grid%clump) then
+     call clump_dust_depths(par%taumax, par%tauhomo)
+     write(*,'(a,es24.16)') ' Clump derived: taumax (pole) = ', par%taumax
+     write(*,'(a,es24.16)') ' Clump derived: tauhomo (shell) = ', par%tauhomo
+  else if (mpar%p_rank == 0) then
      taupole      = amr_pole_tau()
      volsum = 0.0_wp;  kapsum = 0.0_wp
      do il = 1, nleaf
-        vol = (2.0_wp * leaf_half(il))**3
+        vol = leaf_volume(il)
         if (amr_grid%rhokap(il) > 0.0_wp) then
            volsum = volsum + vol
            kapsum = kapsum + amr_grid%rhokap(il) * vol
@@ -335,11 +352,27 @@ contains
   call MPI_BCAST(par%taumax,  1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
   call MPI_BCAST(par%tauhomo, 1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
 
-  if (allocated(xleaf)) deallocate(xleaf, yleaf, zleaf, lev, nH)
-  if (allocated(Zarr))     deallocate(Zarr)
-  if (allocated(xHIarr))   deallocate(xHIarr)
-  if (allocated(ndustarr)) deallocate(ndustarr)
   end subroutine grid_create_amr
+
+  ! Forward chords on the central +z ray. Containment places every exit
+  ! within rmax. The shell depth is its mean extinction times rmax-rmin.
+  subroutine clump_dust_depths(pole, shell)
+    use define, only : par, wp
+    real(wp), intent(out) :: pole, shell
+    integer :: il
+    logical :: hit
+    real(wp) :: entry, exit, chord, inner_fraction
+    pole = 0.0_wp
+    shell = 0.0_wp
+    inner_fraction = par%rmin/par%rmax
+    do il = 1, amr_grid%nleaf
+       call ray_sphere_isect(0.0_wp,0.0_wp,0.0_wp,0.0_wp,0.0_wp,1.0_wp, &
+            amr_grid%cx(il),amr_grid%cy(il),amr_grid%cz(il),il,entry,exit,hit,chord)
+       if (hit) pole = pole + amr_grid%rhokap(il)*chord
+       shell = shell + amr_grid%rhokap(il)*amr_grid%ch(il)*(amr_grid%ch(il)/par%rmax)**2
+    end do
+    shell = shell/(1.0_wp + inner_fraction + inner_fraction**2)
+  end subroutine clump_dust_depths
 
   !=========================================================================
   ! Radial dust optical depth from the box center to the +z edge (the AMR
@@ -373,6 +406,7 @@ contains
   implicit none
   type(grid_type), intent(inout) :: grid
   call grid_destroy(grid)
+  if (amr_grid%clump) call clump_release()
   call amr_release()
   end subroutine grid_destroy_amr
 

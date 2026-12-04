@@ -1098,7 +1098,6 @@ contains
     character(len=PATH_LEN) :: fname
     logical :: ok
     integer :: it, i, j, jt, lo, hi, n
-    real(kind=wp), parameter :: HC_EV_CM = 1.239841984e-4_wp
     do it = 1, elems(ie)%nstage - 1
        if (elems(ie)%cxr_form(it) /= 9) cycle
        n = elems(ie)%ncxs_term(it)
@@ -1113,7 +1112,7 @@ contains
              'CXSTATEK levels outside '//trim(fname))
           sg = sum(atom%g(lo:hi))
           se = sum(atom%g(lo:hi)*atom%e_cm1(lo:hi))
-          Eterm = se/sg*HC_EV_CM
+          Eterm = se/sg*hc_eVcm
           if (abs(Eterm - elems(ie)%cxs_E(jt,it)) > 2.0e-3_wp .or. &
               abs(sg - elems(ie)%cxs_g(jt,it)) > 1.0e-6_wp) call abort_run( &
              'CXSTATEK term energy or weight disagrees with '//trim(fname))
@@ -1196,7 +1195,8 @@ contains
   ! ion_score_reduce each iteration.
   !=========================================================================
   subroutine species_gamma_compute()
-    use octree_mod, only : amr_grid, leaf_half
+    use octree_mod, only : amr_grid
+    use cellinfo_mod, only : leaf_volume
     implicit none
     integer :: ie, it, il, nleaf
     real(kind=wp) :: vol, fac
@@ -1207,7 +1207,7 @@ contains
        if (.not. associated(metal_rate_path(ie)%reduced)) &
           call abort_run('reduced metal path estimators are not allocated')
        do il = shared_host_rank() + 1, nleaf, shared_host_size()
-          vol = (2.0_wp*leaf_half(il))**3
+          vol = leaf_volume(il)
           fac = 1.0_wp/(vol*par%distance2cm**2)
           do it = 1, elems(ie)%nstage-1
              egam(ie)%g(it,il) = metal_rate_path(ie)%reduced(1,it,il)*fac
@@ -2079,7 +2079,7 @@ contains
           call io_append_image(file, eheat(ie)%g, status, bitpix=-64)
           write(extname,'(3a)') 'Heat_', trim(elems(ie)%name), '_stages'
           call io_put_keyword(file,'EXTNAME',trim(extname), &
-               'photoheating rates (transition, leaf) [erg/s per ion]',status)
+               'photoheating (transition, leaf) [erg/s per ion]',status)
        end if
     end do
   end subroutine species_write

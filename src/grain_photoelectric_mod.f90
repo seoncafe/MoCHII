@@ -199,7 +199,7 @@ contains
                                       xHI, xHII, gamma, lambda)
     use jtally_mod,   only : jt_ion_sum
     use ion_band_mod, only : ion_eedge, nnu_band
-    use octree_mod,   only : leaf_half
+    use cellinfo_mod, only : leaf_volume
     use grain_size_bins_mod, only : photon_rates_from_band, grain_leaf_scale
     integer,       intent(in)  :: il
     real(kind=wp), intent(in)  :: T, Td, nH, ne, nHII, nHeII, nHeIII, xHI, xHII
@@ -211,7 +211,7 @@ contains
     call grain_leaf_scale(il, nH, xHI, xHII, s_other, s_pah)
     if (s_other <= 0.0_wp .and. s_pah <= 0.0_wp) return
     if (il /= leaf_loaded) then
-       fac = 1.0_wp/((2.0_wp*leaf_half(il))**3*par%distance2cm**2)
+       fac = 1.0_wp/(leaf_volume(il)*par%distance2cm**2)
        fband = jt_ion_sum(1:nnu_band, il)*fac
        call photon_rates_from_band(fband, ion_eedge(1:nnu_band+1), nphot)
        call grain_field_load(nphot)

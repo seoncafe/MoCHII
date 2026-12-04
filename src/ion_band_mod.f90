@@ -2101,7 +2101,7 @@ contains
           ee = hc / c1
           xe = cv * hc / (ee*ee)
        case ('per_um')
-          hc = hc_evAng * 1.0e-4_wp         ! eV * micron
+          hc = hc_eVum                      ! eV * micron
           ee = hc / c1
           xe = cv * hc / (ee*ee)
        case default
@@ -2196,8 +2196,8 @@ contains
     implicit none
     real(kind=wp), intent(in) :: E
     real(kind=wp) :: lam_um
-    lam_um = hc_evAng * 1.0e-4_wp / E                  ! 1.239842 / E  [um]
-    Je = mathis_jl_si(lam_um) * (hc_evAng * 1.0e-7_wp) / (E*E)
+    lam_um = hc_eVum / E                               ! [um]
+    Je = mathis_jl_si(lam_um) * (10.0_wp*hc_eVcm) / (E*E)
   end function mathis_je
 
   !=========================================================================
@@ -2226,14 +2226,14 @@ contains
 
   !=========================================================================
   ! Planck spectral radiance B_lambda(T) in SI [W m^-2 m^-1 sr^-1], lambda [um];
-  ! constants as in SEDust radfield.f90 (bbody).
+  ! the form of SEDust radfield.f90 (bbody), with the exact SI 2019 h and k_B.
   !=========================================================================
   real(kind=wp) function bbody_si(T, lam_um) result(B)
     implicit none
     real(kind=wp), intent(in) :: T, lam_um
     real(kind=wp), parameter :: c_si  = 2.99792458e8_wp
-    real(kind=wp), parameter :: h_si  = 6.62606957e-34_wp
-    real(kind=wp), parameter :: kB_si = 1.3806488e-23_wp
+    real(kind=wp), parameter :: h_si  = 1.0e-7_wp*h_planck_cgs  ! J s
+    real(kind=wp), parameter :: kB_si = 1.0e-7_wp*kboltz_cgs    ! J/K
     real(kind=wp), parameter :: hc2   = 2.0_wp*h_si*c_si**2
     real(kind=wp), parameter :: hckB  = h_si*c_si/kB_si
     real(kind=wp) :: lam_m, x
@@ -2336,7 +2336,6 @@ contains
   !=========================================================================
   subroutine gen_ion_photon(photon, band)
     use random,     only : rand_number
-    use octree_mod, only : amr_find_leaf
     implicit none
     type(photon_type), intent(inout) :: photon
     integer, intent(in), optional    :: band
@@ -2383,7 +2382,7 @@ contains
     photon%energy_eV = sampled_energy
     photon%nscatt  = 0
     photon%inside  = .true.
-    photon%icell_amr = amr_find_leaf(photon%x, photon%y, photon%z)
+    photon%icell_amr = launch_holder(photon)
   end subroutine gen_ion_photon
 
   !=========================================================================
@@ -2412,7 +2411,6 @@ contains
   ! every band part.
   !=========================================================================
   subroutine gen_ion_photon_qmc(photon, u, band)
-    use octree_mod, only : amr_find_leaf
     implicit none
     type(photon_type), intent(inout) :: photon
     real(kind=wp),     intent(in)    :: u(:)
@@ -2463,8 +2461,27 @@ contains
     photon%energy_eV = sampled_energy
     photon%nscatt  = 0
     photon%inside  = .true.
-    photon%icell_amr = amr_find_leaf(photon%x, photon%y, photon%z)
+    photon%icell_amr = launch_holder(photon)
   end subroutine gen_ion_photon_qmc
+
+  !=========================================================================
+  ! Holder (leaf index) of a launched source packet: the leaf containing the
+  ! launch point.  In a clump medium a point source between clumps starts
+  ! with 0 and one inside a clump with that clump; an external packet starts
+  ! on the bounding sphere r = rmax with 0, its walk entering a clump
+  ! tangent to the boundary at distance zero (raytrace_clump_mod).
+  !=========================================================================
+  integer function launch_holder(photon) result(il)
+    use cellinfo_mod, only : leaf_at_point
+    use octree_mod,   only : amr_grid
+    implicit none
+    type(photon_type), intent(in) :: photon
+    if (amr_grid%clump .and. photon%from_external) then
+       il = 0
+    else
+       il = leaf_at_point(photon%x, photon%y, photon%z)
+    end if
+  end function launch_holder
 
   !=========================================================================
   ! Emit an internal point source at (xs,ys,zs) with an isotropic 4pi
@@ -2599,10 +2616,17 @@ contains
     photon%kz = -mu*rhz + sinm*(cphi*tz + sphi*bz)
     photon%from_external = .true.
     photon%snx = -rhx;  photon%sny = -rhy;  photon%snz = -rhz   ! inward normal
-    nudge = 1.0e-6_wp * min(amr_grid%xrange, amr_grid%yrange, amr_grid%zrange)
-    photon%x = photon%x - nudge*rhx      ! nudge strictly inside the sphere
-    photon%y = photon%y - nudge*rhy
-    photon%z = photon%z - nudge*rhz
+    !--- cube media: nudge strictly inside the sphere.  A clump medium starts
+    !--- the packet on r = rmax itself: its walks take r = rmax with an inward
+    !--- direction as inside, and a shift could carry the packet past a small
+    !--- clump tangent to the boundary and changes the impact parameter of
+    !--- an oblique ray.
+    if (.not. amr_grid%clump) then
+       nudge = 1.0e-6_wp * min(amr_grid%xrange, amr_grid%yrange, amr_grid%zrange)
+       photon%x = photon%x - nudge*rhx
+       photon%y = photon%y - nudge*rhy
+       photon%z = photon%z - nudge*rhz
+    end if
   end subroutine emit_external_sph
 
   !=========================================================================
@@ -2884,10 +2908,17 @@ contains
     photon%kz = -mu*rhz + sinm*(cphi*tz + sphi*bz)
     photon%from_external = .true.
     photon%snx = -rhx;  photon%sny = -rhy;  photon%snz = -rhz   ! inward normal
-    nudge = 1.0e-6_wp * min(amr_grid%xrange, amr_grid%yrange, amr_grid%zrange)
-    photon%x = photon%x - nudge*rhx      ! nudge strictly inside the sphere
-    photon%y = photon%y - nudge*rhy
-    photon%z = photon%z - nudge*rhz
+    !--- cube media: nudge strictly inside the sphere.  A clump medium starts
+    !--- the packet on r = rmax itself: its walks take r = rmax with an inward
+    !--- direction as inside, and a shift could carry the packet past a small
+    !--- clump tangent to the boundary and changes the impact parameter of
+    !--- an oblique ray.
+    if (.not. amr_grid%clump) then
+       nudge = 1.0e-6_wp * min(amr_grid%xrange, amr_grid%yrange, amr_grid%zrange)
+       photon%x = photon%x - nudge*rhx
+       photon%y = photon%y - nudge*rhy
+       photon%z = photon%z - nudge*rhz
+    end if
   end subroutine emit_external_sph_qmc
 
   !=========================================================================

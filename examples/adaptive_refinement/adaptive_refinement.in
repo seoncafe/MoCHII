@@ -10,6 +10,7 @@
 
  par%grid_type     = 'amr'
  par%amr_file      = 'amr_L5.fits.gz'
+ par%distance_unit = 'pc'           ! the file's BOXLEN = 8 is in pc
  par%dust_density_law = 'none'
 
  par%nnu_ion       = 32

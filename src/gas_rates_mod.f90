@@ -24,7 +24,9 @@ module gas_rates_mod
   use mpi
   use memory_mod,   only : shared_owner, allocate_shared, free_shared, publish_shared, shared_is_live, &
                           shared_host_rank, shared_host_size
-  use octree_mod,   only : amr_grid, leaf_half, leaf_cx, leaf_cy, leaf_cz
+  use octree_mod,   only : amr_grid, leaf_cx, leaf_cy, leaf_cz
+  use cellinfo_mod, only : leaf_volume, leaf_extent, write_leaf_size, &
+                           write_medium_keywords
   use jtally_mod,   only : jt_ion_sum
   use ion_band_mod, only : ion_e, ion_de, ion_dnu, nnu_band, source_luminosity
   implicit none
@@ -196,7 +198,7 @@ contains
     character(len=PATH_LEN) :: filename, partname
     logical :: write_iterate
     integer :: cmdstat, exitstat
-    real(kind=wp), allocatable :: leafxyz(:,:), leafsize(:), jnu(:,:)
+    real(kind=wp), allocatable :: leafxyz(:,:), jnu(:,:)
     real(kind=wp) :: energy_emitted, energy_absorbed, energy_escaped, energy_lost
     integer :: status, il, inu, ic, nleaf, writer_ierr
 
@@ -243,7 +245,9 @@ contains
     call io_put_keyword(file,'EION_MAX',par%eion_max,'band upper edge [eV]',    status)
     call io_put_keyword(file,'TOT_LUM', par%luminosity,'source luminosity scale [erg/s]',status)
     call io_put_keyword(file,'LUMREF',trim(par%luminosity_reference),'source normalization reference',status)
-    call io_put_keyword(file,'DIST_CM', par%distance2cm,'distance unit (cm)',   status)
+    !--- GRIDTYPE and DIST_CM on this first image, where restart_file reads
+    !--- them (previous_state_mod), and the clump-medium keywords
+    call write_medium_keywords(file, status)
     call io_put_keyword(file,'nphotons',par%no_photons, 'number of photons',    status)
     if (par%add_fuv) then
        call io_put_keyword(file,'EFUV_MIN',par%efuv_min,'FUV extension lower edge [eV]', status)
@@ -360,7 +364,7 @@ contains
        allocate(jnu(nnu_band, nleaf))
        do il = 1, nleaf
           do inu = 1, nnu_band
-             jnu(inu,il) = jt_ion_sum(inu,il) / (fourpi * (2.0_wp*leaf_half(il))**3 &
+             jnu(inu,il) = jt_ion_sum(inu,il) / (fourpi * leaf_volume(il) &
                            * ion_dnu(inu) * par%distance2cm**2)
           end do
        end do
@@ -421,6 +425,26 @@ contains
          call io_put_keyword(file,'EXTNAME','Phi_HeI_23S', &
               'He I 2^3S photoionization rate [s^-1]',status)
       end if
+      !--- clump medium: the H I photoionization optical depth along the
+      !--- diameter at the Lyman edge on the written state,
+      !---   Tau_LyEdge = 2 r_c distance2cm n_H x_HI sigma_HI(eth_HI).
+      !--- A clump is one uniform zone; where this is >> 1 the stellar
+      !--- field is absorbed in a skin, and the single-zone state averages an
+      !--- ionized skin and a neutral core (md/CLUMP_MEDIUM_PLAN_2026-12-03.md,
+      !--- Section 8, limit 1).  A diagnostic: restart_file does not read it.
+      if (amr_grid%clump) then
+         block
+           use photo_xsec, only : sigma_HI
+           real(kind=wp) :: sigma_edge
+           sigma_edge = sigma_HI(eth_HI)
+           do il = 1, nleaf
+              tmp(il) = leaf_extent(il)*par%distance2cm*gas_nH(il)*gas_xHI(il)*sigma_edge
+           end do
+         end block
+         call io_append_image(file, tmp, status, bitpix=-64)
+         call io_put_keyword(file,'EXTNAME','Tau_LyEdge', &
+              'H I tau(13.598 eV) on diameter; >>1: unresolved',status)
+      end if
       deallocate(tmp)
     end block
 
@@ -461,13 +485,7 @@ contains
     call io_put_keyword(file,'EXTNAME','LeafXYZ','leaf center x,y,z (code units)',status)
     deallocate(leafxyz)
 
-    allocate(leafsize(nleaf))
-    do il = 1, nleaf
-       leafsize(il) = 2.0_wp * leaf_half(il)
-    end do
-    call io_append_image(file, leafsize, status, bitpix=-64)
-    call io_put_keyword(file,'EXTNAME','LeafSize','leaf full width (code units)',status)
-    deallocate(leafsize)
+    call write_leaf_size(file, status)
 
     if (allocated(source_luminosity)) then
        call io_append_image(file, source_luminosity, status, bitpix=-64)

@@ -24,7 +24,7 @@ import numpy as np
 
 EV2ERG   = 1.602176634e-12      # define.f90 ev2erg
 KB_CGS   = 1.380649e-16         # define.f90 kboltz_cgs
-HC_EVANG = 12398.42             # define.f90 hc_evAng [eV*Angstrom]
+HC_EVANG = 12398.41984332       # define.f90 hc_evAng [eV*Angstrom]
 
 EION_MIN = 13.598               # ionizing-segment edges [eV]
 EION_MAX = 100.0

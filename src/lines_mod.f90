@@ -2,7 +2,8 @@ module lines_mod
 ! Line luminosities and optically thin emissivities on the written gas state.
 ! The selected radiative branches use populations from the complete atom.
   use define
-  use octree_mod, only : leaf_half, leaf_cx, leaf_cy, leaf_cz
+  use octree_mod, only : leaf_cx, leaf_cy, leaf_cz
+  use cellinfo_mod, only : leaf_volume, write_leaf_size, write_medium_keywords
   use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, &
                             gas_xHeIII, gas_ne, gas_Te, gas_nleaf, &
                             gas_leaf_owner_first, gas_leaf_owner_stride
@@ -316,7 +317,7 @@ contains
           if (nH <= 0.0_wp) cycle
           ne = gas_ne(il)
           T = gas_Te(il)
-          volume = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+          volume = leaf_volume(il)*par%distance2cm**3
           select case (series)
           case (1)
              density = ne*nH*gas_xHII(il)
@@ -389,7 +390,7 @@ contains
     do il = 1, gas_nleaf
        nHI = gas_nH(il)*gas_xHI(il)
        if (nHI <= 1.0e-30_wp) cycle
-       volume = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+       volume = leaf_volume(il)*par%distance2cm**3
        ! The optically thin atomic cascade supplies the existing blend groups.
        call nlevel_emissivities(atom, gas_Te(il), gas_ne(il), emis)
        gemis = 0.0_wp
@@ -479,7 +480,7 @@ contains
        if (par%neutral_hydrogen_excitation) nHI = nH*gas_xHI(il)
        nion = elem_abund(ie)*nH*species_stage_fraction(ie, ist, il)
        if (nion <= 1.0e-30_wp) cycle
-       volume = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+       volume = leaf_volume(il)*par%distance2cm**3
        ! The electron-collision and radiative rate matrices depend on T
        ! alone: rebuild them only when T differs from the last leaf's.  Runs
        ! of equal T are common (most neutral leaves sit exactly at te_min; a
@@ -581,17 +582,11 @@ contains
     call io_append_image(efile, lxyz, status, bitpix=-64)
     call io_put_keyword(efile,'EXTNAME','LeafXYZ', &
          'leaf center x,y,z (code units)',status)
-    call io_put_keyword(efile,'DIST_CM', par%distance2cm, &
-         'distance unit (cm)', status)
+    call write_medium_keywords(efile, status)
     deallocate(lxyz)
 
+    call write_leaf_size(efile, status)
     allocate(tmp(gas_nleaf))
-    do il = 1, gas_nleaf
-       tmp(il) = 2.0_wp*leaf_half(il)        ! leaf edge length, code units
-    end do
-    call io_append_image(efile, tmp, status, bitpix=-64)
-    call io_put_keyword(efile,'EXTNAME','LeafSize', &
-         'leaf edge length (code units); V = (size*DIST_CM)^3',status)
     tmp = gas_nH(1:gas_nleaf)
     call io_append_image(efile, tmp, status, bitpix=-64)
     call io_put_keyword(efile,'EXTNAME','n_H','H density [cm^-3]',status)

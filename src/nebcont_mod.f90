@@ -235,7 +235,7 @@ contains
   !=========================================================================
   subroutine nebcont_write()
     use mpi
-    use octree_mod,    only : leaf_half
+    use cellinfo_mod,  only : leaf_volume
     use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, &
                               gas_xHeIII, gas_ne, gas_Te, gas_nleaf, &
                               gas_leaf_owner_first, gas_leaf_owner_stride
@@ -292,7 +292,7 @@ contains
        nH = gas_nH(il)
        if (nH <= 0.0_wp) cycle
        T  = gas_Te(il);  ne = gas_ne(il)
-       vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+       vol = leaf_volume(il)*par%distance2cm**3
        nHII    = nH*gas_xHII(il)
        nHeII_n = nH*par%abund_He*gas_xHeII(il)
        nHeIII  = nH*par%abund_He*gas_xHeIII(il)

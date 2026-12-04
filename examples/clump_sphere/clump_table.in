@@ -1,0 +1,56 @@
+&parameters
+ ! The population written by clump_sphere.in (clump_sphere_clumps.h5,
+ ! save_clump_info) read back as a clump table: the same centers, radii and
+ ! densities, now with the Laursen et al. (2009) dust law that follows the
+ ! ionization state of each clump as it converges ('laursen09_live'):
+ ! n_dust = (Z_global/Z_ref) n_H (x_HI + f_ion_dust x_HII) DGR, so dust is
+ ! destroyed (f_ion_dust = 0.01) in the photoionized clumps.  Run
+ ! clump_sphere.in first.  The generation keys (clump_radius,
+ ! clump_N_clumps, clump_nH, clump_seed, the profiles, cone_opening) are
+ ! refused together with clump_input_file.
+ par%no_photons    = 524288         ! 2^19
+ par%iseed         = 1234
+
+ par%grid_type     = 'clump'
+ par%rmax          = 4.0            ! sphere radius [pc]
+ par%rmin          = 0.3            ! inner radius of the clump shell [pc]
+ par%distance_unit = 'pc'
+ par%clump_input_file = 'clump_sphere_clumps.h5'  ! columns X, Y, Z, R_CLUMP, NH
+
+ par%nnu_ion       = 32
+ par%tstar         = 4.0e4          ! blackbody source [K]
+ par%luminosity    = 3.0e38         ! ionizing-band luminosity [erg/s]
+ par%abund_He      = 0.1
+ par%xHI_init      = 1.0e-3
+
+ par%gas_niter     = 150
+ par%conv_crit     = 'vol'          ! volume-weighted with the clump volumes
+ par%gas_tol       = 5.0e-3
+ par%gas_tol_te    = 1.0e-2
+ par%recombination_continuum = 'transported'
+
+ par%solve_te      = .true.
+ par%te_min        = 3.0e3
+ par%te_max        = 3.0e4
+ par%use_metals    = .true.
+ par%metal_ne      = .true.
+ par%metal_heat    = .true.
+ par%atomic_dir    = '../../data/atomic'
+ par%abund_C       = 2.2e-4
+ par%abund_N       = 4.0e-5
+ par%abund_O       = 3.3e-4
+ par%abund_Ne      = 5.0e-5
+ par%abund_S       = 9.0e-6
+
+ par%dust_density_law = 'laursen09_live' ! refreshed every iteration from x_HI, x_HII
+ par%f_ion_dust    = 0.01           ! dust survival in ionized gas (Laursen et al. 2009)
+ par%DGR           = 1.0
+ par%ion_add_dust  = .true.         ! dust absorption and grain heating
+ par%ion_dust_scatter = .true.
+
+ par%emis_output     = .true.       ! clump_table_emis.h5 (line emissivities)
+ par%source_geometry = 'point'
+ par%file_format     = 'hdf5'
+ par%out_file        = 'clump_table.h5'
+ par%launch_sequence = 'sobol'
+/
