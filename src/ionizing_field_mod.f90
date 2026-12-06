@@ -170,8 +170,9 @@ contains
        if (.not. reemission) call tabulate_diffuse_emission()
        !--- diffuse packets ride the SECOND (decorrelated) Sobol stream,
        !--- indexed by the global diffuse photon number (ip-1); diffuse_nphot
-       !--- varies with each pass. Arbitrary prefixes are usable, but the
-       !--- digital-net balance guarantee requires a power-of-two count.
+       !--- = par%nphotons, the same in every pass.  Arbitrary prefixes are
+       !--- usable, but the digital-net balance guarantee requires a
+       !--- power-of-two count.
        call photon_schedule_begin(diffuse_nphot)
        do while (photon_schedule_next(ip))
           if (use_sobol) then
@@ -213,14 +214,12 @@ contains
   contains
 
     !--- the diffuse emission of the pass from the current state
-    !--- (diffuse_build) and its report.  The diffuse packets carry the
-    !--- luminosity of one IONIZING source packet (ionizing_packet_luminosity:
-    !--- ion_Ltot/nphotons for the whole band, L_ion/nphotons with the
-    !--- strata), so the recombination field is sampled as finely as the
-    !--- field that drives it; under absorption_reemission that holds for
-    !--- the launched remainder Sum X.  The count is
-    !--- n = min(par%nphotons, max(1, nint(L / Lpacket))) packets of L / n
-    !--- (diffuse_build), L being the diffuse luminosity or Sum X.
+    !--- (diffuse_build) and its report.  The count equals the ionizing
+    !--- source packet count, n = par%nphotons packets of L / n
+    !--- (diffuse_build), L being the diffuse luminosity or, under
+    !--- absorption_reemission, the launched remainder Sum X.  The argument,
+    !--- the luminosity of one ionizing source packet
+    !--- (ionizing_packet_luminosity), is the reference LPACKREF.
     subroutine tabulate_diffuse_emission()
       call diffuse_build(ionizing_packet_luminosity())
       call report_diffuse_emission()

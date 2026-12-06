@@ -204,7 +204,7 @@ parameter & default & meaning \\
 \code{iseed}       & 0   & Mersenne Twister seed (0 = from \code{/dev/urandom}, or the clock and process id where that cannot be read; a nonzero seed is offset by rank) \\
 \code{launch\_sequence} & 'sobol' & packet launch: \code{'sobol'} (the default since 2026-09-25) = Owen-scrambled Sobol coordinates for the launch of every source packet (energy, source and position, direction; point, multiple, slab and external sources) and, on a second decorrelated stream, of the diffuse packets, indexed by the global photon number (an MPI-count-independent launch set); draws made during transport (dust scattering) stay pseudo-random; prefer \code{nphotons}${}=2^m$.  \code{'random'} = Mersenne Twister, the default before; every input written before the change pins it \\
 \code{source\_cdf\_tol} & 1e-8 & relative tolerance of the adaptive piecewise-linear representation of a Planck source spectrum from which packet energies are drawn (a tabulated spectrum is represented exactly); must lie in (0, 1); recorded as \code{CDFRTOL} in the \code{\_rates} header \\
-\code{qmc\_seed}   & 12345 & scramble key (\code{launch\_sequence='sobol'}); fixed across the gas iterations; change it for independent replicates (their scatter is the RQMC error estimate) \\
+\code{qmc\_seed}   & 0 & scramble key (\code{launch\_sequence='sobol'}); fixed across the gas iterations; change it for independent replicates (their scatter is the RQMC error estimate).  $\le 0$: rank 0 draws the key at random (\code{/dev/urandom}, else the system clock) and gives it to every rank; the drawn value is printed in the log and written to the \code{QMCSEED} keyword, and setting it reproduces the run \\
 \code{use\_master\_slave} & F & how the photons of one transport pass are split over the MPI ranks.  F = static cyclic: rank $r$ takes indices $r{+}1,\,r{+}1{+}n_{\rm proc},\,\ldots$; T = rank 0 becomes the master, serving batches of \code{num\_send\_at\_once} consecutive indices to whichever rank asks next; \textbf{the master transports no photons}, so $n_{\rm proc}-1$ ranks do the work.  Applies to the stellar loop, the diffuse LyC loop and (through the same routine) the peel-off imaging pass; the dust-emission infrared transport and the SEDust solve distribute leaves rather than photons and are unaffected.  Measured on \code{hii40\_bench} at 70 ranks (2026-08-02): $\sim$20\% of the ionizing-band pass, and the run-to-run spread of that pass cut from 28\% to 1.5\%.  Under \code{launch\_sequence='random'} each rank draws from its own stream, so T also selects the realization --- statistically equivalent, not numerically comparable; with \code{'sobol'} the two settings transport the same packet set and differ only by summation order \\
 \code{num\_send\_at\_once} & 10000 & photon indices in one served batch (\code{use\_master\_slave=T} only) \\
 \end{longtable}
@@ -679,13 +679,20 @@ as a flat floor ($\rho=1$), and still require 24 updates and all three
 signed-window tests.  A window mixing zero and positive absolute steps
 has no valid logarithmic fit and cannot pass the optional test.  The window count (three) and step multiplier
 (ten) are fixed constants, not input parameters.
-The signed temperature step uses the same new-state $n_e$ weights in its numerator and the same
-denominator as the absolute temperature step:
+The signed temperature step is weighted by the gas mass of a leaf, which
+does not change between iterations:
 \[
- s_T = \frac{\sum V n_e^{\rm new}(T_e^{\rm new}-T_e^{\rm old})}{D_T}.
+ s_T = \frac{\sum V n_{\rm H}(T_e^{\rm new}-T_e^{\rm old})}
+            {\max\left(\sum V n_{\rm H}T_e^{\rm new},\ \sum V n_{\rm H}T_e^{\rm old}\right)}.
 \]
+A fixed weight averages to zero over any cycle of leaf states, so on the
+floor the window mean measures the net drift alone, and the measure sees
+the temperature only.  Weighting $T_e^{\rm new}-T_e^{\rm old}$ by
+$n_e^{\rm new}$ counts a leaf's rise to a warmer, more ionized state more
+heavily than its fall, and gives a positive mean on a stationary floor
+(single-zone clumps that jump between \code{te\_min} and the warm root).
 For each window $t=|\overline{s}|/(\sigma_s/\sqrt{8})$, with the
-sample standard deviation $\sigma_s$; a zero mean gives $t=0$, and a
+sample standard deviation $\sigma_s$; a mean $|\overline{s}|\le10^{-9}$ (below the rounding of the volume sums) gives $t=0$, and a
 nonzero constant signed step fails.  The signed steps cancel opposing
 changes, whereas the absolute steps retain their magnitude.
 \code{conv\_drift\_test} does not weaken this optional test.
@@ -973,8 +980,9 @@ included, belong together; false for rates-only runs).  The rest of the header r
 \code{TOT\_LUM}, \code{LUMREF}, \code{DIST\_CM}, \code{nphotons}, with \code{add\_fuv}
 \code{EFUV\_MIN}, \code{FUVSAMP} and \code{NPHOTFUV}; the sampling
 (\code{IONEMODE}, \code{CDFRTOL}, \code{NUBINUSE}, \code{ENRGSAMP}, and
-\code{QMCSEED} under \code{'sobol'}); and the ionizing-packet energy budget
-[erg\,s$^{-1}$] of the pass the file belongs to: \code{L\_EMIT} the
+\code{QMCSEED} under \code{'sobol'}); and the energy budget
+[erg\,s$^{-1}$] of the pass the file belongs to, summed over every
+transported packet (stellar, FUV and diffuse): \code{L\_EMIT} the
 transported luminosity, \code{L\_ESC} what leaves the grid (the direct
 transmission $e^{-\tau_{\rm edge}}$ of every packet plus, with
 \code{ion\_dust\_scatter}, the dust-scattered packets that leave through
@@ -1008,7 +1016,7 @@ transmitted direct light), \code{L\_DEPOS} (signed net event deposition),
 \code{L\_ROULET} (signed roulette correction), \code{L\_CESC} and
 \code{L\_CLOST} (continued light that escaped or was lost), \code{L\_GASEVT}
 and \code{L\_DUSTEVT} (gas and dust event absorption), \code{NLEAFEM}
-(explicit leaf packet count), \code{LPACKREF} (reference packet luminosity),
+(explicit leaf packet count, equal to \code{nphotons}), \code{LPACKREF} (luminosity of one ionizing source packet, for comparison with the diffuse packet luminosity),
 \code{REVALID} (the previous field was used).  Extra datasets:
 \begin{center}\small
 \begin{tabular}{lp{9.5cm}}

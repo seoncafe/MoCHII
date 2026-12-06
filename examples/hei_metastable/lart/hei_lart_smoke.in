@@ -16,4 +16,5 @@
  par%velocity_max    =   40.0
  par%nprint          = 1.0e+04
  par%out_file        = 'hei_high_density_lart.h5'
+ par%qmc_seed      = 12345
 /

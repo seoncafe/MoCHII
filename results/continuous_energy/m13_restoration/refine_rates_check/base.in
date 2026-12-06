@@ -70,4 +70,5 @@
  par%hei_on_the_spot = .false.   ! pinned: this input predates the default .true.
  par%heii_diffuse = .false.   ! pinned: this input predates heii_diffuse following the transported continuum
  par%heii_on_the_spot = .false.   ! pinned: this input predates the default .true.
+ par%qmc_seed      = 12345
 /

@@ -390,16 +390,16 @@ leaf $i$. It chooses the leaf by $\sum_cL_{c,i}$, position uniformly
 inside it, isotropic direction, channel by energy luminosity, and energy
 from that channel. For positive total luminosity,
 \begin{equation}
- N_{\rm dif}=\min\left\{N,\,\max\left[1,\operatorname{nint}
- \left(\frac{L_{\rm dif}}{L_{{\rm packet,ion}}}\right)\right]\right\},
+ N_{\rm dif}=N,
  \qquad L_{{\rm packet,dif}}=L_{\rm dif}/N_{\rm dif},
  \label{eq:ndif}
 \end{equation}
-with $N$ the source packet count (\code{no\_photons}). The limit acts only
-where $L_{\rm dif}$ exceeds the ionizing source luminosity, as in a state
-far more ionized than the source can keep (a fully ionized initial state);
-each diffuse packet then carries more than a source packet and the
-transported total stays $L_{\rm dif}$.
+with $N$ the source packet count (\code{no\_photons}). The relative error of
+the rate in a leaf lit mainly by diffuse photons (a shadow, the gas beyond a
+front) is set by the number of diffuse packets that reach it, which scales
+with $N_{\rm dif}$ and not with $L_{\rm dif}/L_\star$; a count proportional to
+$L_{\rm dif}$ (used until 2026-12-05) left such leaves with few packets where
+most of the starlight escapes.
 Zero luminosity launches no packets
 (\ms{diffuse_mod.f90}{274--332,\allowbreak 399--424,\allowbreak 482--537,\allowbreak 677--763}). B tabulates
 this after source transport, without a gas solve between populations;
