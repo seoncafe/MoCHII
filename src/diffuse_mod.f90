@@ -54,11 +54,11 @@ module diffuse_mod
 ! Each iteration the emission table is rebuilt from the current state:
 ! L_ch(leaf) = n_e n_recomb alpha_1(T) <E_ch> V_cm3, with <E_ch> the mean
 ! of the same energy distribution (ground_mean_energy).
-! The diffuse packet count is n_diff = max(1, nint(L_diffuse / Lpacket)),
-! Lpacket that of one ionizing source packet (the argument of diffuse_build:
-! ion_band_mod::ionizing_packet_luminosity), and every diffuse packet carries
-! L_diffuse / n_diff, so they carry exactly L_diffuse; sampling: leaf CDF over
-! total leaf luminosity, then a channel CDF within the leaf.
+! The diffuse packet count equals the ionizing source packet count,
+! n_diff = par%nphotons, and every diffuse packet carries L_diffuse / n_diff,
+! so they carry exactly L_diffuse (diffuse_build gives the reason for the
+! count); sampling: leaf CDF over total leaf luminosity, then a channel CDF
+! within the leaf.
 !---------------------------------------------------------------------------
   use define
   use memory_mod,    only : shared_owner, allocate_shared, free_shared, publish_shared, shared_is_live, &
@@ -117,11 +117,8 @@ module diffuse_mod
   type(shared_owner) :: diffuse_owner(3)     ! dif_cdf, dif_ch, dif_hei
   real(kind=wp) :: diffuse_lum = 0.0_wp         ! total [erg/s]
   !--- luminosity carried by one diffuse packet [erg/s]: the diffuse
-  !--- luminosity over the packet count diffuse_build set from the lpacket it
-  !--- was given, so the packets carry exactly diffuse_lum (before
-  !--- 2026-09-25 each carried lpacket itself, and the rounded count left the
-  !--- transported total off by up to lpacket/2, or dropped a field worth
-  !--- less than half a packet).
+  !--- luminosity over the packet count diffuse_nphot = par%nphotons, so the
+  !--- packets carry exactly diffuse_lum.
   real(kind=wp) :: diffuse_packet_lum = 0.0_wp
   integer(kind=int64) :: diffuse_nphot = 0
 
@@ -257,15 +254,19 @@ contains
        end do
     end if
     if (diffuse_lum > 0.0_wp) then
-       !--- count: one packet for each lpacket of diffuse luminosity, at most
-       !--- par%nphotons (the source packet count).  A state far more ionized
-       !--- than the source can keep (a fully ionized initial state) has
-       !--- L_diffuse of hundreds of L_source; without the limit its packets
-       !--- would outnumber the source packets by that factor.  At the limit
-       !--- each packet carries more than lpacket, diffuse_lum/par%nphotons,
-       !--- so the transported total stays diffuse_lum.
-       diffuse_nphot = min(par%nphotons, &
-                           max(1_int64, nint(diffuse_lum/lpacket, int64)))
+       !--- count: as many diffuse packets as source packets,
+       !--- n = par%nphotons, each carrying diffuse_lum/n.  Where the diffuse
+       !--- field decides the result (a shadow, the gas beyond an ionization
+       !--- front) nearly all of a leaf's photoionization rate comes from
+       !--- diffuse packets, so its relative error is set by the number of
+       !--- diffuse packets that reach the leaf.  That number scales with n
+       !--- and does not depend on L_diffuse/L_source.  A count proportional
+       !--- to L_diffuse (one packet for each lpacket) gave few diffuse
+       !--- packets in a medium from which most of the starlight escapes,
+       !--- and needed the limit n <= par%nphotons in a state far more
+       !--- ionized than the source can keep (a fully ionized initial state,
+       !--- L_diffuse of hundreds of L_source); this count holds both cases.
+       diffuse_nphot = par%nphotons
        diffuse_packet_lum = diffuse_lum/real(diffuse_nphot, wp)
     else
        diffuse_nphot = 0

@@ -247,9 +247,12 @@ private :: c_expm1, c_log1p
      !--- on a second, decorrelated stream (ionizing_field_mod); the draws
      !--- made during transport (dust scattering) stay on the Mersenne
      !--- Twister.  qmc_seed selects the scramble; a different seed is an
-     !--- independent replicate.
+     !--- independent replicate.  qmc_seed <= 0 (the default) draws the
+     !--- seed at random on rank 0 (read_input, setup.f90); the drawn value
+     !--- replaces qmc_seed, is written to the log and to the QMCSEED
+     !--- keyword, and reproduces the run when it is set in the input.
      character(len=16) :: launch_sequence = 'sobol'
-     integer           :: qmc_seed        = 12345
+     integer           :: qmc_seed        = 0
      !--- Relative integration tolerance for the continuous Planck source CDF
      !--- (tabulated linear spectra are integrated/inverted analytically).
      real(kind=wp)     :: source_cdf_tol  = 1.0e-8_wp

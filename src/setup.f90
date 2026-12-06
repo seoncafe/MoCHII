@@ -677,6 +677,38 @@ contains
     endif
   end block
 
+  !--- QMC scramble seed: par%qmc_seed <= 0 draws one at random.  Every rank
+  !--- must hold the same seed, because all ranks share one scrambled Sobol
+  !--- net and pick its points by the global photon index (ionizing_field_mod);
+  !--- seeds that differed between ranks would mix points of different nets.
+  !--- Rank 0 therefore reads /dev/urandom (system_clock if that fails) and
+  !--- broadcasts the value.  The value replaces par%qmc_seed, so the log and
+  !--- the QMCSEED keyword record it and an input that sets it reproduces the
+  !--- run; it is drawn once here and stays fixed over the iterations.
+  if (trim(par%launch_sequence) == 'sobol' .and. par%qmc_seed <= 0) then
+     block
+       integer        :: un, istat, drawn_seed
+       integer(int64) :: clock_count
+       drawn_seed = 0
+       if (mpar%p_rank == 0) then
+          open(newunit=un, file='/dev/urandom', access='stream', form='unformatted', &
+               action='read', status='old', iostat=istat)
+          if (istat == 0) then
+             read(un, iostat=istat) drawn_seed
+             close(un)
+          endif
+          if (istat /= 0) then
+             call system_clock(clock_count)
+             drawn_seed = int(mod(abs(clock_count), int(huge(0), int64)))
+          endif
+          drawn_seed = iand(drawn_seed, huge(0))     ! clear the sign bit
+          if (drawn_seed == 0) drawn_seed = 1        ! seed in 1..huge(0)
+       endif
+       call MPI_BCAST(drawn_seed, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+       par%qmc_seed = drawn_seed
+     end block
+  endif
+
   !--- general parameter sanity (fail fast rather than run on nonsense).
   if (par%no_photons < 1.0_wp) then
      call refuse_input( &

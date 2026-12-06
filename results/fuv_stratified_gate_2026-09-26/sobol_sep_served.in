@@ -65,6 +65,7 @@
 
  par%source_geometry = 'point'
  par%launch_sequence = 'sobol'
+ par%qmc_seed      = 12345
  par%file_format     = 'hdf5'
  par%out_file = 'sobol_sep_served.h5'
  par%heii_on_the_spot = .false.   ! pinned: this input predates the default .true.

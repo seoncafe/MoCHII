@@ -678,7 +678,7 @@ totals come from, which is the best determination for each ion (it was
 \code{'badnell\_milne'} until 2026-09-26, when the hydrogenic ions stopped
 using the Badnell total; the old name is refused).  Because $\alpha_1$ and the
 ground-continuum emissivity of \S\ref{sec:diffuse} are now one integral
-over one cross section, the case A/B split and the diffuse packet count
+over one cross section, the case A/B split and the diffuse luminosity
 cannot drift apart.  He\,\textsc{ii}$\to$He\,\textsc{i} adds
 the Badnell three-term dielectronic sum to $\alpha_A$ (negligible below
 $\sim5{\times}10^4$~K); H\,\textsc{ii} and He\,\textsc{iii} are bare
@@ -2333,7 +2333,7 @@ read grid $\rightarrow$ persist gas leaf state $\rightarrow$ refresh the leaf
 \> sample and transport stellar packets (analytic edge walk, Eq.~\ref{eq:edgewalk})\\
 \> [transported continuum] rebuild the diffuse emission table from the\\
 \> \> current state; sample and transport
-   $\min[N,\,\mathrm{nint}(L_{\rm dif}/L_{\rm pkt})]$ diffuse packets\\
+   $N$ diffuse packets of $L_{\rm dif}/N$ each\\
 \> reduce the path estimators; rates (Eq.~\ref{eq:rates}); metal $\Gamma$'s\\
 \> solve each leaf: ionization only or coupled $(x, T_e)$\\
 \> refresh the dust density and the metal stage cache from the new state\\
@@ -2423,15 +2423,9 @@ band luminosity.  Every estimator downstream --- the rate and heating path
 estimators, $\Phi_3$ and its heating, the dust absorption, the $J_\nu$ tally, the peel-off images, the slab boundary
 tally, the energy ledger --- sums $L_{\rm pkt}\,w\,\ell$ over segments, so
 none of them needs to know which stratum a packet came from.  The number
-of diffuse recombination packets is set by the luminosity of one
-\emph{ionizing} source packet, $L_{\rm ion}/N$ ($L/N$ without the strata),
-and each carries $L_{\rm dif}$ over that number (\S\ref{sec:diffuse}), so
-the field that drives the ionization and the field it produces are sampled
-equally finely whatever the FUV share.  The number is limited to the source
-packet count $N$ (\code{no\_photons}): a state far more ionized than the
-source can keep, such as a fully ionized initial state, has $L_{\rm dif}$
-of hundreds of $L_{\rm ion}$, and at the limit each diffuse packet carries
-$L_{\rm dif}/N$, more than a source packet.  With \code{launch\_sequence = 'sobol'} the ionizing
+of diffuse recombination packets is the ionizing source packet count $N$
+(\code{no\_photons}) whatever the FUV share, and each carries $L_{\rm dif}/N$
+(\S\ref{sec:diffuse}).  With \code{launch\_sequence = 'sobol'} the ionizing
 stratum uses the stellar stream at indices $0\ldots N-1$ --- the points a
 run without the extension uses --- and the FUV stratum a third scramble
 stream of its own, indexed from 0.
@@ -3553,7 +3547,7 @@ Equation~(\ref{eq:milne-alpha1}) reproduces
 $\alpha_{1s}({\rm H\,\textsc{i}},10^4~{\rm K})=1.579\times10^{-13}$
 cm$^3$\,s$^{-1}$ against the tabulated $1.58\times10^{-13}$.  The code
 reports that integral at start-up against the $\alpha_A-\alpha_B$ that sets
-the packet count and rescales neither side.  Since the correction described
+the channel luminosity and rescales neither side.  Since the correction described
 next, the largest disagreement over the three channels is $0.01\%$.  It was
 $3.44\%$ before, all of it in He\,\textsc{i}, and that number is what
 exposed the defect.
@@ -3962,23 +3956,37 @@ the He-ionizing supply lost to competing absorbers is not bounded by any of
 the experiments above.  Testing it requires varying several ingredients
 jointly, not one at a time, and that is the open item.
 
-The number of diffuse packets is $N_{\rm dif} = \max[1,
-\mathrm{nint}(L_{\rm dif}/L_{\rm pkt})]$, with $L_{\rm pkt}$ the luminosity
-of one ionizing source packet ($L_{\rm ion}/N$; with the FUV extension the
-ionizing stratum's), and each carries $L_{\rm dif}/N_{\rm dif}$, so the
-emitted luminosity is exactly $L_{\rm dif}$ (until 2026-09-25 each carried
-$L_{\rm pkt}$, off by up to half a packet, and a field under half a packet
-was dropped).  A packet first selects a leaf from the CDF of
+The number of diffuse packets equals the number of ionizing source
+packets, $N_{\rm dif} = N$ (\code{no\_photons}), and each carries
+$L_{\rm dif}/N_{\rm dif}$, so the emitted luminosity is exactly
+$L_{\rm dif}$.  The count is set by the noise of the leaves the diffuse field
+decides.  In a shadow, or in the gas beyond an ionization front, nearly all of
+a leaf's photoionization rate comes from diffuse packets, so its relative
+error is set by the number of diffuse packets that reach the leaf; that number
+is proportional to $N_{\rm dif}$ and does not depend on $L_{\rm dif}/L_\star$.
+A count proportional to the diffuse luminosity,
+$N_{\rm dif} = \min[N, \max(1, \mathrm{nint}(L_{\rm dif}/L_{\rm pkt}))]$ with
+$L_{\rm pkt}$ the luminosity of one ionizing source packet (the rule used
+until 2026-12-05), gave few diffuse packets in a medium from which most of
+the starlight escapes: in \code{examples/clump\_shadow} with $2^{21}$ source
+packets it launched about 9300 diffuse packets, of which about 8 reached the
+shadowed clump; over six Sobol scrambles its $x_{\rm HII}$ scattered by 8\%
+and its $\Gamma_{\rm HI}$ by 16\% (standard deviation over the mean), against
+0.2\% and 0.4\% with $N_{\rm dif} = N$, at a transport time 1.8 times longer
+(measured 2026-12-05, 8 MPI tasks).  The limit $N_{\rm dif}\le N$ that rule needed for a state far
+more ionized than the source can keep (a fully ionized initial state, with
+$L_{\rm dif}$ of hundreds of $L_\star$) is part of $N_{\rm dif} = N$.  A packet first selects a leaf from the CDF of
 $\sum_{\rm ch}L_{{\rm ch},l}$, then a channel from that leaf's luminosity
 weights over the seven channels.  Its emission point is
 uniform in the selected cubic leaf and its direction is isotropic.  It is
 then transported with the same exact-energy edge walk and path estimator as
-a stellar packet.  Hence diffuse luminosity is represented by packet count,
-each packet carrying the stellar packet luminosity to within a factor
-$1 \pm 1/(2N_{\rm dif})$.  At HII40 the diffuse band luminosity
+a stellar packet.  The diffuse luminosity is carried by the packet
+luminosity $L_{\rm dif}/N$, which differs from the stellar packet luminosity
+by the factor $L_{\rm dif}/L_\star$ (\code{LPACKREF} in the rates file holds
+the stellar value for comparison).  At HII40 the diffuse band luminosity
 converges to $7.28{\times}10^{38}$~erg/s $=0.57\,L_\star$ in the current
 run (\code{m13\_restoration}; $7.25{\times}10^{38}$ in \code{m11\_hecx\_solver},
-$1.9{\times}10^7$ diffuse packets an iteration; earlier revisions recorded
+$1.9{\times}10^7$ diffuse packets an iteration under the earlier count rule; earlier revisions recorded
 $6.8{\times}10^{38}$~erg/s).
 
 For output bookkeeping, the sampled energy is
@@ -3997,7 +4005,7 @@ radiation (previously those photons simply vanished).  Every case-B
 He\,\textsc{ii} recombination reaches $1^1{\rm S}$ through exactly one
 $n = 2$ term, so what the channel needs is not three absolute rates but
 three \emph{branch fractions}; the absolute rate is already fixed by the
-$\alpha_B({\rm He\,II})$ that sets the packet count.  MoCHII takes all three
+$\alpha_B({\rm He\,II})$ that sets the channel luminosity.  MoCHII takes all three
 from one internally consistent set of effective recombination coefficients,
 \begin{equation}
 \begin{aligned}
@@ -4145,7 +4153,7 @@ The local line power $R_{\rm H} V\times21.22$~eV splits into the H ionization
 potential and photoelectron heat. It is accounted for separately from
 transported emission, absorption, and escape. The transported channel contains
 the 19.82~eV triplet line and the ionizing $2^1$S two-photon spectrum. It can
-also carry 584~\AA\ emission from a thin resonance. Its packet count and
+also carry 584~\AA\ emission from a thin resonance. Its luminosity and
 Sobol coordinates refer to transported power.
 
 The complementary trapped share feeds $2^1$S, yielding the two-photon pair
@@ -4310,7 +4318,7 @@ $nl$-resolved cascade (\code{hydrogenic\_recombination\_mod},
 Section~\ref{sec:twophoton}), in the case of the recombination lines,
 \code{par\%lyman\_lines}.  Taking them from one calculation makes each share
 a closure rather than a difference of determinations, the error that put a
-2.4\% He\,\textsc{i} bias into the diffuse packet count when $\alpha_B$ was
+2.4\% He\,\textsc{i} bias into the diffuse luminosity when $\alpha_B$ was
 formed as $\alpha_A - \alpha_1$ across sources.  In case B the only Lyman
 exit is Ly$\alpha$, $1 - f_{2s}$, with $f_{2s} = 0.241$ at 5~kK rising to
 $0.311$ at 30~kK.  In case A, when the Lyman lines escape, every

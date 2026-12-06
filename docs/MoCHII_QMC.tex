@@ -248,8 +248,13 @@ its coordinates are \code{gen\_ion\_photon\_qmc} in \code{src/ion\_band\_mod.f90
 \item \code{par\%launch\_sequence} = \code{'sobol'} (the default since
   2026-09-25) or \code{'random'} (the Mersenne Twister MT19937-64 path, the
   default before then and pinned by the inputs written before then);
-\item \code{par\%qmc\_seed} (default \code{12345}) --- the scramble/replicate
-  key, fixed across the gas iterations.
+\item \code{par\%qmc\_seed} (default \code{0}) --- the scramble/replicate
+  key, fixed across the gas iterations.  A value $\le 0$ makes rank 0 draw
+  the key at random (from \code{/dev/urandom}, or the system clock if that
+  cannot be read) and broadcast it, since every rank must address the same
+  scrambled net; the drawn value replaces \code{qmc\_seed}, is printed in
+  the log and written to the \code{QMCSEED} keyword of the rates file, and
+  reproduces the run when it is set in the input.
 \end{itemize}
 The stellar loop in \code{src/ionizing\_field\_mod.f90} addresses the Sobol point
 by the global photon number $i-1$ (0-based), and the diffuse loop does the same
@@ -431,7 +436,9 @@ power-of-two photon count, \code{par\%no\_photons}${} = 2^m$, where the Sobol ne
 cleanest balance.  Keep \code{par\%qmc\_seed} fixed across the nonlinear
 iterations of one solve (common random numbers), and change it only to generate
 independent replicates; take the scatter of at least four replicates as the RQMC
-error estimate.  The inputs recorded before 2026-09-25 pin \code{'random'}, so
+error estimate.  Left at its default, \code{qmc\_seed} is drawn at random, so two
+runs of one input are already independent replicates; set the value from the log
+or from \code{QMCSEED} to repeat a run.  The inputs recorded before 2026-09-25 pin \code{'random'}, so
 their gates reproduce.
 
 The gains follow the design expectation.  The largest reductions are for global,

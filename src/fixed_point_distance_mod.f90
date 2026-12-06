@@ -87,6 +87,15 @@ module fixed_point_distance_mod
   ! A statistical floor stop is useful only near the requested accuracy.
   ! Refuse floors ten times the tolerance or larger; increase packets there.
   real(kind=wp), parameter :: FLOOR_CAP_FACTOR = 10.0_wp
+  ! A window mean |s| at or below S_RES is no drift the arithmetic can
+  ! resolve: s is a difference of volume sums over up to ~5e6 leaves divided
+  ! by their size, so its rounding reaches N epsilon ~ 1e-9, and a run that
+  ! has stopped changing can show a constant rounding residue (1.7e-16 in
+  ! the T_e measure of a single-zone run whose every step was exactly zero)
+  ! whose zero variance would otherwise give t = infinity.  1e-9 is 1e5
+  ! times below the smallest tolerance a run is meant to reach (1e-4); the
+  ! inputs with gas_tol = 1e-9 or 1e-12 set it to run to gas_niter.
+  real(kind=wp), parameter :: S_RES = 1.0e-9_wp
 
   type :: iteration_history
      integer :: n = 0
@@ -236,7 +245,7 @@ contains
     if (m < 2) return
     i0 = h%n - m
     smean = sum(h%s(i0+1:h%n))/real(m, wp)
-    if (smean == 0.0_wp) return
+    if (abs(smean) <= S_RES) return
     var = sum((h%s(i0+1:h%n) - smean)**2)/real(m - 1, wp)
     if (var > 0.0_wp) then
        tstat = abs(smean)/sqrt(var/real(m, wp))

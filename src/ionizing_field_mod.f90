@@ -146,12 +146,11 @@ contains
     !--- with the on-the-spot one and par%heii_diffuse.
     if (trim(par%recombination_continuum) == 'transported' .or. &
         heii_cascade_transported()) then
-       !--- the diffuse packets carry the luminosity of one IONIZING source
-       !--- packet (ionizing_packet_luminosity: ion_Ltot/nphotons for the
-       !--- whole band, L_ion/nphotons with the strata), so the recombination
-       !--- field is sampled as finely as the field that drives it; their
-       !--- number is limited to par%nphotons, and at the limit each carries
-       !--- more (diffuse_build).
+       !--- as many diffuse packets as ionizing source packets
+       !--- (par%nphotons), each carrying the diffuse luminosity over that
+       !--- count (diffuse_build); the argument, the luminosity of one
+       !--- ionizing source packet, only sets the packet luminosity when the
+       !--- diffuse luminosity is zero.
        call diffuse_build(ionizing_packet_luminosity())
        if (.not. peel .and. mpar%p_rank == 0) then
           write(6,'(a,es12.4,a,i12,a)') &
@@ -169,8 +168,9 @@ contains
        end if
        !--- diffuse packets ride the SECOND (decorrelated) Sobol stream,
        !--- indexed by the global diffuse photon number (ip-1); diffuse_nphot
-       !--- varies with each pass. Arbitrary prefixes are usable, but the
-       !--- digital-net balance guarantee requires a power-of-two count.
+       !--- = par%nphotons, the same in every pass.  Arbitrary prefixes are
+       !--- usable, but the digital-net balance guarantee requires a
+       !--- power-of-two count.
        call photon_schedule_begin(diffuse_nphot)
        do while (photon_schedule_next(ip))
           if (use_sobol) then

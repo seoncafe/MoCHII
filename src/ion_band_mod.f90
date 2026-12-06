@@ -566,9 +566,9 @@ contains
   end function band_packet_count
 
   !=========================================================================
-  ! Luminosity of one IONIZING source packet [erg/s]: the scale the diffuse
-  ! field divides its luminosity by to set its packet count, so the diffuse
-  ! packets are as fine as the stellar packets that drive the ionization.
+  ! Luminosity of one IONIZING source packet [erg/s], given to diffuse_build
+  ! as the reference luminosity of a packet (the diffuse packet count itself
+  ! is par%nphotons, independent of this value).
   ! Whole band: ion_Ltot / nphotons, as always.  Stratified: the ionizing
   ! stratum's L_ion / nphotons, which is the same number the run would use
   ! without the FUV extension -- the FUV packets have no bearing on how

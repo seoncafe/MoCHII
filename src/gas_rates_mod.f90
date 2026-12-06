@@ -273,7 +273,7 @@ contains
     !--- L_LOST the weight of walks that ended without leaving the nebula
     !--- (normally 0), and L_ABS = L_EMIT - L_ESC - L_LOST.
     call io_put_keyword(file,'L_EMIT',energy_emitted, &
-       'transported ionizing packet luminosity',status)
+       'all transported packets: star, FUV, diffuse',status)
     call io_put_keyword(file,'L_ABS',energy_absorbed, &
        'absorbed: L_EMIT - L_ESC - L_LOST',status)
     call io_put_keyword(file,'L_ESC',energy_escaped, &
