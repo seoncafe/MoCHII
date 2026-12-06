@@ -1,0 +1,70 @@
+&parameters
+ ! Clumps in a bicone.  A central hot star and 400 non-overlapping clumps
+ ! of radius 0.15 pc and n_H = 1e4 cm^-3 placed by random sequential
+ ! addition wholly inside a bicone of half-opening 40 deg about +-z
+ ! (cone_opening), between 0.5 and 4 pc.  Each clump can recombine many
+ ! times the stellar photons it intercepts, so it keeps a neutral core and
+ ! the stellar photons escape along the lines of sight that meet no clump:
+ ! freely near the equator, through the gaps between clumps near the poles.
+ ! isotropic.in places the same N, radius and density over the whole
+ ! sphere.  The peel-off pass images the ionizing band toward the pole (+z)
+ ! and the equator (+x); emis_output gives the line emissivities of every
+ ! clump for the projected line images (clump_bipolar_analysis.py).  No
+ ! dust, so the line images need no extinction.
+ par%no_photons    = 524288         ! 2^19
+ par%iseed         = 1234
+
+ par%grid_type     = 'clump'
+ par%rmax          = 4.0            ! sphere radius [pc]
+ par%rmin          = 0.5            ! inner radius of the clump shell [pc]
+ par%distance_unit = 'pc'
+ par%clump_radius  = 0.15           ! clump radius [pc]
+ par%clump_N_clumps = 400           ! number of clumps
+ par%clump_nH      = 1.0e4          ! hydrogen density inside a clump [cm^-3]
+ par%cone_opening  = 40.0           ! half-opening of the bicone about +-z [deg]
+ par%clump_seed    = 12345          ! placement stream, independent of iseed
+ par%save_clump_info = .true.       ! write bipolar_clumps.h5
+
+ par%nnu_ion       = 32
+ par%tstar         = 4.0e4          ! blackbody source [K]
+ par%luminosity    = 3.0e38         ! ionizing-band luminosity [erg/s]
+ par%abund_He      = 0.1
+ par%xHI_init      = 1.0e-3
+
+ par%gas_niter     = 150
+ par%conv_crit     = 'vol'          ! volume-weighted with the clump volumes
+ par%gas_tol       = 5.0e-3
+ par%gas_tol_te    = 1.0e-2
+ par%recombination_continuum = 'transported'
+ par%absorption_ledger = .true.     ! escaping photons by source channel
+
+ par%solve_te      = .true.
+ par%te_min        = 3.0e3
+ par%te_max        = 3.0e4
+ par%use_metals    = .true.
+ par%metal_ne      = .true.
+ par%metal_heat    = .true.
+ par%atomic_dir    = '../../data/atomic'
+ par%abund_C       = 2.2e-4
+ par%abund_N       = 4.0e-5
+ par%abund_O       = 3.3e-4
+ par%abund_Ne      = 5.0e-5
+ par%abund_S       = 9.0e-6
+
+ par%dust_density_law = 'none'
+ par%ion_add_dust  = .false.
+
+ par%ion_peel      = .true.         ! peel-off images after convergence
+ par%obsx          = 0.0, 1.0       ! observer 1 toward the pole (+z),
+ par%obsy          = 0.0, 0.0       ! observer 2 toward the equator (+x)
+ par%obsz          = 1.0, 0.0
+ par%nxim          = 129
+ par%nyim          = 129
+
+ par%emis_output     = .true.       ! bipolar_emis.h5 (line emissivities)
+ par%source_geometry = 'point'
+ par%file_format     = 'hdf5'
+ par%out_file        = 'bipolar.h5'
+ par%launch_sequence = 'sobol'
+ par%qmc_seed      = 12345
+/

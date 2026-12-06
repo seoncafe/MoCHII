@@ -1,0 +1,41 @@
+&parameters
+ ! Smooth Stromgren sphere (eps = 1) of the same gas as the clumps of
+ ! hhe_eps*.in: n_H = 1000 cm^-3, H + He, T_e fixed at 1e4 K, no dust, the
+ ! same 4e4 K blackbody and luminosity, on a 64^3 'car' grid.
+ par%no_photons    = 1048576        ! 2^20
+ par%iseed         = 1234
+
+ par%grid_type     = 'car'
+ par%nx = 64
+ par%ny = 64
+ par%nz = 64
+ par%xmax = 1.0
+ par%ymax = 1.0
+ par%zmax = 1.0
+ par%nH_const      = 1000.0         ! cm^-3 inside the sphere
+ par%rmax          = 0.95           ! sphere radius [pc]; nH = 0 outside
+ par%distance_unit = 'pc'
+ par%dust_density_law = 'none'
+
+ par%nnu_ion       = 32
+ par%tstar         = 4.0e4          ! blackbody source [K]
+ par%luminosity    = 3.177837e38    ! 13.6-100 eV luminosity [erg/s]
+ par%abund_He      = 0.1
+ par%xHI_init      = 1.0e-3
+
+ par%gas_niter     = 200
+ par%conv_crit     = 'vol'
+ par%gas_tol       = 5.0e-3
+ par%conv_stop_on_floor = .true.   ! accept the Monte Carlo floor (three windows of 8 iterations)
+ par%recombination_continuum = 'transported'
+ par%te_fixed      = 1.0e4          ! fixed electron temperature [K]
+ par%solve_te      = .false.
+
+ par%absorption_ledger = .true.     ! photon ledger: emitted, absorbed, escaped
+ par%emis_output     = .true.       ! leaf emissivities
+ par%source_geometry = 'point'
+ par%file_format     = 'hdf5'
+ par%out_file        = 'hhe_eps1.h5'
+ par%launch_sequence = 'sobol'
+ par%qmc_seed      = 12345          ! scramble of the Sobol set, stated explicitly
+/

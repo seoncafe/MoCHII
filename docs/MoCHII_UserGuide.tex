@@ -204,7 +204,7 @@ parameter & default & meaning \\
 \code{iseed}       & 0   & Mersenne Twister seed (0 = from \code{/dev/urandom}, or the clock and process id where that cannot be read; a nonzero seed is offset by rank) \\
 \code{launch\_sequence} & 'sobol' & packet launch: \code{'sobol'} (the default since 2026-09-25) = Owen-scrambled Sobol coordinates for the launch of every source packet (energy, source and position, direction; point, multiple, slab and external sources) and, on a second decorrelated stream, of the diffuse packets, indexed by the global photon number (an MPI-count-independent launch set); draws made during transport (dust scattering) stay pseudo-random; prefer \code{nphotons}${}=2^m$.  \code{'random'} = Mersenne Twister, the default before; every input written before the change pins it \\
 \code{source\_cdf\_tol} & 1e-8 & relative tolerance of the adaptive piecewise-linear representation of a Planck source spectrum from which packet energies are drawn (a tabulated spectrum is represented exactly); must lie in (0, 1); recorded as \code{CDFRTOL} in the \code{\_rates} header \\
-\code{qmc\_seed}   & 12345 & scramble key (\code{launch\_sequence='sobol'}); fixed across the gas iterations; change it for independent replicates (their scatter is the RQMC error estimate) \\
+\code{qmc\_seed}   & 0 & scramble key (\code{launch\_sequence='sobol'}); fixed across the gas iterations; change it for independent replicates (their scatter is the RQMC error estimate).  $\le 0$: rank 0 draws the key at random (\code{/dev/urandom}, else the system clock) and gives it to every rank; the drawn value is printed in the log and written to the \code{QMCSEED} keyword, and setting it reproduces the run \\
 \code{use\_master\_slave} & F & how the photons of one transport pass are split over the MPI ranks.  F = static cyclic: rank $r$ takes indices $r{+}1,\,r{+}1{+}n_{\rm proc},\,\ldots$; T = rank 0 becomes the master, serving batches of \code{num\_send\_at\_once} consecutive indices to whichever rank asks next; \textbf{the master transports no photons}, so $n_{\rm proc}-1$ ranks do the work.  Applies to the stellar loop, the diffuse LyC loop and (through the same routine) the peel-off imaging pass; the dust-emission infrared transport and the SEDust solve distribute leaves rather than photons and are unaffected.  Measured on \code{hii40\_bench} at 70 ranks (2026-08-02): $\sim$20\% of the ionizing-band pass, and the run-to-run spread of that pass cut from 28\% to 1.5\%.  Under \code{launch\_sequence='random'} each rank draws from its own stream, so T also selects the realization --- statistically equivalent, not numerically comparable; with \code{'sobol'} the two settings transport the same packet set and differ only by summation order \\
 \code{num\_send\_at\_once} & 10000 & photon indices in one served batch (\code{use\_master\_slave=T} only) \\
 \end{longtable}
@@ -679,13 +679,20 @@ as a flat floor ($\rho=1$), and still require 24 updates and all three
 signed-window tests.  A window mixing zero and positive absolute steps
 has no valid logarithmic fit and cannot pass the optional test.  The window count (three) and step multiplier
 (ten) are fixed constants, not input parameters.
-The signed temperature step uses the same new-state $n_e$ weights in its numerator and the same
-denominator as the absolute temperature step:
+The signed temperature step is weighted by the gas mass of a leaf, which
+does not change between iterations:
 \[
- s_T = \frac{\sum V n_e^{\rm new}(T_e^{\rm new}-T_e^{\rm old})}{D_T}.
+ s_T = \frac{\sum V n_{\rm H}(T_e^{\rm new}-T_e^{\rm old})}
+            {\max\left(\sum V n_{\rm H}T_e^{\rm new},\ \sum V n_{\rm H}T_e^{\rm old}\right)}.
 \]
+A fixed weight averages to zero over any cycle of leaf states, so on the
+floor the window mean measures the net drift alone, and the measure sees
+the temperature only.  Weighting $T_e^{\rm new}-T_e^{\rm old}$ by
+$n_e^{\rm new}$ counts a leaf's rise to a warmer, more ionized state more
+heavily than its fall, and gives a positive mean on a stationary floor
+(single-zone clumps that jump between \code{te\_min} and the warm root).
 For each window $t=|\overline{s}|/(\sigma_s/\sqrt{8})$, with the
-sample standard deviation $\sigma_s$; a zero mean gives $t=0$, and a
+sample standard deviation $\sigma_s$; a mean $|\overline{s}|\le10^{-9}$ (below the rounding of the volume sums) gives $t=0$, and a
 nonzero constant signed step fails.  The signed steps cancel opposing
 changes, whereas the absolute steps retain their magnitude.
 \code{conv\_drift\_test} does not weaken this optional test.
@@ -694,7 +701,13 @@ A statistical floor stop assumes these windows represent stationary
 Monte Carlo fluctuations.  It is not proof of physical equilibrium and
 cannot exclude drift below the finite-window resolution.  The packet
 count controls the Monte Carlo floor, approximately as
-$N_{\rm packets}^{-1/2}$; tolerances should reflect that uncertainty.
+$N_{\rm packets}^{-1/2}$ when every leaf is crossed by many packets;
+tolerances should reflect that uncertainty.  In a clump medium of
+single-zone clumps the floor falls more slowly (as $N_{\rm packets}^{-1/4}$
+in \code{examples/clump\_filling\_factor}): clumps in the shadow of other
+clumps are crossed by few packets, their photoionization rates change by
+factors of a few between iterations, and more packets move the edge of
+that region outward without quieting the clumps beyond it.
 When every measure passes the decay test, the log and line-output
 header report convergence by extrapolation.  If any measure uses the
 floor test, they report a Monte Carlo floor stop and \code{CONVERGD}
@@ -974,8 +987,9 @@ included, belong together; false for rates-only runs).  The rest of the header r
 \code{TOT\_LUM}, \code{LUMREF}, \code{DIST\_CM}, \code{nphotons}, with \code{add\_fuv}
 \code{EFUV\_MIN}, \code{FUVSAMP} and \code{NPHOTFUV}; the sampling
 (\code{IONEMODE}, \code{CDFRTOL}, \code{NUBINUSE}, \code{ENRGSAMP}, and
-\code{QMCSEED} under \code{'sobol'}); and the ionizing-packet energy budget
-[erg\,s$^{-1}$] of the pass the file belongs to: \code{L\_EMIT} the
+\code{QMCSEED} under \code{'sobol'}); and the energy budget
+[erg\,s$^{-1}$] of the pass the file belongs to, summed over every
+transported packet (stellar, FUV and diffuse): \code{L\_EMIT} the
 transported luminosity, \code{L\_ESC} what leaves the grid (the direct
 transmission $e^{-\tau_{\rm edge}}$ of every packet plus, with
 \code{ion\_dust\_scatter}, the dust-scattered packets that leave through
@@ -1009,7 +1023,7 @@ transmitted direct light), \code{L\_DEPOS} (signed net event deposition),
 \code{L\_ROULET} (signed roulette correction), \code{L\_CESC} and
 \code{L\_CLOST} (continued light that escaped or was lost), \code{L\_GASEVT}
 and \code{L\_DUSTEVT} (gas and dust event absorption), \code{NLEAFEM}
-(explicit leaf packet count), \code{LPACKREF} (reference packet luminosity),
+(explicit leaf packet count, equal to \code{nphotons}), \code{LPACKREF} (luminosity of one ionizing source packet, for comparison with the diffuse packet luminosity),
 \code{REVALID} (the previous field was used).  Extra datasets:
 \begin{center}\small
 \begin{tabular}{lp{9.5cm}}
@@ -1417,7 +1431,7 @@ parameter & default & meaning \\
 \code{clump\_radius\_alpha}, \code{clump\_density\_alpha}, \code{clump\_number\_alpha} & 0 & $\alpha$ of the power law \\
 \code{clump\_radius\_r0}, \code{clump\_density\_r0}, \code{clump\_number\_r0} & $-1$ & scale $r_0$; $\le 0$ takes \code{rmax} \\
 \code{clump\_profile\_file} & '' & text table of the \code{'file'} laws (below) \\
-\code{cone\_opening} & 0 & half-opening angle [deg] of a bicone about $\pm z$; clumps are placed wholly inside it.  0 or 90: no cone; outside [0, 90] refused.  The count from \code{clump\_f\_vol} or \code{clump\_f\_cov} is computed for the whole shell, and \code{F\_VOL} and \code{F\_AREA} are referred to the whole shell as well (the convention of MoCafe), so the clumps inside the cone are denser than these numbers read as shell averages.  Refused in the cube media \\
+\code{cone\_opening} & 0 & half-opening angle [deg] of a bicone about $\pm z$; clumps are placed wholly inside it.  0 or 90: no cone; outside [0, 90] refused.  The count from \code{clump\_f\_vol} or \code{clump\_f\_cov} is computed for the whole shell, and \code{F\_VOL} and \code{F\_AREA} are referred to the whole shell as well (the convention of MoCafe), so the clumps inside the cone are denser than these numbers read as shell averages.  Because a clump must fit wholly inside the cone, fewer centers fit near the apex, where the cone is narrow; the realized centers therefore lie farther from the source than in an isotropic placement, and $\sum_i\Omega_i/4\pi$ is smaller (\code{examples/clump\_bipolar}).  Refused in the cube media \\
 \code{clump\_seed} & 12345 & seed of the placement stream; the population does not depend on \code{iseed} or on the number of MPI tasks \\
 \code{clump\_input\_file} & '' & read the population from a table (HDF5 or FITS, below) instead of generating it \\
 \code{save\_clump\_info} & F & write the population to \code{<base>\_clumps.h5} (or \code{.fits.gz} with \code{file\_format = 'fits'}) \\
@@ -1614,13 +1628,21 @@ intersections computed in real128.
 reads \code{GRIDTYPE} (absent: a cube file) and takes the sphere volumes for
 a clump file: \code{EmisData.vol\_cm3}, \code{line\_luminosity} and the
 \code{HeiMetaData} volumes are right, and \code{info()} of the three classes
-prints the medium.  The routines that paint leaves as cubes stop with
-\code{NotImplementedError} on a clump file: \code{line\_map},
+prints the medium.  The projected maps (\code{line\_map},
 \code{field\_map}, \code{column\_map}, \code{tau10833\_map}, the
-\code{plot\_*} map routines built on them, \code{slice\_field},
-\code{slice\_line}, the command-line \code{--line}, \code{--field},
-\code{--column}, \code{--tau10833}; \code{heimeta\_to\_lart.py} refuses a
-clump file.  \code{cutout\_mask} selects the clumps that overlap a box.  The
+\code{plot\_*} routines built on them and the command-line \code{--line},
+\code{--field}, \code{--column}, \code{--tau10833}) project a clump as a
+uniform sphere: its total (emissivity, density or opacity times volume) is
+spread over the disk in proportion to the chord $2\sqrt{R^2-b^2}$, sampled
+on a grid finer than the pixel and normalized, so the image sums to the
+clump totals however small a clump is against a pixel (an optional
+\code{bounds} fixes the image square).  \code{tools/python/line\_maps.py}
+builds on \code{line\_map} the images of H$\alpha$, H$\beta$, [N\,\textsc{ii}],
+[S\,\textsc{ii}], [O\,\textsc{ii}], [O\,\textsc{iii}] and their ratio maps
+(intrinsic emission, no attenuation).  The slices (\code{slice\_field},
+\code{slice\_line}, \code{--slice}) still paint leaves as cubes and stop with
+\code{NotImplementedError} on a clump file; \code{heimeta\_to\_lart.py}
+refuses a clump file.  \code{cutout\_mask} selects the clumps that overlap a box.  The
 leaf arrays themselves (\code{RatesData.fields}, \code{.xyz}, \code{.size})
 are read as for any medium, which is what the example below plots.
 

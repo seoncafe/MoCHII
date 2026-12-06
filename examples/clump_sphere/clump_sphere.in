@@ -55,4 +55,5 @@
  par%file_format     = 'hdf5'
  par%out_file        = 'clump_sphere.h5'
  par%launch_sequence = 'sobol'
+ par%qmc_seed      = 12345
 /

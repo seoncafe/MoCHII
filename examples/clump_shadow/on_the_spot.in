@@ -1,0 +1,55 @@
+&parameters
+ ! A clump in the shadow of another.  A central hot star, an opaque dense
+ ! clump F at 1 pc on the +z axis, a clump S at 2 pc wholly inside the cone
+ ! of directions F covers, and a control clump C of the same size, density
+ ! and distance 30 deg off the axis (shadow_clumps.h5, written by
+ ! make_clump_table.py).  No stellar photon reaches S; S can be ionized only
+ ! by the recombination photons of the other clumps.  This run absorbs
+ ! the diffuse photons where they are made (recombination_continuum =
+ ! 'on_the_spot'), so S must stay neutral; transported.in differs only in
+ ! that key and the output name and transports them.
+ par%no_photons    = 2097152        ! 2^21 stellar packets, and as many diffuse packets
+ par%iseed         = 1234
+
+ par%grid_type     = 'clump'
+ par%rmax          = 3.0            ! sphere radius [pc]
+ par%distance_unit = 'pc'
+ par%clump_input_file = 'shadow_clumps.h5'  ! columns X, Y, Z, R_CLUMP, NH
+ par%save_clump_info  = .true.      ! required with a table (written back)
+
+ par%nnu_ion       = 32
+ par%tstar         = 4.0e4          ! blackbody source [K]
+ par%luminosity    = 3.0e38         ! ionizing-band luminosity [erg/s]
+ par%abund_He      = 0.1
+ par%xHI_init      = 1.0
+
+ par%gas_niter     = 150
+ par%conv_crit     = 'vol'          ! volume-weighted with the clump volumes
+ par%gas_tol       = 5.0e-3
+ par%gas_tol_te    = 1.0e-2
+ par%recombination_continuum = 'on_the_spot'
+ par%absorption_ledger = .true.     ! H0 absorptions of each clump by channel
+
+ par%solve_te      = .true.
+ par%te_min        = 1.0e3
+ par%te_max        = 3.0e4
+ par%use_metals    = .true.
+ par%metal_ne      = .true.
+ par%metal_heat    = .true.
+ par%atomic_dir    = '../../data/atomic'
+ par%abund_C       = 2.2e-4
+ par%abund_N       = 4.0e-5
+ par%abund_O       = 3.3e-4
+ par%abund_Ne      = 5.0e-5
+ par%abund_S       = 9.0e-6
+
+ par%dust_density_law = 'none'
+ par%ion_add_dust  = .false.
+
+ par%source_geometry = 'point'
+ par%file_format     = 'hdf5'
+ par%out_file        = 'on_the_spot.h5'
+ par%emis_output     = .true.       ! on_the_spot_emis.h5 (line emissivities)
+ par%launch_sequence = 'sobol'
+ par%qmc_seed      = 12345
+/

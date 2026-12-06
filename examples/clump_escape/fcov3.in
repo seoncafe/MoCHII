@@ -1,0 +1,61 @@
+&parameters
+ ! Picket-fence escape of ionizing photons through dense clumps.  A central
+ ! hot star sits inside a shell (0.5-4 pc) of non-overlapping clumps of
+ ! radius 0.15 pc and n_H = 1e4 cm^-3 placed by random sequential addition
+ ! in vacuum.  Even the nearest clump (center at 0.65 pc) can recombine
+ ! about 90 times the stellar ionizing photons it intercepts, so every
+ ! clump keeps a neutral core (Tau_LyEdge > 5e4) and the stellar photons
+ ! escape only along the radial lines of sight that meet no clump.
+ ! clump_f_cov sets the mean number of clumps on a radial line (here 3);
+ ! fcov03.in, fcov1.in and fcov3.in differ only in it and the names.
+ ! absorption_ledger prints the escaping photons separately for the
+ ! stellar band and each diffuse channel (clump_escape_analysis.py).
+ par%no_photons    = 524288         ! 2^19
+ par%iseed         = 1234
+
+ par%grid_type     = 'clump'
+ par%rmax          = 4.0            ! sphere radius [pc]
+ par%rmin          = 0.5            ! inner radius of the clump shell [pc]
+ par%distance_unit = 'pc'
+ par%clump_radius  = 0.15           ! clump radius [pc]
+ par%clump_f_cov   = 3.0            ! mean number of clumps on a radial line
+ par%clump_nH      = 1.0e4          ! hydrogen density inside a clump [cm^-3]
+ par%clump_seed    = 12345          ! placement stream, independent of iseed
+ par%save_clump_info = .true.       ! write fcov3_clumps.h5
+
+ par%nnu_ion       = 32
+ par%tstar         = 4.0e4          ! blackbody source [K]
+ par%luminosity    = 3.0e38         ! ionizing-band luminosity [erg/s]
+ par%abund_He      = 0.1
+ par%xHI_init      = 1.0e-3
+
+ par%gas_niter     = 150
+ par%conv_crit     = 'vol'          ! volume-weighted with the clump volumes
+ par%gas_tol       = 5.0e-3
+ par%gas_tol_te    = 1.0e-2
+ par%recombination_continuum = 'transported'
+ par%absorption_ledger = .true.     ! escaping photons by source channel
+
+ par%solve_te      = .true.
+ par%te_min        = 3.0e3
+ par%te_max        = 3.0e4
+ par%use_metals    = .true.
+ par%metal_ne      = .true.
+ par%metal_heat    = .true.
+ par%atomic_dir    = '../../data/atomic'
+ par%abund_C       = 2.2e-4
+ par%abund_N       = 4.0e-5
+ par%abund_O       = 3.3e-4
+ par%abund_Ne      = 5.0e-5
+ par%abund_S       = 9.0e-6
+
+ par%dust_density_law = 'none'
+ par%ion_add_dust  = .false.
+
+ par%source_geometry = 'point'
+ par%file_format     = 'hdf5'
+ par%out_file        = 'fcov3.h5'
+ par%emis_output     = .true.       ! fcov3_emis.h5 (line emissivities)
+ par%launch_sequence = 'sobol'
+ par%qmc_seed      = 12345
+/

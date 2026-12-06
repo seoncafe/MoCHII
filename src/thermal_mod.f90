@@ -223,9 +223,16 @@ contains
   ! xhi_counts(3): MOCASSIN's measure, leaves with gas, leaves whose x_HI
   ! converged, leaves no packet crossed
   ! (ion_balance_mod::neutral_hydrogen_convergence_count; T_e does not
-  ! enter it). Optional dte_signed uses sum V ne_new (Tnew-Told) divided
-  ! by max(sum V ne_new Tnew, sum V ne_old Told, tinest), the unchanged
-  ! absolute-step denominator. It is reduced before current-state publication.
+  ! enter it). Optional dte_signed is the gas-mass weighted temperature
+  ! change sum V nH (Tnew - Told) / max(sum V nH Tnew, sum V nH Told,
+  ! tinest).  Its weight does not change between iterations, so it averages
+  ! to zero over any cycle of leaf states and the window mean on the Monte
+  ! Carlo floor is the net drift alone; it sees the temperature only, so a
+  ! decaying ionization at fixed T leaves it zero.  Weighting by the new n_e
+  ! counts a leaf's rise to a warmer, more ionized state more than its fall
+  ! and gives a positive mean on a stationary floor (single-zone clumps that
+  ! jump between te_min and the warm root); the change of sum V ne T mixes
+  ! in the ionization change.  It is taken before current-state publication.
   !
   ! Two validity counts are printed when not empty: the leaves whose thermal
   ! balance has no root below par%te_max (heating wins there, T is held at
@@ -255,7 +262,7 @@ contains
     real(kind=wp) :: nH, ne, xHI, xHeI, xHeII, xHeIII, w, vol, xHII
     real(kind=wp) :: max_local(2), max_host(2)
     real(kind=wp) :: sum_local(12), sum_host(12), metrics(9)
-    real(kind=wp) :: signed_te_local, signed_te_host, signed_te_step
+    real(kind=wp) :: signed_te_step, mass_te_local(2), mass_te_host(2)
     real(kind=wp) :: t0, ta, tb, dir, du, net_lo, net_mid, te
     logical :: bracketed, ion_settled, trial_settled, root_found
     real(kind=wp) :: ua, ub, uc, fa, fb, fc, ustep, uprev, tol1, um, p, q, r, sr
@@ -277,8 +284,7 @@ contains
 
     max_local = 0.0_wp
     sum_local = 0.0_wp
-    signed_te_local = 0.0_wp
-    signed_te_step = 0.0_wp
+    mass_te_local = 0.0_wp
     grain_local = 0.0_wp
     xhi_counts = 0
     !--- the grain terms read T_d and the band field of this iteration
@@ -481,10 +487,8 @@ contains
        sum_local(10) = sum_local(10) + vol*(gas_xHeI(il) - xHeI_new(il))
        sum_local(11) = sum_local(11) + vol*(xHeIII_new(il) - gas_xHeIII(il))
        sum_local(12) = sum_local(12) + vol*gas_ne(il)*gas_Te(il)
-       ! Same new-electron-density weight as the absolute temperature step;
-       ! both temperatures still belong to distinct old/new state buffers.
-       if (par%conv_stop_on_floor) signed_te_local = signed_te_local &
-          + vol*ne_new(il)*(te_new(il) - gas_Te(il))
+       mass_te_local(1) = mass_te_local(1) + vol*nH*(te_new(il) - gas_Te(il))
+       mass_te_local(2) = mass_te_local(2) + vol*nH*max(te_new(il), gas_Te(il))
     end do
 
     call MPI_ALLREDUCE(max_local, max_host, 2, MPI_DOUBLE_PRECISION, MPI_MAX, &
@@ -508,28 +512,29 @@ contains
           ' (code length^3 erg cm^-3 s^-1); per photoheating', &
           grain_host(2:4)/max(grain_host(1), tinest)
     if (mpar%p_rank == 0 .and. flag_host(1) > 0.0_wp) then
-       if (flag_host(6) > 0.0_wp) write(*,'(a,i0,a)') &
-          '                  WARNING: ', nint(flag_host(6)), ' leaves where the'// &
-          ' temperature root search reached its 100-step cap'
-       if (flag_host(8) > 0.0_wp) write(*,'(a,i0,a)') &
-          '                  WARNING: ', nint(flag_host(8)), ' trial temperatures'// &
-          ' of the root search whose ionization fixed point did not meet its'// &
-          ' tests in 200 iterations (their H - C sign comes from the last iterate)'
-       if (flag_host(7) > 0.0_wp) write(*,'(a,i0,a)') &
-          '                  WARNING: ', nint(flag_host(7)), ' leaves where the'// &
-          ' ionization fixed point at the solved temperature did not meet its'// &
-          ' tests in 200 iterations (the last iterate is written)'
-       if (flag_host(2) > 0.0_wp) write(*,'(a,i0,a,es9.2,a,f9.1,a)') &
-          '                  NOTE: ', nint(flag_host(2)), ' leaves (', &
-          flag_host(3)/flag_host(1), ' of the gas volume) at te_max = ', &
-          par%te_max, ' K: heating exceeds cooling there'
+       if (flag_host(6) > 0.0_wp) write(*,'(a,i0)') &
+          '                  WARNING: leaves where the temperature root'// &
+          ' search reached its 100-step cap: ', nint(flag_host(6))
+       if (flag_host(8) > 0.0_wp) write(*,'(a,i0)') &
+          '                  WARNING: trial temperatures of the root search'// &
+          ' whose ionization fixed point did not meet its tests in 200'// &
+          ' iterations (their H - C sign comes from the last iterate): ', &
+          nint(flag_host(8))
+       if (flag_host(7) > 0.0_wp) write(*,'(a,i0)') &
+          '                  WARNING: leaves where the ionization fixed point'// &
+          ' at the solved temperature did not meet its tests in 200'// &
+          ' iterations (the last iterate is written): ', nint(flag_host(7))
+       if (flag_host(2) > 0.0_wp) write(*,'(a,f9.1,a,i0,a,es9.2,a)') &
+          '                  NOTE: leaves at te_max = ', par%te_max, &
+          ' K, where heating exceeds cooling: ', nint(flag_host(2)), ' (', &
+          flag_host(3)/flag_host(1), ' of the gas volume)'
        if (flag_host(4) > 0.0_wp) then
           write(*,'(a,i0,a,es9.2,a)') &
-             '                  NOTE: ', nint(flag_host(4)), ' leaves (', &
-             flag_host(5)/flag_host(1), ' of the gas volume) where the on-the-spot'// &
-             ' He II recombination photons out-heat the field in gas thin at'// &
-             ' 40.8 eV (tau_leaf < 0.01): they leave those leaves, which'// &
-             ' on-the-spot absorption does not describe'
+             '                  NOTE: leaves where the on-the-spot He II'// &
+             ' recombination photons out-heat the field in gas thin at'// &
+             ' 40.8 eV (tau_leaf < 0.01), so that they leave the leaf, which'// &
+             ' on-the-spot absorption does not describe: ', nint(flag_host(4)), &
+             ' (', flag_host(5)/flag_host(1), ' of the gas volume)'
           if (par%heii_diffuse) then
              write(*,'(a)') '                        (the cascade is'// &
                 ' transported; these are the He2+ ground captures, which'// &
@@ -545,12 +550,9 @@ contains
     max_dte = max_host(2)
     dx_vol  = sum_host(1) / max(larger_state_sum(sum_host(2), sum_host(9)), tinest)
     dte_vol = sum_host(3) / max(sum_host(4), sum_host(12), tinest)
-    ! Keep the original 12-value reduction untouched when the option is off.
-    if (par%conv_stop_on_floor) then
-       call MPI_ALLREDUCE(signed_te_local, signed_te_host, 1, MPI_DOUBLE_PRECISION, &
-                          MPI_SUM, MPI_COMM_WORLD, ierr)
-       signed_te_step = signed_te_host / max(sum_host(4), sum_host(12), tinest)
-    end if
+    call MPI_ALLREDUCE(mass_te_local, mass_te_host, 2, MPI_DOUBLE_PRECISION, &
+                       MPI_SUM, MPI_COMM_WORLD, ierr)
+    signed_te_step = mass_te_host(1) / max(mass_te_host(2), tinest)
     dhe_vol = helium_change_measures(sum_host(5:8), sum_host(10:11))
     drift_vol = signed_change_measures(sum_host([9, 2, 10, 6, 11, 8]), dhe_vol)
 
@@ -569,8 +571,7 @@ contains
     dte_vol = metrics(4)
     dhe_vol = metrics(5:6)
     drift_vol = metrics(7:9)
-    if (par%conv_stop_on_floor) &
-       call MPI_BCAST(signed_te_step, 1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+    call MPI_BCAST(signed_te_step, 1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
     if (present(dte_signed)) dte_signed = signed_te_step
   contains
 

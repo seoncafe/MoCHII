@@ -1,0 +1,61 @@
+&parameters
+ ! Clumps lit from outside.  No star: an isotropic ionizing field of mean
+ ! intensity ext_intensity (a 4e4 K blackbody shape in 13.6-100 eV) enters
+ ! through the sphere r = rmax (ext_geometry = 'sph') and falls on 1067
+ ! non-overlapping clumps of radius 0.2 pc and n_H = 100 cm^-3 placed by
+ ! random sequential addition over the whole sphere (clump_f_cov = 2, the
+ ! mean number of clumps on a radial line).  An unshielded clump receives
+ ! about 0.7 of the photons it could recombine, so it absorbs nearly all of
+ ! them and stays partly neutral; the outer clumps shade the inner ones,
+ ! which receive less and are less ionized.  absorption_ledger writes the
+ ! H0 photoionizations of every clump by the external field (Ledger_H0
+ ! row 0) and by the diffuse channels (clump_external_analysis.py).
+ par%no_photons    = 1048576        ! 2^20
+ par%iseed         = 1234
+
+ par%grid_type     = 'clump'
+ par%rmax          = 4.0            ! sphere radius [pc]
+ par%distance_unit = 'pc'
+ par%clump_radius  = 0.2            ! clump radius [pc]
+ par%clump_f_cov   = 2.0            ! mean number of clumps on a radial line
+ par%clump_nH      = 100.0          ! hydrogen density inside a clump [cm^-3]
+ par%clump_seed    = 12345          ! placement stream, independent of iseed
+ par%save_clump_info = .true.       ! write external_clumps.h5
+
+ par%nsource       = 0              ! no internal source
+ par%ext_intensity = 5.0e-3         ! band-integrated mean intensity J [erg/s/cm^2/sr]
+ par%ext_geometry  = 'sph'          ! the field enters through r = rmax
+ par%nnu_ion       = 32
+ par%tstar         = 4.0e4          ! spectral shape of the external field [K]
+ par%abund_He      = 0.1
+ par%xHI_init      = 1.0e-3
+
+ par%gas_niter     = 150
+ par%conv_crit     = 'vol'          ! volume-weighted with the clump volumes
+ par%gas_tol       = 5.0e-3
+ par%gas_tol_te    = 1.0e-2
+ par%recombination_continuum = 'transported'
+ par%absorption_ledger = .true.     ! H0 photoionizations of each clump by channel
+
+ par%solve_te      = .true.
+ par%te_min        = 1.0e3
+ par%te_max        = 3.0e4
+ par%use_metals    = .true.
+ par%metal_ne      = .true.
+ par%metal_heat    = .true.
+ par%atomic_dir    = '../../data/atomic'
+ par%abund_C       = 2.2e-4
+ par%abund_N       = 4.0e-5
+ par%abund_O       = 3.3e-4
+ par%abund_Ne      = 5.0e-5
+ par%abund_S       = 9.0e-6
+
+ par%dust_density_law = 'none'
+ par%ion_add_dust  = .false.
+
+ par%file_format     = 'hdf5'
+ par%out_file        = 'external.h5'
+ par%emis_output     = .true.       ! external_emis.h5 (line emissivities)
+ par%launch_sequence = 'sobol'
+ par%qmc_seed      = 12345
+/
