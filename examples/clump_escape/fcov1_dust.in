@@ -8,7 +8,7 @@
  ! escape only along the radial lines of sight that meet no clump.
  ! clump_f_cov sets the mean number of clumps on a radial line (here 1);
  ! fcov03.in, fcov1.in and fcov3.in differ only in it and the names.
- ! This run adds the astrodust grains (global_dgr, DGR = 1, scattering
+ ! This run adds the astrodust grains (global_dgr, relative_DGR = 1, scattering
  ! on) to fcov1.in.
  ! absorption_ledger prints the escaping photons separately for the
  ! stellar band and each diffuse channel (clump_escape_analysis.py).
@@ -51,8 +51,8 @@
  par%abund_Ne      = 5.0e-5
  par%abund_S       = 9.0e-6
 
- par%dust_density_law = 'global_dgr' ! n_dust = n_H DGR; cext_dust from the grains
- par%DGR           = 1.0
+ par%dust_density_law = 'global_dgr' ! n_dust = n_H relative_DGR; cext_dust from the grains
+ par%relative_DGR  = 1.0
  par%ion_add_dust  = .true.         ! dust absorption and grain heating
  par%ion_dust_scatter = .true.
 

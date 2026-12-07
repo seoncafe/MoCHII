@@ -4839,7 +4839,7 @@ and reemission refer to one population.
   error at any optical depth.
 \item \textbf{What it measures.}  In an H\,\textsc{ii} region the answer
   is that the nebula is indeed thin to its own infrared: a dusty
-  Str\"omgren model at ${\rm DGR}=1$ reabsorbs $0.62$--$0.85\%$ of the
+  Str\"omgren model at \code{relative\_DGR} $=1$ reabsorbs $0.62$--$0.85\%$ of the
   emitted infrared and converges in two passes, the second pass changing
   the emitted luminosity by $3$--$6{\times}10^{-5}$.  The infrared
   energy is accounted as in the ionizing band (\S\ref{sec:dust}): the
@@ -5743,15 +5743,15 @@ $s = Z_{\rm global}/Z_{\rm ref}$, $c = C_{\rm ext}\,d_{\rm cm}$
 (\code{cext\_dust}) and $\mathcal{N}$ the normalization factor below:
 \begin{align}
   \code{'none'}:&\quad \rho\kappa_i = 0, \nonumber\\
-  \code{'global\_dgr'}:&\quad \rho\kappa_i = n_{\rm H}\,c\,{\rm DGR}\,\mathcal{N},
+  \code{'global\_dgr'}:&\quad \rho\kappa_i = n_{\rm H}\,c\,{\rm DGR}_{\rm rel}\,\mathcal{N},
      \nonumber\\
   \code{'from\_file'}:&\quad \rho\kappa_i = n_{\rm dust}\,c\,\mathcal{N},
      \nonumber\\
-  \code{'laursen09'}:&\quad \rho\kappa_i = s\,n_{\rm H}\,[x + f_{\rm ion}(1 - x)]\,c\,\mathcal{N},
+  \code{'laursen09'}:&\quad \rho\kappa_i = s\,n_{\rm H}\,[x + f_{\rm ion}(1 - x)]\,c\,{\rm DGR}_{\rm rel}\,\mathcal{N},
      \label{eq:clump-dust}\\
   \code{'laursen09\_live'}:&\quad \rho\kappa_i = s\,n_{\rm H}
      \big[(1 - f_{\rm PAH})(\xHI + f_{\rm ion}\,x_{\rm HII})
-     + f_{\rm PAH}(\xHI + f_{\rm ion,PAH}\,x_{\rm HII})\big]\,c\,{\rm DGR}\,\mathcal{N},
+     + f_{\rm PAH}(\xHI + f_{\rm ion,PAH}\,x_{\rm HII})\big]\,c\,{\rm DGR}_{\rm rel}\,\mathcal{N},
      \nonumber
 \end{align}
 with $f_{\rm ion}$ = \code{f\_ion\_dust}, $f_{\rm PAH}$ = \code{f\_pah},
@@ -5773,17 +5773,13 @@ with $Z_i$ the metallicity of element $i$ and $Z_{i,0}$ that of the galaxy
 whose extinction curve is applied; MoCHII takes the ratio of the two sums as
 the one global ratio $s = Z_{\rm global}/Z_{\rm ref}$, and the paper's
 adopted $f_{\rm ion} = 0.01$ is the default of \code{f\_ion\_dust}.  The
-factor DGR and the PAH split ($f_{\rm PAH}$, $f_{\rm ion,PAH}$) of
-\code{'laursen09\_live'} are MoCHII's own, not part of the paper's
-expression.  As coded, \code{'laursen09'} carries no factor DGR while
-\code{'global\_dgr'} and \code{'laursen09\_live'} do: before normalization
-(no positive \code{taumax} or \code{tauhomo}, $\mathcal{N} = 1$), for neutral
-gas at $Z_{\rm global} = Z_{\rm ref}$, \code{'laursen09'} gives $1/{\rm DGR}$
-times the extinction of \code{'global\_dgr'} (100 with the default
-DGR $= 0.01$), in every medium.  With a positive target the factor
-$\mathcal{N}$ is solved for the law in use, so two opacity fields that are
-proportional to each other (as these two are for neutral gas) end at the same
-extinction under the same target.
+factor ${\rm DGR}_{\rm rel}$ (\code{relative\_DGR}, the dust-to-gas ratio
+relative to that of the grain model, default 1), which \code{'global\_dgr'}
+and both Laursen laws carry, and the PAH split
+($f_{\rm PAH}$, $f_{\rm ion,PAH}$) of \code{'laursen09\_live'} are MoCHII's
+own, not part of the paper's expression.  For neutral gas at $Z_{\rm global}
+= Z_{\rm ref}$ the two Laursen laws and \code{'global\_dgr'} therefore give
+the same extinction, in every medium.
 
 \paragraph{Normalization to a system optical depth.}  One factor
 $\mathcal{N}$ is solved on rank 0 from the start state, stored and
@@ -6335,7 +6331,7 @@ binary; the two values differ by $2.6\sigma$.
 the re-emitted packets of four hydrogen fixtures (an $8^3$ cube of side
 0.5~pc with a central 40~kK source of $3\times10^{33}$~erg\,s$^{-1}$, and a
 $0.5\times0.4\times0.3$~pc box in an isotropic external field; each clear
-and with D03 dust at DGR 100; $n_{\rm H}=1$~cm$^{-3}$, $T_e=10^4$~K fixed)
+and with D03 dust at \code{relative\_DGR} $=100$; $n_{\rm H}=1$~cm$^{-3}$, $T_e=10^4$~K fixed)
 toward 32 and 128 directions, 16 seeds of 262\,144 packets.  The criterion,
 declared before the round-4 runs
 (\code{md/\allowbreak ABSORPTION\_REEMISSION\_\allowbreak IMAGING\_PROTOCOL\_codex\_r4.md}),

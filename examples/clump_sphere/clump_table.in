@@ -3,7 +3,7 @@
  ! save_clump_info) read back as a clump table: the same centers, radii and
  ! densities, now with the Laursen et al. (2009) dust law that follows the
  ! ionization state of each clump as it converges ('laursen09_live'):
- ! n_dust = (Z_global/Z_ref) n_H (x_HI + f_ion_dust x_HII) DGR, so dust is
+ ! n_dust = (Z_global/Z_ref) n_H (x_HI + f_ion_dust x_HII) relative_DGR, so dust is
  ! destroyed (f_ion_dust = 0.01) in the photoionized clumps.  Run
  ! clump_sphere.in first.  The generation keys (clump_radius,
  ! clump_N_clumps, clump_nH, clump_seed, the profiles, cone_opening) are
@@ -44,7 +44,7 @@
 
  par%dust_density_law = 'laursen09_live' ! refreshed every iteration from x_HI, x_HII
  par%f_ion_dust    = 0.01           ! dust survival in ionized gas (Laursen et al. 2009)
- par%DGR           = 1.0
+ par%relative_DGR  = 1.0
  par%ion_add_dust  = .true.         ! dust absorption and grain heating
  par%ion_dust_scatter = .true.
 

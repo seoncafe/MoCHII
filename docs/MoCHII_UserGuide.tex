@@ -249,11 +249,11 @@ parameter & default & meaning \\
 \endhead
 \bottomrule
 \endlastfoot
-\code{dust\_density\_law} & 'global\_dgr' & leaf gray opacity: \code{'none'}, \code{'global\_dgr'} ($n_{\rm H}c_{\rm ext}{\cdot}$DGR), \code{'from\_file'} (ndust column), \code{'laursen09'} (static: the xHI column of the leaf file, or in a clump medium the \code{XHI} column or \code{xHI\_init}; no DGR factor), \code{'laursen09\_live'} (computed $x_{\rm HI}$, refreshed each iteration); the clump formulas are in \S\ref{sec:clumps}; any other value is refused (it used to fall through to \code{'global\_dgr'}) \\
+\code{dust\_density\_law} & 'global\_dgr' & leaf gray opacity: \code{'none'}, \code{'global\_dgr'} ($n_{\rm H}c_{\rm ext}{\cdot}$\code{relative\_DGR}), \code{'from\_file'} (ndust column), \code{'laursen09'} (static: the xHI column of the leaf file, or in a clump medium the \code{XHI} column or \code{xHI\_init}; times DGR), \code{'laursen09\_live'} (computed $x_{\rm HI}$, refreshed each iteration); the clump formulas are in \S\ref{sec:clumps}; any other value is refused (it used to fall through to \code{'global\_dgr'}) \\
 \code{cext\_dust} & $-1$ & reference extinction per H [cm$^2$] at \code{lambda\_ref}, which every leaf's gray opacity is $n_{\rm dust}$ times.  It is a property of the grains the run carries, so NEGATIVE (the default) takes it from them --- from \code{dust\_model}, or from the table \code{ion\_dust\_kext} names --- before the grid is built, and the run prints the value it took.  A positive value is taken as given, for reproducing a published normalization, and is then printed beside the grains' own number with the ratio, with a warning past 1\%.  A run with \code{ion\_add\_dust = .false.} carries no grains in the band and resolves a negative value to 0 \\
 \code{lambda\_ref} & 0.55 & reference wavelength [$\mu$m] of \code{cext\_dust}; the band opacity at each packet energy is the gray opacity times $C_{\rm ext}(E)/C_{\rm ext}(\lambda_{\rm ref})$ of the grains \\
 \code{taumax}, \code{tauhomo} & $-999$ & optional renormalization of the gray dust opacity at \code{lambda\_ref}, applied once at grid setup: \code{taumax}$>0$ scales every leaf so the optical depth from the center along $+z$ to the box face is this value, else \code{tauhomo}$>0$ so the opacity averaged over the dusty volume times the box half-width is; unset keeps \code{cext\_dust} as it is.  In a clump medium the pole ray ends at \code{rmax} and \code{tauhomo} is the depth of the homogenized shell (\S\ref{sec:clumps}).  The run prints both realized values \\
-\code{DGR}, \code{Z\_global}, \code{Z\_ref} & 1e-2, 0.0134, 0.0134 & dust-model scalings \\
+\code{relative\_DGR}, \code{Z\_global}, \code{Z\_ref} & 1, 0.0134, 0.0134 & dust-model scalings; \code{relative\_DGR} is the dust-to-gas ratio relative to that of the grain model, whose extinction per H \code{cext\_dust} is, so 1 keeps the model's own dust (the former key \code{DGR} is refused) \\
 \code{f\_ion\_dust} & 0.01 & laursen09 survival of dust in ionized gas \\
 \code{f\_pah}, \code{f\_ion\_pah} & 0, 0 & PAH share of the reference extinction (laursen09\_live) and the PAH survival in ionized gas: the PAH grains are weighted by $x_{\rm HI} + f_{\rm ion,pah}\,x_{\rm HII}$ in the \code{grain\_pe} heating always and in the emission with \code{sed\_pah\_live}; 0 = PAHs destroyed in ionized gas \\
 \end{longtable}
@@ -1566,14 +1566,14 @@ with h5py.File("my_clumps.h5", "w") as f:
   clumps the direct image of both codes lies within $5.3{\times}10^{-13}$ of
   the analytic transmission 0.0949714).
 \item Dust laws (\code{dust\_density\_law}), with $s = Z_{\rm
-  global}/Z_{\rm ref}$ and $c = $ \code{cext\_dust}$\,d_{\rm cm}$:
-  \code{'global\_dgr'} $n_{\rm H}c\,$DGR; \code{'from\_file'}
+  global}/Z_{\rm ref}$, $c = $ \code{cext\_dust}$\,d_{\rm cm}$ and ${\rm
+  DGR}_{\rm rel} = $ \code{relative\_DGR}:
+  \code{'global\_dgr'} $n_{\rm H}c\,{\rm DGR}_{\rm rel}$; \code{'from\_file'}
   $n_{\rm dust}c$ (table column \code{NDUST}); \code{'laursen09'}
-  $s\,n_{\rm H}[x + f_{\rm ion}(1 - x)]\,c$ on the start state, $x$ from the
-  \code{XHI} column or \code{xHI\_init} (no DGR factor, as in the cube
-  media); \code{'laursen09\_live'} $s\,n_{\rm H}[(1 - f_{\rm PAH})(x_{\rm
+  $s\,n_{\rm H}[x + f_{\rm ion}(1 - x)]\,c\,{\rm DGR}_{\rm rel}$ on the start state, $x$ from the
+  \code{XHI} column or \code{xHI\_init}; \code{'laursen09\_live'} $s\,n_{\rm H}[(1 - f_{\rm PAH})(x_{\rm
   HI} + f_{\rm ion}x_{\rm HII}) + f_{\rm PAH}(x_{\rm HI} + f_{\rm ion,PAH}
-  x_{\rm HII})]\,c\,$DGR, refreshed every iteration; \code{'none'}.
+  x_{\rm HII})]\,c\,{\rm DGR}_{\rm rel}$, refreshed every iteration; \code{'none'}.
 \item \code{taumax} $> 0$ scales the dust so the optical depth at
   \code{lambda\_ref} along the ray from the center along $+z$ to
   \code{rmax}, through the clumps it crosses, is the target.
@@ -1657,7 +1657,7 @@ $n_{\rm H} = 300$~cm$^{-3}$ in the shell 0.3--4~pc
 (\code{F\_VOL} $= 0.0158$, \code{F\_AREA} $= 0.293$; $\sum_i\Omega_i/4\pi
 = 0.290$) around a $4{\times}10^4$~K blackbody of $3{\times}10^{38}$~erg/s in
 the 13.6--100~eV band, with He, C, N, O, Ne, S, astrodust grains
-(\code{global\_dgr}, DGR $= 1$, scattering on), \code{solve\_te} and the
+(\code{global\_dgr}, \code{relative\_DGR} $= 1$, scattering on), \code{solve\_te} and the
 transported diffuse field, $2^{19}$ packets, and writes the population
 (\code{save\_clump\_info}).  \code{clump\_table.in} reads that table back
 with \code{dust\_density\_law = 'laursen09\_live'}.

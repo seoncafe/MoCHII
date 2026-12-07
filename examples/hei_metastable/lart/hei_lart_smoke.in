@@ -4,7 +4,7 @@
  par%distance2cm     = 1.0
  par%no_photons      = 1.00000e+05
  par%temperature     = 1.00000e+04
- par%DGR             = 0.0000
+ par%relative_DGR    = 0.0000
  par%comoving_source = .false.
  par%save_all        = .false.
  par%recoil          = .false.

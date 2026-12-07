@@ -10,7 +10,7 @@ intercepts even at the inner edge, so every clump keeps a neutral core
 (`Tau_LyEdge` $> 5\times10^4$ in every clump of every run). This is the
 picket-fence limit: a stellar photon escapes only along a radial line that meets
 no clump. Only `clump_f_cov` changes (0.3, 1, 3); `fcov1_dust.in` adds the
-astrodust grains (`global_dgr`, DGR = 1, scattering on) to the $f_{\rm cov} = 1$ run.
+astrodust grains (`global_dgr`, `relative_DGR` = 1, scattering on) to the $f_{\rm cov} = 1$ run.
 
 ## Files
 

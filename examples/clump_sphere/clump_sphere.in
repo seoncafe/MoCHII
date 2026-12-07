@@ -45,8 +45,8 @@
  par%abund_Ne      = 5.0e-5
  par%abund_S       = 9.0e-6
 
- par%dust_density_law = 'global_dgr' ! n_dust = n_H DGR; cext_dust from the grains
- par%DGR           = 1.0
+ par%dust_density_law = 'global_dgr' ! n_dust = n_H relative_DGR; cext_dust from the grains
+ par%relative_DGR  = 1.0
  par%ion_add_dust  = .true.         ! dust absorption and grain heating
  par%ion_dust_scatter = .true.
 
