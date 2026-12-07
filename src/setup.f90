@@ -1161,11 +1161,11 @@ contains
     !--- them (the namelist read alone would only say "unknown item").
     subroutine refuse_removed_items()
       use utility, only : refuse_input
-      integer, parameter :: NREMOVED = 8
+      integer, parameter :: NREMOVED = 9
       character(len=32), parameter :: removed(NREMOVED) = [character(len=32) :: &
          'metal_inner_shell_absorption', 'additional_line_cooling', &
          'high_charge_exchange', 'fe_levels_full', 'case_ab', &
-         'diffuse_field', 'line_case', 'pe_scale']
+         'diffuse_field', 'line_case', 'pe_scale', 'dgr']
       character(len=200), parameter :: replacement(NREMOVED) = [character(len=200) :: &
          'removed 2026-10-11: metal absorption always sums every subshell '// &
             '(phfit2); multi-stage Auger products are the planned '// &
@@ -1183,7 +1183,10 @@ contains
             '(''on_the_spot'' or ''escaping'')', &
          'removed 2026-10-11 with the Bakes & Tielens (1994) fits it '// &
             'scaled: par%grain_pe (Weingartner & Draine 2001) takes the '// &
-            'grains of par%dust_model at the leaf''s dust opacity']
+            'grains of par%dust_model at the leaf''s dust opacity', &
+         'renamed 2026-12-07: use par%relative_DGR, the dust-to-gas ratio '// &
+            'relative to the grain model of par%cext_dust (default 1, the '// &
+            'model''s own dust)']
       character(len=1024) :: line, packed
       integer :: unit, ios, i, j, at, nline, n
       open(newunit=unit, file=fname, status='old', action='read', iostat=ios)

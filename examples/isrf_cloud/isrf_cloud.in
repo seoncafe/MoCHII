@@ -79,7 +79,7 @@
  par%dust_emis_transport = .true.    ! transport the reradiated IR back onto the grains
  par%ion_dust_kext = '../../data/kext_albedo_WD_MW_3.1_60_D03.all_2003'
  par%cext_dust     = 4.868e-22
- par%DGR           = 1.0
+ par%relative_DGR  = 1.0
 
  par%gas_niter     = 15
  par%conv_crit     = 'cell'         ! cell-max, NOT 'vol': H stays neutral so the

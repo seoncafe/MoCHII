@@ -366,7 +366,7 @@ contains
                fac = (1.0_wp - par%f_pah)*(xh + par%f_ion_dust*xhp) &
                      + par%f_pah*(xh + par%f_ion_pah*xhp)
                amr_grid%rhokap(il) = (par%Z_global/max(par%Z_ref,1.0e-30_wp)) &
-                  * gas_nH(il)*fac * par%cext_dust * par%DGR * par%distance2cm &
+                  * gas_nH(il)*fac * par%cext_dust * par%relative_DGR * par%distance2cm &
                   * dust_opac_norm
             end do
           end block
