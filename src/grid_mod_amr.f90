@@ -242,7 +242,7 @@ contains
              fac = (1.0_wp - par%f_pah)*(xh + par%f_ion_dust*xhp) &
                    + par%f_pah*(xh + par%f_ion_pah*xhp)
              rho = (par%Z_global/max(par%Z_ref,1.0e-30_wp))*nH(il)*fac &
-                   * par%cext_dust * par%DGR * par%distance2cm
+                   * par%cext_dust * par%relative_DGR * par%distance2cm
            end block
         case ('from_file')
            if (.not. have_ndust) then
@@ -262,9 +262,9 @@ contains
               Zuse = par%Z_global
            end if
            rho = laursen09_ndust(nH(il), xHIarr(il), Zuse, par%Z_ref, par%f_ion_dust) &
-                 * par%cext_dust * par%distance2cm
+                 * par%cext_dust * par%relative_DGR * par%distance2cm
         case default   ! 'global_dgr'
-           rho = nH(il) * par%cext_dust * par%DGR * par%distance2cm
+           rho = nH(il) * par%cext_dust * par%relative_DGR * par%distance2cm
         end select
         amr_grid%rhokap(il) = rho
      end do
