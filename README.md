@@ -222,4 +222,4 @@ Kwang-Il Seon (KASI / UST)
 
 ---
 
-Last updated: 2026-12-07 20:16 KST
+Last updated: 2026-12-08 11:48 KST
