@@ -56,7 +56,9 @@ module q_astrodust_mod
    !   1.0e-1       -1.62%   -1.74%   -1.85%   -1.87%   -1.86%   -1.77%   -1.55%   (GO)
    !   3.0e-1       -1.90%   -1.96%   -2.01%   -2.02%    (GO)     (GO)     (GO)    (GO)
    !
-   ! ((GO) = the T-matrix run has handed over to its geometric-optics limit.)
+   ! ((GO) = the T-matrix run has handed over to its large-size-parameter
+   ! limit: geometric optics below 49 eV, anomalous diffraction from 49 eV,
+   ! where |m - 1| <= 0.1.  The other cells are T-matrix rows.)
    ! The error stays within ~2% over the whole band and the whole size range,
    ! but it does NOT fall monotonically with photon energy: only a <~ 2e-3 um
    ! improves monotonically, a >~ 0.01 um gets WORSE between 13.6 and 30 eV

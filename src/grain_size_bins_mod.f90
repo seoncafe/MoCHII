@@ -54,10 +54,14 @@ module grain_size_bins_mod
 ! per code length, so the grains per H in a leaf are the model's dn times
 ! (rhokap/distance2cm) / (n_H C_ext,model(lambda_ref)), C_ext,model the
 ! model's own extinction at par%lambda_ref (with par%ion_dust_kext the grains
-! are the model's, scaled to that file's extinction at lambda_ref).  The PAH
-! bins are always weighted by the PAH survival (x_HI + f_ion_pah x_HII), the
-! rule sedust_mod applies to the PAH emission channel under par%sed_pah_live,
-! divided, under laursen09_live, by the dust survival already in rhokap.
+! are the model's, scaled to that file's extinction at lambda_ref).  Of those,
+! the non-PAH grains are scaled by a and the PAH grains by b, the leaf's grain
+! mix of physics_amr_mod::dust_leaf_grain_mix -- the mix the opacity and the
+! SEDust emission of the leaf take too.  Which grains are PAH is
+! the model's pah_share, size by size: a bin carries the PAH share of its
+! number (1 for the astrodust and Zubko PAHs, 1 - xi_gra(a) averaged over the
+! bin for the DL07 carbonaceous grains, whose PAH and graphite parts are the
+! same grains and so share one bin).
 !---------------------------------------------------------------------------
   use define
   implicit none
@@ -67,7 +71,7 @@ module grain_size_bins_mod
 
   type, public :: grain_bin_type
      integer       :: material = CARBONACEOUS
-     logical       :: pah = .false.     ! part of the model's PAH channel
+     real(kind=wp) :: pah_share = 0.0_wp  ! PAH share of the bin's grains
      real(kind=wp) :: a_cm  = 0.0_wp    ! radius [cm]
      real(kind=wp) :: a_ang = 0.0_wp    ! radius [Angstrom]
      real(kind=wp) :: n_per_H = 0.0_wp  ! grains per H atom of the model
@@ -202,6 +206,7 @@ contains
     real(kind=wp), allocatable :: lam(:), imn_gra(:), imn_sil(:), imn_ad(:)
     type(grain_bin_type), allocatable :: tmp(:)
     logical, allocatable :: used(:)
+    real(kind=wp), allocatable :: share(:)
     integer :: ip, jp, npop, nbin
     logical :: paired
 
@@ -241,23 +246,27 @@ contains
              end if
           end do
        end if
+       !--- the PAH share of the population's grains (the two charge states
+       !--- of a pair have the same radii and the same share)
+       if (allocated(share)) deallocate(share)
+       allocate(share(size(m%pops(ip)%dn)))
+       share = 0.0_wp
+       if (allocated(m%pops(ip)%pah_share)) share = m%pops(ip)%pah_share
        select case (trim(m%pops(ip)%grain_type))
        case ('pah', 'gra')
           if (paired) then
              call merge_population(m%pops(ip)%aeff, m%pops(ip)%dn + m%pops(jp)%dn, &
                   m%pops(ip)%dn, m%pops(ip)%Cabs, m%pops(jp)%dn, m%pops(jp)%Cabs, &
-                  lam, CARBONACEOUS, trim(m%pops(ip)%grain_type) == 'pah', &
-                  imn_gra, tmp)
+                  lam, CARBONACEOUS, share, imn_gra, tmp)
           else
              call merge_population(m%pops(ip)%aeff, m%pops(ip)%dn, &
                   m%pops(ip)%dn, m%pops(ip)%Cabs, m%pops(ip)%dn, m%pops(ip)%Cabs, &
-                  lam, CARBONACEOUS, trim(m%pops(ip)%grain_type) == 'pah', &
-                  imn_gra, tmp)
+                  lam, CARBONACEOUS, share, imn_gra, tmp)
           end if
        case ('sil')
           call merge_population(m%pops(ip)%aeff, m%pops(ip)%dn, &
                m%pops(ip)%dn, m%pops(ip)%Cabs, m%pops(ip)%dn, m%pops(ip)%Cabs, &
-               lam, SILICATE, .false., imn_ad, tmp)
+               lam, SILICATE, share, imn_ad, tmp)
        case default
           call abort_run('grain_size_bins_mod: population type '''// &
                trim(m%pops(ip)%grain_type)//''' has no photoemission material')
@@ -272,19 +281,20 @@ contains
   !=========================================================================
   ! Merge one population (radii aeff [um], number per H dn_tot) into bins of
   ! grain_bins_per_decade per decade; the neutral and the charged cross sections are
-  ! the dn_neu- and dn_chg-weighted means of cabs_neu and cabs_chg [cm^2].
+  ! the dn_neu- and dn_chg-weighted means of cabs_neu and cabs_chg [cm^2], and
+  ! the PAH share of a bin is the dn_tot-weighted mean of share.
   !=========================================================================
   subroutine merge_population(aeff, dn_tot, dn_neu, cabs_neu, dn_chg, cabs_chg, &
-                              lam, material, is_pah, imn, bins)
+                              lam, material, share, imn, bins)
     real(kind=wp), intent(in) :: aeff(:), dn_tot(:), dn_neu(:), dn_chg(:)
     real(kind=wp), intent(in) :: cabs_neu(:,:), cabs_chg(:,:), lam(:)
     integer,       intent(in) :: material
-    logical,       intent(in) :: is_pah
+    real(kind=wp), intent(in) :: share(:)
     real(kind=wp), intent(in) :: imn(:)
     type(grain_bin_type), allocatable, intent(inout) :: bins(:)
     type(grain_bin_type), allocatable :: more(:)
     real(kind=wp), allocatable :: cn(:), cc(:)
-    real(kind=wp) :: lo, hi, la, wsum, a2sum, wneu, wchg, lnlo
+    real(kind=wp) :: lo, hi, la, wsum, a2sum, wneu, wchg, lnlo, wpah
     integer :: na, nb, ib, ia, k, nnew, ibin
     integer, allocatable :: owner(:)
 
@@ -301,12 +311,13 @@ contains
     allocate(more(nb), cn(n_egrid), cc(n_egrid))
     nnew = 0
     do ib = 1, nb
-       wsum = 0.0_wp;  a2sum = 0.0_wp;  wneu = 0.0_wp;  wchg = 0.0_wp
+       wsum = 0.0_wp;  a2sum = 0.0_wp;  wneu = 0.0_wp;  wchg = 0.0_wp;  wpah = 0.0_wp
        cn = 0.0_wp;  cc = 0.0_wp
        do ia = 1, na
           if (owner(ia) /= ib .or. dn_tot(ia) <= 0.0_wp) cycle
           wsum  = wsum + dn_tot(ia)
           a2sum = a2sum + dn_tot(ia)*aeff(ia)**2
+          wpah  = wpah + dn_tot(ia)*share(ia)
           if (dn_neu(ia) > 0.0_wp) then
              wneu = wneu + dn_neu(ia)
              do k = 1, n_egrid
@@ -324,7 +335,7 @@ contains
        nnew = nnew + 1
        ibin = nnew
        more(ibin)%material = material
-       more(ibin)%pah = is_pah
+       more(ibin)%pah_share = wpah/wsum
        more(ibin)%n_per_H = wsum
        more(ibin)%a_cm = sqrt(a2sum/wsum)*1.0e-4_wp
        more(ibin)%a_ang = more(ibin)%a_cm*1.0e8_wp
@@ -464,30 +475,26 @@ contains
   end subroutine graphite_imaginary_index
 
   !=========================================================================
-  ! Grains per H in leaf il relative to the model: scale_other for every bin,
-  ! scale_pah for the PAH bins (see the header).
+  ! Grains per H in leaf il relative to the model: scale_other for the
+  ! non-PAH grains, scale_pah for the PAH grains (see the header); a bin of
+  ! PAH share s holds (1 - s) scale_other + s scale_pah of its grains.
   !=========================================================================
-  subroutine grain_leaf_scale(il, nH, xHI, xHII, scale_other, scale_pah)
-    use octree_mod, only : amr_grid
+  subroutine grain_leaf_scale(il, nH, scale_other, scale_pah)
+    use octree_mod,      only : amr_grid
+    use physics_amr_mod, only : dust_leaf_grain_mix
     integer,       intent(in)  :: il
-    real(kind=wp), intent(in)  :: nH, xHI, xHII
+    real(kind=wp), intent(in)  :: nH
     real(kind=wp), intent(out) :: scale_other, scale_pah
-    real(kind=wp) :: wd
+    real(kind=wp) :: s, a, b
 
     scale_other = 0.0_wp;  scale_pah = 0.0_wp
     if (nH <= 0.0_wp .or. cext_ref_model <= 0.0_wp) return
-    scale_other = (amr_grid%rhokap(il)/par%distance2cm)/(nH*cext_ref_model)
-    !--- PAH survival applies always (author's decision, 2026-10-11): PAHs
-    !--- are destroyed inside H II regions (their emission is absent from
-    !--- ionized gas; WD01 Sec. 7.1 makes the same caveat), and with them
-    !--- present in ionized gas the photoelectric heating rose by up to
-    !--- 0.7 of the photoionization heating (pdr_L5, +1584 K).  The PAH
-    !--- bins carry (x_HI + f_ion_pah x_HII), f_ion_pah = 0 by default,
-    !--- independently of par%sed_pah_live (the emission switch).
-    wd = 1.0_wp
-    if (trim(par%dust_density_law) == 'laursen09_live') &
-       wd = max(xHI + par%f_ion_dust*xHII, tinest)
-    scale_pah = scale_other*(xHI + par%f_ion_pah*xHII)/wd
+    s = (amr_grid%rhokap(il)/par%distance2cm)/(nH*cext_ref_model)
+    !--- the PAHs follow f_ion_pah under the laursen09 laws only (author's
+    !--- decision, 2026-12-13); the other laws keep the model's mixture.
+    call dust_leaf_grain_mix(il, a, b)
+    scale_other = s*a
+    scale_pah   = s*b
   end subroutine grain_leaf_scale
 
 end module grain_size_bins_mod

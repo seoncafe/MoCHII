@@ -71,7 +71,8 @@ contains
   !=========================================================================
   ! Lambda_gd [erg cm^-3 s^-1] of H0 (nHI) and He0 (nHeI) on the run's
   ! grains; dens_other / dens_pah = n_H times the leaf's abundance scale of
-  ! the other / PAH bins (grain_size_bins_mod::grain_leaf_scale).
+  ! the non-PAH / PAH grains (grain_size_bins_mod::grain_leaf_scale), a bin
+  ! of PAH share s holding (1 - s) dens_other + s dens_pah.
   !=========================================================================
   real(kind=wp) function gas_grain_neutral_cooling(T, Td, nHI, nHeI, dens_other, &
                                                    dens_pah) result(cool)
@@ -83,7 +84,7 @@ contains
     if (n_gbin == 0) return
     area_c = 0.0_wp;  area_s = 0.0_wp
     do ib = 1, n_gbin
-       d = merge(dens_pah, dens_other, gbin(ib)%pah)
+       d = (1.0_wp - gbin(ib)%pah_share)*dens_other + gbin(ib)%pah_share*dens_pah
        if (gbin(ib)%material == CARBONACEOUS) then
           area_c = area_c + d*gbin(ib)%n_per_H*pi*gbin(ib)%a_cm**2
        else

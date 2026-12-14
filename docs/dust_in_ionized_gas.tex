@@ -1,0 +1,815 @@
+%% MoCHII — literature review: how much dust survives in ionized gas,
+%% and what that implies for f_ion_dust and f_ion_pah of the 'laursen09'
+%% dust laws.
+%% Author: Kwang-Il Seon
+%% Written for my_memo.cls.
+\documentclass[english,a4paper]{my_memo}
+\synctex=1
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\fion}{f_{\rm ion}}
+\newcommand{\HII}{\texorpdfstring{H\,{\sc ii}}{H II}}
+\newcommand{\HI}{\texorpdfstring{H\,{\sc i}}{H I}}
+\newcommand{\Lya}{Ly$\alpha$}
+\newcommand{\cmsq}{\mathrm{cm^{2}\,H^{-1}}}
+
+\begin{document}
+
+\title{Dust in Ionized Gas: How Much Survives}
+\author{Kwang-Il Seon}
+\date{\docmoddate}
+\maketitle
+
+\begin{abstract}
+MoCHII's \code{'laursen09'} and \code{'laursen09\_live'} dust laws scale the
+opacity of the grains other than PAHs by $x_{\rm HI} + \fion\,x_{\rm HII}$, with \code{f\_ion\_dust}
+formerly set by default to 0.01, the value of Laursen, Sommer-Larsen \& Andersen
+(2009).  We review that paper together with the observational and theoretical
+literature on dust in photoionized gas.  Laursen et al.\ adopted $\fion=0.01$
+as a single value for all ionized gas in a cosmological simulation---\HII\
+regions, supernova-heated gas, and hot halo gas alike---by taking a
+dust-to-gas mass ratio of $\sim10^{-4}$ in ionized gas relative to
+$\sim0.01$ in the Milky Way.  For photoionized \HII\ regions
+($T\approx10^4$\,K), measurements of several kinds point to $\fion\approx0.1$--1: the
+dust mass in the ionized gas of Galactic \HII\ regions is close to the
+interstellar value, the UV opacity per H in the ionized gas of Orion and W3A
+is 4--8 times below the diffuse-ISM value, dust absorbs 34--62\% of the
+Lyman-continuum photons in \HII\ regions, and refractory elements in the
+ionized gas remain as depleted as in warm neutral clouds.  The two low
+\HII-region values cited by Laursen et al.\ (S125 and RCW~38) are model
+inferences that assume either a single constant dust-to-gas ratio or
+\Lya-dominated grain heating.  In models, radiation-pressure drift clears the
+center and lowers the volume-averaged ratio by factors of 2--10, whereas
+thermal sputtering does not operate at $10^4$\,K.  The value $\fion=0.01$,
+an average over all ionized gas of a galaxy simulation, does not describe
+photoionized nebulae.
+For MoCHII models of \HII\ regions, we propose \code{f\_ion\_dust}
+$\approx0.3$, with 0.1 and 1 as bracketing runs; 0.3 is now the default.  PAHs are observed
+to be
+absent or strongly reduced inside \HII\ regions, so \code{f\_ion\_pah} $=0$
+agrees with the data.
+\end{abstract}
+
+\tableofcontents
+
+%======================================================================
+\section{Question and definitions}
+\label{sec:def}
+
+The \code{'laursen09'} law in MoCHII
+(\code{src/physics\_amr\_mod.f90}, \code{dust\_survival} and
+\code{dust\_leaf\_grain\_mix}) gives the grains other than PAHs the density
+\begin{equation}
+  n_{\rm d} = \frac{Z_{\rm global}}{Z_{\rm ref}}\,\bigl(n_{\rm HI} + \fion\,n_{\rm HII}\bigr),
+  \label{eq:mochii}
+\end{equation}
+and the PAH grains
+$(Z_{\rm global}/Z_{\rm ref})(n_{\rm HI}+\fion f_{\rm ion,PAH}\,n_{\rm HII})$, so
+$f_{\rm ion,PAH}$ is the PAH survival relative to the other grains; both are
+multiplied in the caller by \code{relative\_DGR}, \code{cext\_dust} (extinction
+per H at \code{lambda\_ref}), and the length unit.  At each wavelength the
+grain model's absorption and scattering are divided into the PAH share
+(that of the model's PAH grains: the PAH populations of astrodust and Zubko,
+and for DL07 the two log-normal terms of the carbonaceous size distribution,
+Draine \& Li 2007 Eq.~11, each grain with the PAH--graphite blended cross
+section of their Eqs.~5--7) and the rest, each carried by its own density.  \code{'laursen09\_live'}
+(\code{src/grid\_mod\_amr.f90}, \code{src/gas\_opacity\_mod.f90}) uses the same
+rule with the computed $x_{\rm HI}$ and $x_{\rm HII}$.
+The default values (\code{src/define.f90}) are $\fion=0.3$ (0.01 before this
+review) and $f_{\rm ion,PAH}=0$.
+
+Throughout this note,
+\begin{equation}
+  \fion \equiv \frac{(\text{dust opacity per H nucleus})_{\rm ionized}}
+                    {(\text{dust opacity per H nucleus})_{\rm neutral}},
+\end{equation}
+which equals the ratio of dust-to-gas mass ratios when the grain properties
+are the same in both phases.  Where a paper measures dust mass rather than
+opacity, or the reverse, the summary table notes which.  Two other quantities
+in the literature carry similar symbols and must not be confused with $\fion$:
+\begin{itemize}
+\item Inoue (2001, 2002) defines $f$ as the fraction of Lyman-continuum
+  (LyC) photons that ionize hydrogen; $1-f$ is the fraction absorbed by dust.
+  We write this quantity as $f_{\rm LyC}$.
+\item Draine (2011) uses $f_{\rm ion}$ for the same fraction $f_{\rm LyC}$
+  (his \S3); it is not the $\fion$ of Laursen et al.
+\end{itemize}
+
+The physical setting matters.  Gas in a photoionized \HII\ region is at
+$T\approx(0.6$--$1)\times10^4$\,K.  Collisionally heated ionized gas, such as
+in wind-shocked bubbles, supernova remnants, the hot halo, and the
+intracluster medium, has $T\sim10^{5.5}$--$10^{8}$\,K.  Grain destruction
+differs between the two regimes by orders of magnitude (\S\ref{sec:sputter}),
+yet the cosmological simulations used by Laursen et al.\ group both under a
+single label, ``ionized''.
+
+%======================================================================
+\section{What Laursen et al.\ (2009) did}
+\label{sec:l09}
+
+Checked against the published text (ApJ 704, 1640).
+\begin{itemize}
+\item Eq.~(4): $n_{\rm d}\sim n_{\rm H}\sum_i Z_i/\sum_i Z_{i,0}$, with
+  $Z_{i,0}$ the metallicity of element $i$ in the galaxy whose extinction
+  curve (SMC or LMC, Pei 1992 fit) is used.  Eq.~(5):
+  $n_{\rm d}=(n_{\rm HI}+\fion n_{\rm HII})\sum_iZ_i/\sum_iZ_{i,0}$.
+  MoCHII's Eq.~(\ref{eq:mochii}) takes the same form, with a single total
+  metallicity replacing the element sums.
+\item \S2.2.1 (``Dust in Ionized Gas'') states that dust-to-gas mass ratios
+  $f_{\rm dg}$ in ionized gas ``span a range from roughly equal to the
+  typically assumed MW ISM value of $\sim0.01$, to upper limits of
+  $\sim10^{-4}$ times lower than this,'' and lists four Galactic \HII-region
+  results: S125, $f_{\rm dg}\lesssim10^{-6}$ (Aannestad \& Emery 2001); RCW~38,
+  $10^{-5}$--$10^{-4}$ (Smith et al.\ 1999); 12 \HII\ regions depleted by
+  ``only'' a factor of 10 (Chini et al.\ 1986); and a median of $\sim0.01$ for
+  seven \HII\ regions (Harper \& Low 1971).  It then cites supernova remnants
+  ($\sim10^{-3}$--$5\times10^{-3}$), starbursts ($10^{-4}$--$10^{-2}$), and
+  intergalactic/intracluster gas (down to $\sim10^{-6}$).
+\item Their choice at the end of \S2.2.1: ``we will not distinguish between \HII\ in
+  various regions but merely settle on an average dust-to-gas ratio of
+  ionized gas of $\sim10^{-4}$, that is we set $\fion=0.01$.''  The same
+  paragraph calls $\fion$ ``a practical way of modeling the destruction of
+  dust in physically `hostile' environments.''
+\item \S2.2.1 also notes that for diffuse ionized gas, the empirical
+  extinction curves normalized to $N_{\rm HI}$ already include the dust in
+  the ionized gas, so any $\fion>0$ counts that dust twice.
+\item \S7.1 and Fig.~14: $\fion$ is ``by far the greatest source of
+  uncertainty'' in the escape fraction; $\fion=0$ and $\fion=1$ bracket the
+  benchmark by $\sim20$--25\%, and the authors ``believe that $\fion=0.01$
+  is a realistic value, cf.\ the discussion in Section 2.2.1.''
+\end{itemize}
+
+Thus $\fion=0.01$ is the ratio $10^{-4}/10^{-2}$, where $10^{-4}$ is roughly
+the geometric midpoint of the four quoted \HII-region values (from $10^{-6}$
+to $10^{-2}$), applied to all ionized gas including hot gas.  It is not a
+measurement for photoionized nebulae.  The two low \HII-region values are
+quoted accurately: Aannestad \& Emery (2001, \S9, conclusion 1) give a
+dust-to-gas mass ratio $\le10^{-6}$ in S125, and Smith et al.\ (1999,
+Table~2) give gas-to-dust ratios of $(3.1$--$8.3)\times10^{4}$ in RCW~38,
+i.e., $f_{\rm dg}=(1.2$--$3.2)\times10^{-5}$ (our arithmetic).  Both are
+model inferences rather than direct measurements of the dust column
+(\S\ref{sec:opacity}): the S125 value rests on a single constant dust-to-gas
+ratio fitted to 45--196\,$\mu$m spectra, and the RCW~38 value rests on the
+assumption that trapped \Lya\ dominates grain heating.  The third source on
+the low side (Chini et al.\ 1986) gives a factor of 10, not 100.
+
+%======================================================================
+\section{Observations of photoionized \HII\ regions}
+\label{sec:obs}
+
+\subsection{Infrared emission against the ionizing photon budget}
+\label{sec:ir}
+
+\paragraph{Measured.}
+\begin{itemize}
+\item Harper \& Low (1971), Table~3 (ADS scan): dust-to-ionized-H mass ratio
+  derived from far-IR luminosities for seven \HII\ regions, assuming a grain
+  radius of $0.02\,\mu$m, a density of 1\,g\,cm$^{-3}$, and a far-IR
+  emissivity of 0.005: NGC~2024 0.0026, M17 0.0064, M42 0.011, W49 0.0096,
+  W51a 0.018, W51b 0.0056 (DR~21 $>0.1$).  The infrared luminosities exceed
+  the \Lya\ power available from recombination by a factor of 5.5 on average,
+  so dust competes with gas for LyC photons.
+\item Chini et al.\ (1986), \S5.3 (ADS scan, OCR): radiative-transfer fits
+  to 12 obscured star-forming regions.  In the compact \HII\ regions W3(OH)
+  and K3-50, the dust must be depleted by a factor of $\sim10$ to avoid
+  producing stronger 3--10\,$\mu$m emission than observed; DR~21 requires a
+  factor of 3.  ``The depletion factors are estimated to be $\sim10$.''
+\item Inoue (2001), Table~5: fraction of LyC photons ionizing H, $f_{\rm LyC}$,
+  from IR and radio/H$\alpha$ fluxes: Galaxy $0.45\pm0.21$, M31 $0.38\pm0.14$,
+  M33 $0.41\pm0.37$, and LMC $0.74\pm0.22$.  Dust absorbs about half of the
+  LyC photons in spiral-galaxy \HII\ regions, and less at low metallicity.
+\item Inoue (2002), Table~3: with an interstellar dust-to-gas ratio outside a
+  central dust-free cavity (footnote 2: $A_I/N_{\rm H}=2.6\times10^{-22}$
+  cm$^2$), the IR/radio ratios of 8 compact Galactic \HII\ regions give
+  $f_{\rm LyC}=0.45\pm0.10$ and a cavity radius
+  $r_{\rm d}/r_{\rm i}=0.38\pm0.14$ of the ionized radius; uniform dust
+  ($r_{\rm d}=0$) is rejected.  The ultracompact sample (3 regions) gives
+  $f_{\rm LyC}=0.56$ and $r_{\rm d}/r_{\rm i}=0.57$.  The dust outside the
+  cavity has the $R_V=5.5$ cross section at 912\,\AA, $1.087\times10^{-21}$
+  cm$^2$ per H (\S2.2, versus $2.515\times10^{-21}$ for $R_V=3.1$); with
+  $R_V=3.1$ dust, the mean cavity radius of the compact sample increases from
+  0.30 to 0.52 Str\"omgren radii (Table~4).
+\item Binder \& Povich (2018), abstract and \S5: SED fits to 28 Galactic
+  massive star-forming regions show that $\sim34\%$ of LyC photons are
+  absorbed by dust before ionizing gas ($\sim51\%$ for the most luminous
+  regions); the ratio of radio-inferred to stellar LyC rates is $0.47\pm0.24$.
+\item Paladini et al.\ (2012), abstract and \S5: Herschel and Spitzer SEDs of
+  16 evolved \HII\ regions show dust inside the ionized gas, ``although
+  likely not in a large amount''; the authors attribute this partial depletion
+  to radiation-pressure drift.  No dust-to-gas ratio is given.
+\item Rela\~no et al.\ (2016, \S4.3--4.4, pp.~9--11): DustEM fits to \HII\
+  regions in M33.  Their gas-to-dust ratios (390$\pm$68 in the
+  \HI-dominated regime, versus $\sim325$ expected from the metallicity;
+  67$\pm$11 in the molecular regime) use $M_{\rm HI}+M_{\rm H_2}$ only, so
+  they do not measure the dust in the ionized gas.  In ``filled'' regions,
+  ``the dust and ionised gas are mixed within the region'' and emit at
+  24\,$\mu$m (\S4.3).
+\end{itemize}
+
+\paragraph{Interpretation.}
+When the ionized gas of Galactic \HII\ regions retains dust near the
+interstellar ratio outside a cavity of radius $\approx0.4\,r_{\rm i}$, the
+dust-free cavity occupies $0.38^3\approx5\%$ of the ionized volume (our
+arithmetic on Inoue's Table~3).  Draine (2011, \S5.1) shows that static \HII\
+regions with radiation pressure reproduce Inoue's $f_{\rm LyC}$ values for
+$0.5\le\sigma_{\rm d}/10^{-21}\,\cmsq\le2$, compared with
+$\sigma_{\rm d}\approx1.5\times10^{-21}\,\cmsq$ for diffuse-ISM dust (his \S2),
+i.e., $\fion\approx0.3$--1.3.  Section~\ref{sec:lyc} shows that dust with
+$\fion=0.01$ cannot absorb the observed LyC fraction.
+
+\subsection{Opacity per H measured in the ionized gas}
+\label{sec:opacity}
+
+\paragraph{Measured.}
+\begin{itemize}
+\item Orion (Salgado et al.\ 2016, \S4.3.1--4.3.2): the 19.7\,$\mu$m opacity
+  of the ionized gas is $3.1\pm0.9\times10^{-24}\,\cmsq$, a factor of
+  $\sim10$ below the Cyg~OB2 value and $\sim4$ below Draine (2003) models
+  ($1.3$--$1.6\times10^{-23}$).  The UV opacity inferred from the IR
+  luminosity of the ionized bar is $2\times10^{-22}\,\cmsq$, ``a factor of
+  $\sim5$ less than in the diffuse ISM'' ($1$--$1.5\times10^{-21}$).  The PDR
+  shows the same reduction (\S4.3.4: UV opacity $1.6\times10^{-22}$, a factor
+  of $\sim10$), which the authors attribute to coagulation rather than
+  ionization.
+\item W3A (Salgado et al.\ 2012, \S3.4 and Table~1): the dust-to-gas mass
+  ratio in the ionized shell is 0.012 from the 37\,$\mu$m optical depth and
+  the radio column, ``close to the diffuse interstellar medium (ISM) value'';
+  the radial UV optical depth is $\tau_{\rm UV}=1$, whereas diffuse-ISM dust
+  would give $\approx4$, so the IR-to-UV opacity ratio is $\approx3$ times the
+  diffuse-ISM value.
+\item RCW~38 (Smith et al.\ 1999, \S4.2.2 and Table~2, pp.~376--378):
+  direct stellar heating would produce a temperature drop of $\approx50$\,K
+  across the dust shell, which is not observed (conclusion 6); the authors
+  therefore take trapped \Lya\ as the main heat source.  With single-size
+  ($0.1\,\mu$m) silicate grains, $\langle Q_{\rm MIR}\rangle=0.04$, and
+  $n_{\rm H}=10^4$\,cm$^{-3}$, a gas-to-dust mass ratio of $R=100$ gives
+  $T_{\rm d}\approx40$\,K, whereas the observed 175\,K at IRS1 requires
+  $R=4.55\times10^4$; the ridge clumps give $R=(3.1$--$8.3)\times10^4$.
+  Graphite grains would require $R\gtrsim10^4$ and silicates with organic
+  mantles $R\approx2\times10^4$, with $R$ scaling as $1/n_{\rm H}$ for the
+  assumed gas density.  ``If resonant Ly$\alpha$ absorption is the dominant
+  heating source for the dust, a dust depletion of at least several 100 from
+  the standard ISM gas-to-dust mass ratio of 100 is required within the
+  RCW~38 ionized zone.''  A second argument in the same section notes that
+  their Cloudy models with $R=100$ absorb about 40\% of the LyC photons in
+  dust, inconsistent with the stellar LyC rate inferred from the spectral type
+  equaling the radio rate, whereas models with $R\ge10^4$ absorb essentially
+  none.  In our notation, $\fion=100/R\approx0.001$--0.01 (our arithmetic).
+\item S125 (Aannestad \& Emery 2001, \S6.1, \S8.1, \S9; pp.~1045--1052):
+  ISO-LWS 45--196\,$\mu$m spectra at 17 positions are fitted with an ionized
+  region having a single constant dust-to-gas ratio plus an ``evacuated''
+  sphere (no gas, no dust) of radius 0.3\,pc around the B0\,V star.
+  ``Because of the lack of significant far-infrared emission from dust in
+  the \HII\ region\ldots\ the dust/gas mass ratio is set to
+  $0.75\times10^{-6}$'' (\S6.1), and ``strong dust absorption in the \HII\
+  region is ruled out by the relatively cool far-infrared emission of the
+  LWS observations'' (\S6.1).
+  Conclusion 1 (\S9): ``The observed LWS spectra require a dust-gas mass
+  ratio within the \HII\ region which is $\le10^{-6}$,'' unchanged for
+  grains up to 1\,$\mu$m; the PDR ratio is ``normal, $\le10^{-2}$''
+  (conclusion 7).  Thus $\fion\lesssim10^{-4}$ (our arithmetic).  Limitations
+  of this inference: the hot dust inside the ionized gas emits mainly below
+  30\,$\mu$m, outside the LWS range (\S6.3); mid-infrared (SWS) data are not
+  used; the models reproduce the LWS spectra only by adding unidentified
+  far-infrared sources around the \HII\ region (conclusion 3); and the
+  authors call strong depletion in such a low-density nebula ``surprising''
+  (\S8.1).  Erratum (2002, A\&A 387, 294): in the RI-model spectra of Fig.~10,
+  the dust density of the \emph{neutral} region had been reduced by the same
+  ``density reduction factor'' (1.8) as in the \HII\ region, so those spectra
+  must be multiplied by 1.8.  The RI model still ``provides too low emission
+  and peaks at too short wavelengths,'' except that it now produces excess
+  emission at the central position N; ``No other calculations or conclusions
+  were affected.''  The \HII-region ratio $\le10^{-6}$ is unchanged, and the
+  extra neutral-region emission leaves less, not more, room for emission from
+  dust inside the ionized gas.
+\end{itemize}
+
+\paragraph{Interpretation.}
+Where the ionized-gas opacity has been measured directly (Orion and W3A), the
+dust mass is near the interstellar value and the UV opacity per H is 4--8
+times lower: $\fion({\rm UV})\approx0.13$--0.25.  The two low values are model
+inferences.  The factor-of-100 reduction for RCW~38 rests on the assumption
+that \Lya\ dominates grain heating; Salgado et al.\ (2016, \S5.1) find \Lya\
+heating to be important in Orion with only a factor-of-5 reduction, so that
+argument does not by itself require a factor of 100.  The S125 limit assumes
+a single constant dust-to-gas ratio throughout the ionized volume and relies
+on far-infrared data that miss the wavelengths where dust inside the ionized
+gas emits most.
+
+\subsection{Gas-phase depletion of refractory elements}
+\label{sec:depletion}
+
+\paragraph{Measured.}
+\begin{itemize}
+\item Rodr\'{\i}guez \& Rubin (2005), abstract and \S6: Galactic \HII\ regions
+  have ``less than 5\% of their Fe atoms in the gas phase''; LMC 30~Dor and
+  SMC N88A are less depleted, and SBS~0335$-$052 has 13--40\% of its Fe in
+  the gas.
+\item Rodr\'{\i}guez (2002, abstract, \S8.1, \S9; pp.~556, 564--566): Fe/O in
+  the ionized gas of seven Galactic \HII\ regions is ``between 2\% and 30\%
+  of solar,'' correlated with the degree of ionization and color excess.
+  Relative to the solar Fe abundance, ``about 0.8--6\% or 1--19\% of the Fe
+  atoms have been released to the gas phase'' (from Fe/H or Fe/N; \S8.1), and
+  ``most of the Fe atoms remain in dust grains inside the ionized volume''
+  (\S9).  The author attributes the released Fe to small grains destroyed
+  by energetic photons and proposes that the surviving grains ``would be
+  pushed outside the ionized region'' by radiation pressure or stellar
+  winds (\S8.2).  These Fe abundances depend on model corrections for
+  Fe$^{3+}$, which the author notes are uncertain (\S9).
+\item Esteban et al.\ (1998, \S10.3 and Table~18, pp.~419--420): gas-phase
+  depletions in the Orion Nebula relative to Orion gas+dust (B stars) are
+  $[{\rm X/H}]=-0.92\pm0.2$ (Mg), $-0.46\pm0.2$ (Si), and $-1.37\pm0.2$ (Fe),
+  compared with $-0.81$, $-0.43$, and $-1.21$ in warm disk clouds and $-1.40$,
+  $-1.31$, and $-2.18$ in cool disk clouds (Savage \& Sembach 1996a).  These
+  disk-cloud values are the midpoints of the ranges in Savage \& Sembach
+  (1996, Table~6, p.~309: warm disk Mg $-0.73$ to $-0.90$, Si $-0.35$ to
+  $-0.51$, Fe $-1.19$ to $-1.24$; cool disk Mg $-1.24$ to $-1.56$, Si
+  $-1.31$, Fe $-2.09$ to $-2.27$), which are relative to solar abundances,
+  whereas the Orion values are relative to Orion B stars.  The gas phase holds
+  12\%, 35\%, and 4\% of Mg, Si, and Fe (our arithmetic).  The depletions are
+  ``similar to those found in warm clouds of the Galactic disc, but are not
+  as large as those found in cold clouds'' (abstract); relative to cold
+  clouds, the authors infer ``that some dust destruction has occurred since
+  the \HII\ region was formed'' (\S10.3).
+\item Mesa-Delgado et al.\ (2009, \S5.6 and Table~7, pp.~872--873): in
+  the Orion nebular gas at HH~202, Fe and Ni relative to solar are
+  $-1.35\pm0.05$ and $-1.20\pm0.04$\,dex for $t^2=0$ ($-1.26$ and $-1.11$
+  for $t^2>0$), i.e., 4--6\% of Fe in the gas (our arithmetic), ``similar
+  to those found in warm neutral interstellar environments.''  Behind the
+  HH~202 shock (89\,km\,s$^{-1}$), gas-phase Fe and Ni rise by a factor of
+  7--10, and the Fe dust phase falls by ``about 30 per cent for $t^2=0$ and
+  about 53 per cent for $t^2>0$.''
+\item Amayo et al.\ (2021, abstract and \S7, p.~2372): from the rise of
+  Ne/O with O/H in \HII\ regions of blue compact galaxies, oxygen depletion
+  into dust increases with metallicity to 0.12\,dex at solar metallicity
+  ($12+\log{\rm O/H}=8.67$), assuming no depletion at $12+\log{\rm O/H}=7$;
+  0.12\,dex corresponds to 24\% of O in dust (our arithmetic).
+\end{itemize}
+
+\paragraph{Interpretation.}
+Photoionization does not return refractory atoms to the gas: $\gtrsim95\%$ of
+Fe remains in solids in Galactic \HII\ regions, just as in warm neutral gas.
+This rules out wholesale grain destruction at $10^4$\,K, but it does not prove
+that the grains remain in place: grains that drift out of the ionized volume
+leave the gas as depleted as before.  Depletion therefore constrains
+destruction, not removal.
+
+\subsection{Diffuse warm ionized medium}
+\label{sec:wim}
+
+\paragraph{Measured.}
+\begin{itemize}
+\item Lagache et al.\ (2000, \S3.2 and \S4.1--4.2, Eqs.~(2), (4), (5);
+  pp.~249--250): high-latitude DIRBE/FIRAS emission is decomposed against
+  Leiden/Dwingeloo \HI\ and WHAM H$\alpha$, with H$\alpha$ converted to
+  $N({\rm H^+})$ assuming $T_{\rm e}=8000$\,K and
+  $\langle n_{\rm e}\rangle=0.08\pm0.04$\,cm$^{-3}$ (Eq.~2).  Assuming
+  17.2\,K for both phases, Eq.~(4) gives
+  $\tau/N({\rm HI})=8.3\times10^{-26}(\lambda/250\,\mu{\rm m})^{-2}$\,cm$^2$
+  and Eq.~(5) gives
+  $\tau/N({\rm H^+})=1.1\times10^{-25}(\lambda/250\,\mu{\rm m})^{-2}$\,cm$^2$;
+  ``the uncertainty on the conversion factor (Eq.~(2)) induces a possible
+  error on the emissivity value of about 50\%.''  The authors infer ``a
+  dust abundance in the WIM that does not differ much from that of the \HI\
+  gas.''  The ratio is $1.1/0.83=1.3$ (our arithmetic).
+\item Lagache et al.\ (1999, abstract and \S5.2, pp.~322, 328), the first
+  detection: the H$^+$ column uncorrelated with \HI\ is normalized to
+  $6.1\times10^{19}$\,cm$^{-2}$ from the H$\alpha$ cosecant law; with a
+  $\nu^2$ emissivity law,
+  $\tau/N_{\rm H^+}=1.0\pm0.2\times10^{-25}(\lambda/250\,\mu{\rm m})^{-2}$\,cm$^2$
+  at 20\,K, which ``agrees within error bars with the emissivity of dust
+  associated with HI gas'' ($10^{-25}$ at 17.5\,K).  This result is
+  ``consistent with a dust abundance in the WIM which does not differ much
+  from that of the HI gas,'' a conclusion the authors call ``still
+  preliminary.''  The higher temperature is reproduced by lowering the
+  upper size cutoff of big grains from 110 to 30\,nm (\S5.3).
+\item Howk \& Savage (1999), abstract: [Al/S] $\approx-1.0$ in ionized gas
+  around three early-B/late-O stars and $-0.4$ to $-0.5$ in the WIM; ``The
+  degree of grain destruction in the ionized medium of the Galaxy is not
+  much higher than in the warm neutral medium.''
+\item Planck Collaboration (2011, early results XXIV, \S4.1 and \S6.1,
+  pp.~A24-6 and A24-22): the WIM has a vertical column of
+  $\approx1\times10^{20}$\,cm$^{-2}$, ``a significant fraction of the total
+  column density in the most diffuse areas of the sky.''  In faint fields,
+  the residual left after removing emission correlated with \HI\ has a
+  $k^{-1}$ power spectrum and an amplitude constant from field to field,
+  as expected for the cosmic infrared background, giving ``strong indications
+  that dust emission associated with the WIM, and not correlated with \HI, is
+  small'' (\S6.1).  This constrains only the uncorrelated component; dust in
+  WIM gas that traces \HI\ is included in the \HI\ emissivity.
+\end{itemize}
+
+\paragraph{Interpretation.}
+In the WIM, $\fion\approx1$ (0.5--2 within the conversion uncertainty).  As
+Laursen et al.\ note, an extinction curve normalized to $N_{\rm HI}$ already
+includes this dust; when normalized per total H, as in MoCHII's
+\code{cext\_dust}, the WIM value applies directly.
+
+%======================================================================
+\section{Theoretical models of the dust content of ionized gas}
+\label{sec:theory}
+
+Three classes of models bear on $\fion$.  Destruction models (thermal
+sputtering) determine whether grains survive at a given gas temperature.
+Dynamical models (radiation-pressure drift and sublimation) determine where
+surviving grains end up; they predict a radial profile of the dust-to-gas
+ratio, whose volume average is the closest analog to a constant $\fion$.
+Photoionization codes (\S\ref{sec:codes}) do neither: they take the dust
+content as an input.
+
+\subsection{Thermal sputtering: hot gas only}
+\label{sec:sputter}
+
+Draine \& Salpeter (1979a, \S IV and Fig.~7; ADS scan) give sputtering
+thresholds of tens of eV (their estimate for H$\to$Fe is 60\,eV; Barlow's
+is 17\,eV) and find that 100\,\AA\ refractory grains survive radiative
+cooling from $T<10^{5.8}$\,K, and 1000\,\AA\ grains from $T<10^{6.3}$\,K.  At
+$10^4$\,K, $kT=0.86$\,eV (our arithmetic), so thermal sputtering in a
+photoionized nebula is negligible.  For the wind-shocked gas
+($\approx3.5\times10^6$\,K, their Fig.~5) of the bubble N49, Everett \&
+Churchwell (2010, abstract) find that sputtering and gas--grain friction
+remove dust within $\sim10^4$\,yr and that the observed 24\,$\mu$m dust must
+be resupplied by evaporating cloudlets.  A low $\fion$ is appropriate for
+such gas.
+
+\subsection{Radiation-pressure drift}
+\label{sec:drift}
+\begin{itemize}
+\item Draine (2011), \S4.3--4.4: radiation-pressure drift lowers the
+  dust-to-gas ratio first at the center; for $Q_{0,49}=1$, the drift time
+  is $<1$\,Myr for $n_{\rm rms}>10^3$\,cm$^{-3}$ (no magnetic field) or
+  $>10^4$\,cm$^{-3}$ (with $B\perp r$, $\mathcal{B}=0.1$).  Sputtering
+  caused by the drift itself (requiring $v_{\rm d}\gtrsim75$\,km\,s$^{-1}$)
+  occurs only where $\tau_{\rm d}<0.05$ and ``will not appreciably affect
+  the dust content.''  Stars moving faster than a few km\,s$^{-1}$ relative
+  to the gas replenish the ionized gas faster than drift empties it.
+\item Akimkin et al.\ (2015, \S2--3 and \S5): the chemo-dynamical code
+  MARION follows a 1D pressure-driven \HII\ region around a 35\,kK star
+  in gas of initial density $3\times10^3$\,cm$^{-3}$ (with RCW~120 as
+  prototype; the ionized gas has $\approx40$\,cm$^{-3}$ at 630\,kyr).  PAHs
+  (5\,\AA), graphite VSGs (30\,\AA) and ISGs (200\,\AA), and silicate BGs
+  (3000\,\AA) move at the local terminal velocity set by radiation
+  pressure against collisional and Coulomb drag, with grain charge
+  computed.  Momentum transfer from dust to gas, grain destruction,
+  magnetic fields, and stellar winds are omitted.  Results (abstract and
+  \S5): ``BGs are effectively swept out of the \HII\ region''; PAHs and
+  VSGs remain mostly coupled to the gas, although fluctuations to near-zero
+  charge remove PAHs from the interior, and neutral grains would leave the
+  inner region ``almost devoid of dust''.  Dust densities are plotted only
+  normalized to 1\% of the gas, so no dust-to-gas ratio is reported.
+\item Akimkin et al.\ (2017, \S2--3, Table~1, pp.~632--636): the same
+  model with dust-to-gas momentum transfer, an initial dust-to-gas mass
+  ratio of $0.0088$ (carbonaceous 0.0024 + silicate 0.0064), and Kurucz
+  spectra of 30, 35, and 40\,kK; grain destruction and stellar winds are
+  neglected.  Table~1 gives the dust-to-gas ratio ``averaged over the volume
+  within 1.4\,pc'' when the \HII\ region reaches 1.4\,pc: 0.11, 0.26, and
+  0.43\% for the coupled models at 30, 35, and 40\,kK (reached at 610, 410,
+  and 265\,kyr), 0.17\% for the model without dust feedback on the gas
+  (Paper~I), and 0.88\% for frozen dust.  Relative to 0.88\%, this gives
+  $\fion=0.13$, 0.30, and 0.49 (and 0.19 without feedback; our arithmetic).
+  Drift ``significantly reduces the dust-to-gas ratio in the ionized region
+  (by a factor of 2 to 10)''; ``radiation pressure expels 50--90 per cent of
+  the dust mass'' into the swept-up shell; within 0.2\,pc of the star the
+  ratio drops below $10^{-3}$; and half the dust mass is expelled in 20, 100,
+  and 250\,kyr.  The hotter star retains more dust because its grains acquire
+  higher charge and experience stronger Coulomb drag.  These averages are
+  snapshots of a ratio that continues to decline with time (their Fig.~5).
+\item Ishiki et al.\ (2018, \S2--5, Tables~1--2, pp.~1936--1939): 1D
+  radiation hydrodynamics with gas and two graphite dust fluids
+  (0.1 and 0.01\,$\mu$m), collisional and Coulomb drag (with Coulomb drag
+  $\sim100$ times stronger), an initial dust-to-gas mass ratio of
+  $6.7\times10^{-3}$, and no stellar wind; sputtering is estimated to be
+  negligible.  For a compact \HII\ region (uniform
+  $n_{\rm H}=4\times10^5$\,cm$^{-3}$, $5\times10^4$\,K blackbody,
+  $\dot N_{\rm ion}=6.2\times10^{49}$\,s$^{-1}$, 0.1\,$\mu$m grains only) at
+  0.42\,Myr, they obtain $r_{\rm H\,II}=0.73$\,pc and a dust cavity of
+  $r_{\rm d}=0.21$\,pc, compared with Inoue's (2002) $0.72$ and
+  $0.28\pm0.13$\,pc.  Their $r_{\rm d}$ is defined by the radial dust column,
+  $r_{\rm d}\equiv r_{\rm H\,II}[1-\int\rho_{\rm d}\,dx/\int\rho_{\rm g}(\rho_{\rm d}/\rho_{\rm g})_{\rm init}dx]$,
+  so the dust column through the ionized gas is
+  $1-r_{\rm d}/r_{\rm H\,II}\approx0.7$ of the initial-ratio value (our
+  arithmetic), corresponding to $\fion\approx0.7$ for absorption along a
+  radius.  In $10^5\,M_\odot$ clouds illuminated by a single OB star, the
+  large-to-small grain mass ratio inside the \HII\ region drops by an order
+  of magnitude; this segregation weakens for more luminous sources.
+\item Arthur et al.\ (2004, \S2.2, p.~285): with perfect coupling, radiation
+  pressure moves dust from $0.1R_{\rm S}$ across $R_{\rm S}$ in
+  $\sim100$ recombination times, so it ``will not form a substantial
+  dust-free cavity in the initial Str\"omgren sphere'' and becomes important
+  only during the expansion phase.
+\end{itemize}
+Drift produces a radial profile (an empty center and a near-interstellar
+outer layer) rather than a uniform reduction.  A constant $\fion$ represents
+only its volume average, which is 0.1--0.5 in these models (Akimkin et al.\
+2017), while the radial dust column is $\approx0.7$ (Ishiki et al.\ 2018).
+
+\subsection{Sublimation and shocks}
+Arthur et al.\ (2004, \S2.1, pp.~283--284, Fig.~4) compute Cloudy (96b4)
+models for B0\,V--O5\,V stars and $n_{\rm H}=10^3$--$10^7$\,cm$^{-3}$
+with four MRN size bins of graphite and silicate arranged as nested shells
+outside the sublimation radius of each grain type (1750\,K for graphite,
+1400\,K for silicate).  Large graphite grains survive closest to the star.
+The dust-free cavity spans 0.02--0.05 of the dusty Str\"omgren radius at
+$S_{\rm d}=10$ (where $S_{\rm d}$ is the dust optical depth across
+$R_{\rm S}$); the silicate-free region can exceed 20\% of that radius for
+$S_{\rm d}\gtrsim20$, and the dust-to-gas ratio in the graphite-only zone is
+lower by a factor of $\approx3$ ($2.386\times10^{-3}$ versus
+$6.418\times10^{-3}$).  During expansion, the fraction of LyC photons
+absorbed by dust decreases with time (\S3.4).  Draine (2011, Eq.~36) and
+Inoue (2002, \S4.1) likewise place the sublimation radius at a small fraction
+of the \HII\ radius (Inoue quotes $\sim10^{-4}$\,pc from Mookerjea \& Ghosh
+1999).  A cavity of 0.05 (0.2) of the radius corresponds to $10^{-4}$
+($10^{-2}$) of the volume (our arithmetic), so sublimation removes little of
+the dust mass, although it alters the grain mix in the inner fifth of the
+radius.  Shocks of $\sim90$\,km\,s$^{-1}$ inside an \HII\ region destroy
+$\approx30$--53\% of the Fe-bearing dust (HH~202, \S\ref{sec:depletion}).
+
+\subsection{Photoionization codes take the dust content as input}
+\label{sec:codes}
+Cloudy computes grain charge, temperature, photoelectric heating, and a
+drift velocity, but the user specifies the grain size distribution and
+``the spatial distribution of the gas (and grain density)'' (Ferland et
+al.\ 2013, \S2.5 and \S2.8).  Arthur et al.\ (2004, \S2) start from ``a
+constant dust-to-gas ratio'' and had to construct sublimation by hand as
+nested zones because Cloudy 96b4 did not remove grains at their sublimation
+temperature; Smith et al.\ (1999, \S3.2.1) adopted Orion-type grains with a
+gas-to-dust ratio of $\approx100$ in Cloudy~90.  In MOCASSIN (checked in the
+2.02.73.2 source code, \code{set\_input\_mod.f90} and \code{grid\_mod.f90};
+the MOCASSIN papers were not read here), the dust content is specified
+through the input keyword \code{MdMg} or \code{MdMh} (the dust-to-gas or
+dust-to-hydrogen mass ratio, given as a constant or a file for each cell) or
+\code{Ndust}; grains above the sublimation temperature of their species are
+skipped in absorption and emission (\code{photon\_mod.f90},
+\code{emission\_mod.f90}), and neither drift nor sputtering alters the dust
+density.  These codes therefore test an assumed $\fion$ against observations
+(as Smith et al.\ and Aannestad \& Emery did); they do not predict it.
+
+%======================================================================
+\section{Check: LyC absorbed by dust as a function of \texorpdfstring{$\fion$}{f\_ion}}
+\label{sec:lyc}
+
+To see what the observed dust absorption of LyC photons requires, we
+integrated a uniform, fully ionized Str\"omgren sphere with gray LyC dust
+absorption, $dQ/dr=-4\pi r^2\alpha_{\rm B}n^2-n\,\sigma_{\rm d}\fion Q$,
+using $\alpha_{\rm B}=2.59\times10^{-13}$\,cm$^3$\,s$^{-1}$ (case B,
+$10^4$\,K; standard value, not rechecked here) and
+$\sigma_{\rm d}=10^{-21}\,\cmsq$ (Draine's 2011 nominal value for \HII\
+regions), for $Q_0=10^{49}$\,s$^{-1}$ (a short Python integration, run on
+2026-12-11).  Table~\ref{tab:lyc} lists the resulting fraction of LyC photons
+absorbed by dust.
+
+\begin{table}[h]
+\centering
+\caption{Fraction of LyC photons absorbed by dust in a uniform dusty
+Str\"omgren sphere with $Q_0=10^{49}$\,s$^{-1}$.  Here
+$\tau_{\rm d0}=n\sigma_{\rm d}R_{\rm S}$ is the dust optical depth across the
+dust-free Str\"omgren radius at $\fion=1$.}
+\label{tab:lyc}
+\begin{tabular}{rrcccc}
+\toprule
+$n$ [cm$^{-3}$] & $\tau_{\rm d0}$ & $\fion=1$ & 0.3 & 0.1 & 0.01\\
+\midrule
+$10^2$ & 0.97 & 0.455 & 0.186 & 0.069 & 0.007\\
+$10^3$ & 2.10 & 0.673 & 0.340 & 0.140 & 0.016\\
+$10^4$ & 4.52 & 0.850 & 0.550 & 0.266 & 0.033\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At $\tau_{\rm d0}\approx1.3$, Draine (2011, \S5.3) gives 40\% LyC absorption
+by dust for N49, consistent with the first row.  The observed 34--62\%
+(Inoue 2001, 2002; Binder \& Povich 2018) requires $\fion\approx0.3$--0.8 at
+$n=10^3$\,cm$^{-3}$ and $\fion\approx0.14$--0.4 at $n=10^4$\,cm$^{-3}$ (our
+interpolation of Table~\ref{tab:lyc}); at $n=10^2$\,cm$^{-3}$ it requires
+$\fion\gtrsim0.65$, and even $\fion=1$ gives only 46\%, below the upper end of
+the data.
+With $\fion=0.01$, dust absorbs 1--3\%, a factor of 10--50 below the data.
+This uniform model omits the central cavity and shell compression of Draine
+(2011), both of which shift the required $\fion$ by factors of order unity,
+not by ten.
+
+%======================================================================
+\section{PAHs}
+\label{sec:pah}
+
+\paragraph{Measured.}
+\begin{itemize}
+\item Povich et al.\ (2007), abstract and \S4: in M17, PAHs ``are destroyed
+  over a short distance or edge at the boundary of the \HII\ region'';
+  inside the region, the 11.3\,$\mu$m PAH map ``drops to virtually zero'' and
+  the brightest 8\,$\mu$m emission is continuum ``devoid of PAHs'';
+  destruction is driven by EUV photons rather than X-rays.
+\item Churchwell et al.\ (2006), \S3.1: 8\,$\mu$m emission is ``essentially
+  absent in the central regions'' of the GLIMPSE bubbles; PAHs are either
+  destroyed near hot stars or blown out.
+\item Egorov et al.\ (2023), abstract: across $\sim1500$ \HII\ regions in
+  four galaxies (JWST and MUSE), the PAH fraction is strongly anticorrelated
+  with the ionization parameter, with hydrogen-ionizing radiation as the main
+  agent.
+\item Chastenet et al.\ (2023), abstract: \HII\ regions show a systematically
+  low PAH fraction compared with other environments.
+\item Binder \& Povich (2018), abstract: luminous Galactic \HII\ regions show
+  lower PAH fractions.
+\end{itemize}
+
+\paragraph{Interpretation.}
+At Spitzer resolution, PAH emission vanishes within the ionized gas of
+Galactic \HII\ regions.  We found no measurement of the PAH mass per H
+\emph{inside} fully ionized gas, only band ratios ($R_{\rm PAH}$, $q_{\rm PAH}$)
+over apertures that mix ionized gas with its PDR.  The default
+$f_{\rm ion,PAH}=0$ is consistent with these data, although a value
+$\lesssim0.1$ cannot be ruled out.
+
+The missing emission indicates missing PAHs, not missing excitation.  The
+FUV field inside an \HII\ region is stronger than in its PDR shell, so PAHs
+surviving in the ionized gas would emit more per unit mass than those in
+the shell, which is bright.  Radiation-pressure drift alone is unlikely to
+explain the deficit: in the Akimkin et al.\ (2015) models the big grains are
+swept out, while PAHs remain mostly coupled to the gas and leave the interior
+only while charge fluctuations bring them near zero charge, so drift can
+contribute but does not empty the region.  The likely main agent is
+photodestruction by EUV photons, as Povich et al.\ (2007) concluded for M17
+and as the anticorrelation with the ionization parameter (Egorov et al.\
+2023) suggests.  This is our inference from the cited results; part of the
+PAH emission seen toward \HII\ regions may also come from the PDR in front
+of and behind the ionized gas, so band ratios measured over such apertures
+do not give the PAH abundance of the ionized gas itself.  The band ratios
+of Egorov et al.\ (2023) trace PAH abundance only under the assumptions
+that paper states.
+
+%======================================================================
+\section{Summary table}
+\label{sec:table}
+
+{\small\setlength{\tabcolsep}{4pt}
+\begin{longtable}{>{\raggedright}p{0.16\textwidth}>{\raggedright}p{0.22\textwidth}>{\raggedright}p{0.18\textwidth}>{\raggedright}p{0.12\textwidth}>{\raggedright\arraybackslash}p{0.20\textwidth}}
+\caption{Estimates of $\fion$ for ionized gas.  ``Pub'' = checked against the
+published text; ``scan'' = ADS scan of a pre-1990 paper.
+Values marked $^\dagger$ are our arithmetic on the
+quoted numbers.}\label{tab:summary}\\
+\toprule
+Target & Method & Reported & $\fion$ & Source (check)\\
+\midrule
+\endfirsthead
+\toprule
+Target & Method & Reported & $\fion$ & Source (check)\\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\multicolumn{5}{l}{\emph{Photoionized \HII\ regions}}\\
+7 Galactic \HII & FIR luminosity, dust mass & $M_{\rm d}/M_{\rm H^+}=0.003$--0.018 & $\sim0.3$--$2^\dagger$ & Harper \& Low 1971, Tab.~3 (pub, scan)\\
+W3(OH), K3-50, DR 21 & IR SED transfer fits & depleted $\times10$ ($\times3$) & 0.1 (0.3) & Chini+ 1986, \S5.3 (pub, scan)\\
+8 compact \HII & IR/radio, cavity model & $r_{\rm d}/r_{\rm i}=0.38$, ISM dust outside & $\approx0.9^\dagger$ & Inoue 2002, Tab.~3 (pub)\\
+Inoue's sample & static \HII\ with radiation pressure & $\sigma_{\rm d}=0.5$--$2\times10^{-21}$ & 0.3--1.3$^\dagger$ & Draine 2011, \S5.1 (pub)\\
+Galactic, M31, M33 & LyC absorbed by dust & 55--62\% & $\gtrsim0.3$ (\S\ref{sec:lyc}) & Inoue 2001, Tab.~5 (pub)\\
+28 Galactic MSFRs & SED fits & 34\% (51\% luminous) & $\gtrsim0.3$ (\S\ref{sec:lyc}) & Binder \& Povich 2018 (pub)\\
+Orion ionized bar & UV opacity per H & $2\times10^{-22}\,\cmsq$ & 0.13--0.2 (UV) & Salgado+ 2016, \S4.3.2 (pub)\\
+Orion ionized gas & 19.7\,$\mu$m opacity per H & $3.1\times10^{-24}\,\cmsq$ & 0.1--0.25 (IR) & Salgado+ 2016, \S4.3.1 (pub)\\
+W3A ionized shell & 37\,$\mu$m $\tau$ + radio & DGR 0.012; $\tau_{\rm UV}$ 1 vs 4 & $\sim1$ (mass), 0.25 (UV) & Salgado+ 2012, \S3.4 (pub)\\
+RCW 38 & MIR $T_{\rm d}$, \Lya\ heating assumed & $R=(3.1$--$8.3)\times10^4$ & 0.001--0.01$^\dagger$ & Smith+ 1999, \S4.2.2, Tab.~2 (pub)\\
+S125 & LWS 45--196\,$\mu$m fit, one constant ratio & $f_{\rm dg}\le10^{-6}$ & $\lesssim10^{-4}$$^\dagger$ & Aannestad \& Emery 2001, \S6.1, \S9; erratum 2002 (pub)\\
+Galactic \HII & Fe depletion & $<5\%$ Fe in gas & no destruction & Rodr\'{\i}guez \& Rubin 2005 (pub)\\
+Orion & Mg, Si, Fe depletion & $[{\rm Fe/H}]=-1.37$, as warm disk clouds & no destruction & Esteban+ 1998, Tab.~18 (pub)\\
+Orion & Fe, Ni depletion & as warm neutral gas & no destruction & Mesa-Delgado+ 2009, \S5.6, Tab.~7 (pub)\\
+7 Galactic \HII & Fe/O depletion & Fe/O 2--30\% of solar & no wholesale destruction & Rodr\'{\i}guez 2002, \S8.1, \S9 (pub)\\
+\midrule
+\multicolumn{5}{l}{\emph{Models of photoionized \HII\ regions}}\\
+RCW 120 models & drift + coupling & DGR 0.11--0.43\% vs 0.88\% & 0.13--0.49$^\dagger$ & Akimkin+ 2017, Tab.~1 (pub)\\
+compact \HII\ model & RHD, drift with Coulomb drag & $r_{\rm d}=0.21$ of $r_{\rm H\,II}=0.73$\,pc & center $\to0$; column $\approx0.7^\dagger$ & Ishiki+ 2018, Tab.~2 (pub)\\
+\midrule
+\multicolumn{5}{l}{\emph{Diffuse warm ionized medium}}\\
+High-latitude WIM & FIR vs H$\alpha$ & $\tau/N$ ratio 1.3 ($\pm50\%$) & 0.6--2$^\dagger$ & Lagache+ 2000, Eqs.~4--5 (pub)\\
+High-latitude WIM & FIR vs H$\alpha$ cosecant law & $\tau/N_{\rm H^+}=1.0\pm0.2\times10^{-25}$ & $\approx1$ & Lagache+ 1999, \S5.2 (pub)\\
+WIM sightlines & Al\,{\sc iii}/S\,{\sc iii} & [Al/S] $=-0.4$ to $-0.5$ & grains present & Howk \& Savage 1999 (pub)\\
+\midrule
+\multicolumn{5}{l}{\emph{Hot or shocked gas (not photoionized)}}\\
+N49 bubble, $3.5\times10^6$\,K & sputtering, friction & survival $\sim10^4$\,yr & $\ll0.01$ & Everett \& Churchwell 2010 (pub)\\
+Hot gas & thermal sputtering & 100\,\AA\ grains die above $10^{5.8}$\,K & $\to0$ & Draine \& Salpeter 1979a (pub, scan)\\
+All ionized gas in a simulation & adopted average & $f_{\rm dg}\sim10^{-4}$ & 0.01 & Laursen+ 2009, \S2.2.1 (pub)\\
+\end{longtable}
+}
+
+PAHs: no measured ratio for fully ionized gas; emission is absent or strongly
+reduced inside \HII\ regions (\S\ref{sec:pah}), consistent with
+$f_{\rm ion,PAH}\approx0$.
+
+%======================================================================
+\section{Conclusion for MoCHII}
+\label{sec:conclusion}
+
+\begin{enumerate}
+\item The former default \code{f\_ion\_dust} $=0.01$ is too low for photoionized
+  \HII\ regions by about one order of magnitude.  It is a single average for
+  all ionized gas in a galaxy simulation, chosen by Laursen et al.\ to model
+  dust destruction in ``hostile'' environments that include hot and shocked
+  gas where thermal sputtering destroys grains.  In gas at $10^4$\,K,
+  sputtering is negligible, refractory elements remain locked in grains, and
+  dust masses, UV opacities, and LyC absorption, which are different
+  measures, all point to $\fion\approx0.1$--1.
+\item Proposed value for MoCHII models of \HII\ regions:
+  \code{f\_ion\_dust} $\approx0.3$, with 0.1 and 1 as bracketing runs.  The
+  default is now 0.3.  A
+  value of 0.3 matches the Akimkin et al.\ (2017) 35\,kK model and the lower
+  end of Draine's (2011) fit to Inoue's sample, lies below the radial dust
+  column of the Ishiki et al.\ (2018) compact model ($\approx0.7$), and lies
+  above the Orion and W3A UV opacity values (0.13--0.25), which include grain
+  growth also seen in the PDR.  For sightlines dominated by the WIM, the
+  measured value is 1.
+\item Values as low as 0.01 need grain destruction, i.e., thermal
+  sputtering in gas hotter than $\sim10^{5.5}$\,K or fast shocks
+  (\S\ref{sec:sputter}).  The surviving fraction there depends on grain size,
+  gas density, and the time spent hot, so the literature reviewed here gives
+  no single value; 0.01 remains the setting that reproduces Laursen et al.\
+  for galaxy snapshots.  A temperature-dependent $\fion$ would separate the
+  two regimes; that would be a model change and is not proposed here.
+\item \code{f\_ion\_pah} $=0$ agrees with observations.
+\item Limitations of this assessment: (i) the measured reductions reflect
+  partly removal (drift and winds), which is radial, and partly grain growth,
+  which lowers UV opacity without reducing dust mass, and a constant $\fion$
+  represents neither effect; (ii) Galactic \HII\ regions are near solar
+  metallicity; and (iii) the two low values (RCW~38 and S125) are model
+  inferences---one assumes \Lya-dominated heating of single-size grains, and
+  the other assumes a single constant dust-to-gas ratio fitted to
+  far-infrared spectra that miss the emission from hot dust inside the
+  ionized gas.
+\end{enumerate}
+Following this review, the default \code{f\_ion\_dust} was changed from 0.01
+to 0.3 in \code{src/define.f90}, the User Guide, and the physics notes.
+
+%======================================================================
+\section{Verification status}
+\label{sec:status}
+
+\paragraph{Published text read} (publisher PDF, or ADS scan for pre-1990
+papers): Laursen et al.\ 2009; Draine 2011; Inoue 2001, 2002; Salgado et al.\
+2012, 2016; Paladini et al.\ 2012; Everett \& Churchwell 2010; Povich et al.\
+2007; Churchwell et al.\ 2006; Binder \& Povich 2018; Arthur et al.\ 2004;
+Aannestad \& Emery 2001; Smith et al.\ 1999; Esteban et al.\ 1998;
+Akimkin et al.\ 2015, 2017; Ishiki et al.\ 2018; Lagache et al.\ 1999, 2000;
+Rodr\'{\i}guez 2002; Mesa-Delgado et al.\ 2009; Amayo et al.\ 2021; Planck
+Collaboration 2011; Rela\~no et al.\ 2016; the Aannestad \& Emery erratum
+(2002, one page, read in full); Ferland et al.\ 2013; Rodr\'{\i}guez \& Rubin 2005; Howk \& Savage 1999; Egorov et al.\ 2023;
+Chastenet et al.\ 2023; Harper \& Low 1971 (scan with text layer); Chini et
+al.\ 1986 (scan, read by OCR); Draine \& Salpeter 1979a (scan with text
+layer).  MOCASSIN: source code 2.02.73.2 only (\S\ref{sec:codes}).
+
+The five papers earlier read only as arXiv versions (Lagache et al.\ 1999,
+Rodr\'{\i}guez 2002, Mesa-Delgado et al.\ 2009, Amayo et al.\ 2021, Planck
+Collaboration 2011) and the erratum (earlier abstract only) were checked
+against the publisher PDFs; every number quoted from the arXiv versions
+agrees with the published text.  The disk-cloud depletions that Esteban
+et al.\ quote were checked in Savage \& Sembach (1996, Table~6).
+
+\paragraph{Not verified:} none of the cited papers.  Secondary statements
+that are only quoted from a cited paper (e.g.\ Mookerjea \& Ghosh 1999 in
+Inoue) were not checked in their original sources.
+
+%======================================================================
+\begin{thebibliography}{99}
+
+\bibitem{aannestad01} Aannestad, P.~A., \& Emery, R.~J. 2001, A\&A, 376, 1040
+  (2001A\&A...376.1040A); Erratum 2002, A\&A, 387, 294 (2002A\&A...387..294A).
+\bibitem{akimkin15} Akimkin, V.~V., et al.\ 2015, MNRAS, 449, 440 (2015MNRAS.449..440A).
+\bibitem{akimkin17} Akimkin, V.~V., et al.\ 2017, MNRAS, 469, 630 (2017MNRAS.469..630A).
+\bibitem{amayo21} Amayo, A., Delgado-Inglada, G., \& Stasi\'nska, G. 2021, MNRAS, 505, 2361 (2021MNRAS.505.2361A).
+\bibitem{arthur04} Arthur, S.~J., et al.\ 2004, ApJ, 608, 282 (2004ApJ...608..282A).
+\bibitem{binder18} Binder, B.~A., \& Povich, M.~S. 2018, ApJ, 864, 136 (2018ApJ...864..136B).
+\bibitem{chastenet23} Chastenet, J., et al.\ 2023, ApJL, 944, L11 (2023ApJ...944L..11C).
+\bibitem{chini86} Chini, R., Kr\"ugel, E., \& Kreysa, E. 1986, A\&A, 167, 315 (1986A\&A...167..315C).
+\bibitem{churchwell06} Churchwell, E., et al.\ 2006, ApJ, 649, 759 (2006ApJ...649..759C).
+\bibitem{draine11} Draine, B.~T. 2011, ApJ, 732, 100 (2011ApJ...732..100D).
+\bibitem{ds79} Draine, B.~T., \& Salpeter, E.~E. 1979a, ApJ, 231, 77 (1979ApJ...231...77D).
+\bibitem{egorov23} Egorov, O.~V., et al.\ 2023, ApJL, 944, L16 (2023ApJ...944L..16E).
+\bibitem{savage96} Savage, B.~D., \& Sembach, K.~R. 1996, ARA\&A, 34, 279 (1996ARA\&A..34..279S).
+\bibitem{esteban98} Esteban, C., et al.\ 1998, MNRAS, 295, 401 (1998MNRAS.295..401E).
+\bibitem{everett10} Everett, J.~E., \& Churchwell, E. 2010, ApJ, 713, 592 (2010ApJ...713..592E).
+\bibitem{ferland13} Ferland, G.~J., et al.\ 2013, RMxAA, 49, 1 (2013RMxAA..49....1F).
+\bibitem{harper71} Harper, D.~A., \& Low, F.~J. 1971, ApJL, 165, L9 (1971ApJ...165L...9H).
+\bibitem{howk99} Howk, J.~C., \& Savage, B.~D. 1999, ApJ, 517, 746 (1999ApJ...517..746H).
+\bibitem{inoue01} Inoue, A.~K. 2001, AJ, 122, 1788 (2001AJ....122.1788I).
+\bibitem{inoue02} Inoue, A.~K. 2002, ApJ, 570, 688 (2002ApJ...570..688I).
+\bibitem{ishiki18} Ishiki, S., Okamoto, T., \& Inoue, A.~K. 2018, MNRAS, 474, 1935 (2018MNRAS.474.1935I).
+\bibitem{lagache99} Lagache, G., et al.\ 1999, A\&A, 344, 322 (1999A\&A...344..322L).
+\bibitem{lagache00} Lagache, G., et al.\ 2000, A\&A, 354, 247 (2000A\&A...354..247L).
+\bibitem{laursen09} Laursen, P., Sommer-Larsen, J., \& Andersen, A.~C. 2009, ApJ, 704, 1640 (2009ApJ...704.1640L).
+\bibitem{mesa09} Mesa-Delgado, A., et al.\ 2009, MNRAS, 395, 855 (2009MNRAS.395..855M).
+\bibitem{paladini12} Paladini, R., et al.\ 2012, ApJ, 760, 149 (2012ApJ...760..149P).
+\bibitem{planck11} Planck Collaboration 2011, A\&A, 536, A24 (2011A\&A...536A..24P).
+\bibitem{povich07} Povich, M.~S., et al.\ 2007, ApJ, 660, 346 (2007ApJ...660..346P).
+\bibitem{relano16} Rela\~no, M., et al.\ 2016, A\&A, 595, A43 (2016A\&A...595A..43R).
+\bibitem{rodriguez02} Rodr\'{\i}guez, M. 2002, A\&A, 389, 556 (2002A\&A...389..556R).
+\bibitem{rr05} Rodr\'{\i}guez, M., \& Rubin, R.~H. 2005, ApJ, 626, 900 (2005ApJ...626..900R).
+\bibitem{salgado12} Salgado, F., et al.\ 2012, ApJL, 749, L21 (2012ApJ...749L..21S).
+\bibitem{salgado16} Salgado, F., et al.\ 2016, ApJ, 830, 118 (2016ApJ...830..118S).
+\bibitem{smith99} Smith, C.~H., et al.\ 1999, MNRAS, 303, 367 (1999MNRAS.303..367S).
+
+\end{thebibliography}
+
+\end{document}

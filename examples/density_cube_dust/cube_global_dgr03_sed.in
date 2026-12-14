@@ -1,0 +1,53 @@
+&parameters
+ ! cube_global_dgr_sed.in with relative_DGR = 0.3: every cell, neutral or ionized, carries
+ ! 0.3 of the grain model's dust (PAHs included), the global counterpart of
+ ! f_ion_dust = 0.3 in cube_laursen09_sed.in.
+ par%no_photons    = 1048576        ! 2^20
+ par%iseed         = 1234
+
+ par%grid_type     = 'car'
+ par%density_file  = '../density_cube/clumpy.fits.gz'  ! 48^3 nH cube of examples/density_cube
+ par%xmax = 4.0
+ par%ymax = 4.0
+ par%zmax = 4.0
+ par%distance_unit = 'pc'
+
+ par%nnu_ion       = 32
+ par%tstar         = 4.0e4          ! blackbody source [K]
+ par%luminosity    = 3.177837e38    ! ionizing-band luminosity [erg/s]
+ par%abund_He      = 0.1
+ par%xHI_init      = 1.0e-3
+
+ par%gas_niter     = 150
+ par%conv_crit     = 'vol'
+ par%gas_tol       = 5.0e-3
+ par%gas_tol_te    = 1.0e-2
+ par%recombination_continuum = 'transported'
+
+ par%solve_te      = .true.
+ par%te_min        = 3.0e3
+ par%te_max        = 3.0e4
+ par%use_metals    = .true.
+ par%metal_ne      = .true.
+ par%metal_heat    = .true.
+ par%atomic_dir    = '../../data/atomic'
+ par%abund_C       = 2.2e-4
+ par%abund_N       = 4.0e-5
+ par%abund_O       = 3.3e-4
+ par%abund_Ne      = 5.0e-5
+ par%abund_S       = 9.0e-6
+
+ par%dust_density_law = 'global_dgr'     ! n_dust = n_H relative_DGR in every cell
+ par%relative_DGR  = 0.3            ! 0.3 of the grain model's dust-to-gas ratio in every cell
+ par%ion_add_dust  = .true.         ! dust absorption and grain heating
+ par%ion_dust_scatter = .true.
+ par%dust_sed      = .true.         ! SEDust stochastic emission of each cell
+ par%dust_emis_bands = 3.3, 7.7, 11.3, 8.0, 24.0, 70.0, 100.0, 160.0  ! band emissivities [um] -> <base>_dustemis.h5
+
+ par%emis_output     = .true.       ! <base>_emis.h5 (line emissivities)
+ par%source_geometry = 'point'
+ par%file_format     = 'hdf5'
+ par%out_file        = 'cube_global_dgr03_sed.h5'
+ par%launch_sequence = 'sobol'
+ par%qmc_seed      = 12345
+/

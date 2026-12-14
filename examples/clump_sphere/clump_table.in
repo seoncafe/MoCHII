@@ -2,9 +2,13 @@
  ! The population written by clump_sphere.in (clump_sphere_clumps.h5,
  ! save_clump_info) read back as a clump table: the same centers, radii and
  ! densities, now with the Laursen et al. (2009) dust law that follows the
- ! ionization state of each clump as it converges ('laursen09_live'):
- ! n_dust = (Z_global/Z_ref) n_H (x_HI + f_ion_dust x_HII) relative_DGR, so dust is
- ! destroyed (f_ion_dust = 0.01) in the photoionized clumps.  Run
+ ! ionization state of each clump as it converges ('laursen09_live'): relative
+ ! to neutral gas, the non-PAH grains are x_HI + f_ion_dust x_HII and the PAHs
+ ! x_HI + f_ion_dust f_ion_pah x_HII (f_ion_pah = 0 by default), times
+ ! (Z_global/Z_ref) relative_DGR: in the photoionized clumps 0.3 of the dust
+ ! survives (docs/dust_in_ionized_gas reviews the value; Laursen et al. used
+ ! 0.01) and no PAHs.  The dust emits at its equilibrium temperature;
+ ! clump_table_sed.in is the same run with the stochastic emission.  Run
  ! clump_sphere.in first.  The generation keys (clump_radius,
  ! clump_N_clumps, clump_nH, clump_seed, the profiles, cone_opening) are
  ! refused together with clump_input_file.
@@ -43,7 +47,7 @@
  par%abund_S       = 9.0e-6
 
  par%dust_density_law = 'laursen09_live' ! refreshed every iteration from x_HI, x_HII
- par%f_ion_dust    = 0.01           ! dust survival in ionized gas (Laursen et al. 2009)
+ par%f_ion_dust    = 0.3            ! dust survival in ionized gas (the default)
  par%relative_DGR  = 1.0
  par%ion_add_dust  = .true.         ! dust absorption and grain heating
  par%ion_dust_scatter = .true.

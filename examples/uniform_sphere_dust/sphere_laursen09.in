@@ -1,0 +1,51 @@
+&parameters
+ ! sphere_global_dgr.in with the ionization-dependent dust law
+ ! 'laursen09_live': relative to neutral gas of the same n_H, the non-PAH
+ ! grains are x_HI + f_ion_dust x_HII and the PAHs x_HI + f_ion_dust f_ion_pah
+ ! x_HII (f_ion_dust = 0.3, f_ion_pah = 0: no PAHs in ionized gas), times
+ ! (Z_global/Z_ref) relative_DGR; equilibrium dust emission.
+ par%no_photons    = 1048576        ! 2^20
+ par%iseed         = 1234
+
+ par%grid_type     = 'amr'
+ par%amr_file      = 'amr_sphere_L5_nH100.fits'  ! uniform nH = 100 cm^-3 sphere, R = 4 pc, 32^3 leaves (paper Figs. 12, 13)
+ par%distance_unit = 'pc'
+
+ par%nnu_ion       = 32
+ par%tstar         = 4.0e4          ! blackbody source [K]
+ par%luminosity    = 3.177837e38    ! ionizing-band luminosity [erg/s]
+ par%abund_He      = 0.1
+ par%xHI_init      = 1.0e-3
+
+ par%gas_niter     = 150
+ par%conv_crit     = 'vol'
+ par%gas_tol       = 5.0e-3
+ par%gas_tol_te    = 1.0e-2
+ par%recombination_continuum = 'transported'
+
+ par%solve_te      = .true.
+ par%te_min        = 3.0e3
+ par%te_max        = 3.0e4
+ par%use_metals    = .true.
+ par%metal_ne      = .true.
+ par%metal_heat    = .true.
+ par%atomic_dir    = '../../data/atomic'
+ par%abund_C       = 2.2e-4
+ par%abund_N       = 4.0e-5
+ par%abund_O       = 3.3e-4
+ par%abund_Ne      = 5.0e-5
+ par%abund_S       = 9.0e-6
+
+ par%dust_density_law = 'laursen09_live' ! refreshed every iteration from x_HI, x_HII
+ par%f_ion_dust    = 0.3            ! dust survival in ionized gas (the default)
+ par%relative_DGR  = 1.0
+ par%ion_add_dust  = .true.         ! dust absorption and grain heating
+ par%ion_dust_scatter = .true.
+
+ par%emis_output     = .true.       ! <base>_emis.h5 (line emissivities)
+ par%source_geometry = 'point'
+ par%file_format     = 'hdf5'
+ par%out_file        = 'sphere_laursen09.h5'
+ par%launch_sequence = 'sobol'
+ par%qmc_seed      = 12345
+/

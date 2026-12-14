@@ -1,0 +1,53 @@
+&parameters
+ ! The uniform sphere of the paper's Figures 12 and 13 (n_H = 100 cm^-3 out to
+ ! 4 pc, vacuum beyond; amr_sphere_L5_nH100.fits, copied from
+ ! MoCHII_v1.00/tests/d_dusty) with H, He, C, N, O, Ne, S, solve_te and
+ ! astrodust grains: dust_density_law = 'global_dgr', every cell with the
+ ! grain model's own dust and PAHs whatever its ionization; equilibrium dust
+ ! emission.
+ ! The six inputs of this directory differ only in the dust law,
+ ! relative_DGR and the dust emission (sphere_dust_results.html compares them).
+ par%no_photons    = 1048576        ! 2^20
+ par%iseed         = 1234
+
+ par%grid_type     = 'amr'
+ par%amr_file      = 'amr_sphere_L5_nH100.fits'  ! uniform nH = 100 cm^-3 sphere, R = 4 pc, 32^3 leaves (paper Figs. 12, 13)
+ par%distance_unit = 'pc'
+
+ par%nnu_ion       = 32
+ par%tstar         = 4.0e4          ! blackbody source [K]
+ par%luminosity    = 3.177837e38    ! ionizing-band luminosity [erg/s]
+ par%abund_He      = 0.1
+ par%xHI_init      = 1.0e-3
+
+ par%gas_niter     = 150
+ par%conv_crit     = 'vol'
+ par%gas_tol       = 5.0e-3
+ par%gas_tol_te    = 1.0e-2
+ par%recombination_continuum = 'transported'
+
+ par%solve_te      = .true.
+ par%te_min        = 3.0e3
+ par%te_max        = 3.0e4
+ par%use_metals    = .true.
+ par%metal_ne      = .true.
+ par%metal_heat    = .true.
+ par%atomic_dir    = '../../data/atomic'
+ par%abund_C       = 2.2e-4
+ par%abund_N       = 4.0e-5
+ par%abund_O       = 3.3e-4
+ par%abund_Ne      = 5.0e-5
+ par%abund_S       = 9.0e-6
+
+ par%dust_density_law = 'global_dgr'     ! n_dust = n_H relative_DGR in every cell
+ par%relative_DGR  = 1.0
+ par%ion_add_dust  = .true.         ! dust absorption and grain heating
+ par%ion_dust_scatter = .true.
+
+ par%emis_output     = .true.       ! <base>_emis.h5 (line emissivities)
+ par%source_geometry = 'point'
+ par%file_format     = 'hdf5'
+ par%out_file        = 'sphere_global_dgr.h5'
+ par%launch_sequence = 'sobol'
+ par%qmc_seed      = 12345
+/

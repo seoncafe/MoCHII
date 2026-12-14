@@ -30,7 +30,7 @@ module sedust_mod
 !
 ! Each leaf's spectrum is solved once and reused.  The spectrum shape is a
 ! function of the leaf's ionizing-band tally jt_ion_sum, its volume, the grain
-! model and (par%sed_pah_live) its x_HI/x_HII; it does not depend on
+! model and (laursen09 laws) its PAH share; it does not depend on
 ! Heat_dust, which only scales it afterwards.  After the final ionizing pass
 ! and the final gas solve none of these changes, so the infrared transport
 ! passes (dust_emis_transport_mod, at most max(par%dust_niter, 1)) and the
@@ -52,6 +52,7 @@ module sedust_mod
   !--- refer to the SAME grains.  gas_opacity_setup builds it first when the
   !--- ionizing band carries dust, so build_grain_model here is a no-op reuse.
   use grain_model_mod, only : dmodel, build_grain_model
+  use physics_amr_mod, only : dust_law_is_laursen
   implicit none
   private
 
@@ -62,8 +63,8 @@ module sedust_mod
 
   integer                    :: nl_sed = 0
   real(kind=wp), allocatable :: lam_sed(:)
-  !--- index of the model's 'PAH' output channel (0 = none; the
-  !--- par%sed_pah_live weighting needs it).
+  !--- index of the model's 'PAH' output channel (0 = a model without PAHs),
+  !--- which a leaf weights by its own PAH share.
   integer                    :: ipah_chan = 0
   !--- scratch of one leaf's solve, allocated once: the band-bin wavelengths
   !--- and J_lambda, the same field mapped onto the SEDust grid, the emitted
@@ -111,27 +112,16 @@ contains
     end do
     dlam1 = lam_sed(2) - lam_sed(1)
 
-    !--- locate the 'PAH' output channel for par%sed_pah_live.
-    ipah_chan = 0
-    if (par%sed_pah_live) then
-       block
-         integer :: ic
-         do ic = 1, dmodel%n_channel
-            if (trim(dmodel%channel_name(ic)) == 'PAH') ipah_chan = ic
-         end do
-         if (ipah_chan == 0 .and. mpar%p_rank == 0) write(*,'(a)') &
-            ' SEDU: WARNING: sed_pah_live needs a model with a ''PAH'' '// &
-            'channel (astrodust); weighting disabled.'
-       end block
-    end if
+    !--- the model's 'PAH' output channel (SEDust pah_channel).
+    ipah_chan = dmodel%pah_channel
 
     if (mpar%p_rank == 0) then
        write(*,'(a)')    ' SEDU: SEDust dust-emission model ready'
        write(*,'(2a)')   ' SEDU: model  = ', trim(dmodel%name)
        write(*,'(a,i6,a,2es11.3)') ' SEDU: grid   = ', nl_sed, &
           ' points, lambda range [um] = ', lam_sed(1), lam_sed(nl_sed)
-       if (ipah_chan > 0) write(*,'(a,i2,a)') &
-          ' SEDU: live PAH weighting on channel', ipah_chan, ' (''PAH'')'
+       if (ipah_chan > 0 .and. dust_law_is_laursen) write(*,'(a,i2,a)') &
+          ' SEDU: leaf PAH weighting on channel', ipah_chan, ' (''PAH'')'
     end if
   end subroutine sedust_setup
 
@@ -255,14 +245,14 @@ contains
   ! The SEDust solve of one leaf's spectrum (see sedust_leaf_spectrum).
   !=========================================================================
   subroutine solve_leaf_spectrum(il, pdf, esum)
-    use cellinfo_mod,  only : leaf_volume
-    use jtally_mod,    only : jt_ion_sum
-    use ion_band_mod,  only : ion_dnu, nnu_band
-    use gas_state_mod, only : gas_xHI, gas_xHII
+    use cellinfo_mod,    only : leaf_volume
+    use jtally_mod,      only : jt_ion_sum
+    use ion_band_mod,    only : ion_dnu, nnu_band
+    use physics_amr_mod, only : dust_leaf_grain_mix
     implicit none
     integer,       intent(in)  :: il
     real(kind=wp), intent(out) :: pdf(:), esum
-    real(kind=wp) :: extra, xh, xhp, wd, wpah
+    real(kind=wp) :: extra, s_np, s_pah
     integer :: b, k
 
     pdf  = 0.0_wp
@@ -293,20 +283,19 @@ contains
        Jsed(k) = interp_band(lam_b, Jlam_b, lam_sed(k))
     end do
     Jsed(1) = Jsed(1) + extra/(dlam1*1.0e-6_wp)
-    !--- SEDust emission shape, normalized to the absorbed power.
-    !--- With sed_pah_live the PAH channel is weighted by the leaf's
-    !--- PAH survival (xHI + f_ion_pah xHII), divided under
-    !--- laursen09_live by the dust survival already in rhokap.
-    if (ipah_chan > 0) then
+    !--- SEDust emission shape, normalized to the absorbed power.  Under the
+    !--- laursen09 laws the leaf's non-PAH and PAH grains enter in its own
+    !--- proportion (physics_amr_mod::dust_leaf_grain_mix):
+    !---   lamI = s_np lamI_np + s_pah lamI_PAH
+    !---        = s_np lamI + (s_pah - s_np) lamI_PAH,
+    !--- the overall scale dropping out with the normalization below; the
+    !--- other laws keep the model's mixture.
+    if (ipah_chan > 0 .and. dust_law_is_laursen) then
        if (.not. allocated(lamI_ch)) &
           allocate(lamI_ch(nl_sed, dmodel%n_channel))
        call dust_emission(dmodel, Jsed, lamI, lamI_ch)
-       xh   = gas_xHI(il);  xhp = gas_xHII(il)
-       wpah = xh + par%f_ion_pah*xhp
-       wd   = 1.0_wp
-       if (trim(par%dust_density_law) == 'laursen09_live') &
-          wd = max(xh + par%f_ion_dust*xhp, tinest)
-       lamI = lamI + (wpah/wd - 1.0_wp)*lamI_ch(:, ipah_chan)
+       call dust_leaf_grain_mix(il, s_np, s_pah)
+       lamI = s_np*lamI + (s_pah - s_np)*lamI_ch(:, ipah_chan)
     else
        call dust_emission(dmodel, Jsed, lamI)
     end if

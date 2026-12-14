@@ -13,7 +13,7 @@ module grid_mod_amr
   use physics_amr_mod
   use clump_mod, only : clump_search_build, clump_release, ray_sphere_isect
   use clump_population_mod, only : clump_population
-  use gas_state_mod, only : gas_state_setup, gas_xHI   ! MoCHII
+  use gas_state_mod, only : gas_state_setup, gas_xHI, gas_xHII   ! MoCHII
   implicit none
 
   public :: grid_create_amr, grid_destroy_amr
@@ -36,7 +36,7 @@ contains
   logical  :: have_Z, have_xHI, have_ndust
   integer  :: nleaf, il, ierr
   real(wp) :: boxlen, ox, oy, oz, cxb, cyb, czb, half
-  real(wp) :: Zuse, rho, taupole, tauhomo_real, vol, volsum, kapsum, opac_norm
+  real(wp) :: rho, taupole, tauhomo_real, vol, volsum, kapsum, opac_norm
   character(len=128) :: saved_distance_unit
   real(wp) :: saved_distance2cm
 
@@ -128,6 +128,14 @@ contains
   have_Z     = allocated(Zarr)
   have_xHI   = allocated(xHIarr)
   have_ndust = allocated(ndustarr)
+  !--- the laursen09 laws take par%Z_global alone: with a metallicity that
+  !--- varies from leaf to leaf, rhokap could not be split back into its
+  !--- PAH and non-PAH grains (physics_amr_mod), so such a file is refused.
+  if (have_Z .and. (trim(par%dust_density_law) == 'laursen09' .or. &
+                    trim(par%dust_density_law) == 'laursen09_live')) then
+     call abort_run('dust_density_law = '''//trim(par%dust_density_law)// &
+        ''' uses par%Z_global only; the input file has a metallicity column.')
+  end if
   !--- honor the namelist par%xy_periodic (the slab boundary condition); the
   !--- reflecting symmetries are not used by MoCHII grids and stay off.
   par%xyz_symmetry = .false.;  par%z_symmetry = .false.
@@ -234,20 +242,12 @@ contains
         case ('none')   ! MoCHII: gas-only run; no dust opacity
            rho = 0.0_wp
         case ('laursen09_live')
-           !--- MoCHII: dust tied to the COMPUTED
-           !--- ionization state; initial value from the initial state
-           !--- (gas_state_setup ran above), refreshed each iteration in
-           !--- gas_opacity_fill (with the PAH survival split there).
-           !--- Uses par%Z_global (no live Z column).
-           block
-             use gas_state_mod, only : gas_xHI, gas_xHII
-             real(wp) :: xh, xhp, fac
-             xh  = gas_xHI(il);  xhp = gas_xHII(il)
-             fac = (1.0_wp - par%f_pah)*(xh + par%f_ion_dust*xhp) &
-                   + par%f_pah*(xh + par%f_ion_pah*xhp)
-             rho = (par%Z_global/max(par%Z_ref,1.0e-30_wp))*nH(il)*fac &
-                   * par%cext_dust * par%relative_DGR * par%distance2cm
-           end block
+           !--- MoCHII: dust tied to the COMPUTED ionization state; initial
+           !--- value from the initial state (gas_state_setup ran above),
+           !--- refreshed each iteration in gas_opacity_fill.
+           rho = (par%Z_global/max(par%Z_ref,1.0e-30_wp))*nH(il) &
+                 * dust_survival(gas_xHI(il), gas_xHII(il)) &
+                 * par%cext_dust * par%relative_DGR * par%distance2cm
         case ('from_file')
            if (.not. have_ndust) then
               call abort_run( &
@@ -260,12 +260,8 @@ contains
                  'dust_density_law=''laursen09'' requires an xHI column '// &
                  '(T->xHI CIE is deferred with temperature).')
            end if
-           if (have_Z) then
-              Zuse = Zarr(il)
-           else
-              Zuse = par%Z_global
-           end if
-           rho = laursen09_ndust(nH(il), gas_xHI(il), Zuse, par%Z_ref, par%f_ion_dust) &
+           rho = (par%Z_global/max(par%Z_ref,1.0e-30_wp))*nH(il) &
+                 * dust_survival(gas_xHI(il), gas_xHII(il)) &
                  * par%cext_dust * par%relative_DGR * par%distance2cm
         case default   ! 'global_dgr'
            rho = nH(il) * par%cext_dust * par%relative_DGR * par%distance2cm

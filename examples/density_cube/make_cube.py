@@ -1,4 +1,4 @@
-"""Build a clumpy 3D hydrogen density cube for MoCHII.
+"""Build a smooth, centrally concentrated 3D hydrogen density cube for MoCHII.
 
 This writes a deterministic 48x48x48 float64 density field (clumpy.fits.gz) that
 MoCHII reads directly onto a 'car' Cartesian grid via par%density_file.  The

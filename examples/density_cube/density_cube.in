@@ -1,9 +1,9 @@
 &parameters
- ! 3D density cube (FITS) read directly onto the grid: a clumpy hydrogen
- ! density field is loaded from a file onto a 'car' Cartesian grid, one value
- ! per cell.  The grid dimensions come from the cube, so nx/ny/nz are not set
- ! here; only the box size and distance unit are given.  Build the cube first
- ! with make_cube.py (writes clumpy.fits).
+ ! 3D density cube (FITS) read directly onto the grid: a smooth, centrally
+ ! concentrated hydrogen density field is loaded from a file onto a 'car'
+ ! Cartesian grid, one value per cell.  The grid dimensions come from the
+ ! cube, so nx/ny/nz are not set here; only the box size and distance unit
+ ! are given.  Build the cube first with make_cube.py (writes clumpy.fits.gz).
  par%no_photons    = 1.5e6
  par%iseed         = 1234
 

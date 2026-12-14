@@ -75,9 +75,10 @@ module dust_emis_transport_mod
   !--- equilibrium modified-blackbody grid built here.
   real(kind=wp), allocatable :: lam_emis(:)
   !--- grain absorption cross section relative to the reference extinction,
-  !--- (1-albedo) C_ext(lambda)/C_ext(lambda_ref), on that grid.  Only the
-  !--- equilibrium spectrum needs it; SEDust carries its own optics.
-  real(kind=wp), allocatable :: sabs_emis(:)
+  !--- (1-albedo) C_ext(lambda)/C_ext(lambda_ref), on that grid, of the
+  !--- model's non-PAH (sabs_emis(:,1)) and PAH (sabs_emis(:,2)) grains.
+  !--- Only the equilibrium spectrum needs it; SEDust carries its own optics.
+  real(kind=wp), allocatable :: sabs_emis(:,:)
   integer :: nl_emis = 0
   logical :: from_sedust = .false.
   !--- leading grid nodes whose emission is set to zero because they lie in
@@ -105,11 +106,11 @@ contains
   !=========================================================================
   subroutine dust_emis_transport_setup()
     use octree_mod,      only : amr_grid
-    use gas_opacity_mod, only : ion_dust_sabs_at
+    use gas_opacity_mod, only : ion_dust_optics_at
     use dust_ir_band_mod,only : dust_ir_band_setup
     use sedust_mod,      only : sedust_setup, sedust_lambda_grid
     implicit none
-    real(kind=wp) :: E_floor, lam_floor, lam_start
+    real(kind=wp) :: E_floor, lam_floor, lam_start, sa(2), ss(2), gc(3)
     integer :: k, kpass
 
     from_sedust = par%dust_sed
@@ -129,11 +130,12 @@ contains
     else
        lam_start = max(LAM_BB_MIN, lam_floor)
        nl_emis   = NLAM_BB
-       allocate(lam_emis(nl_emis), sabs_emis(nl_emis))
+       allocate(lam_emis(nl_emis), sabs_emis(nl_emis, 2))
        do k = 1, nl_emis
           lam_emis(k) = lam_start*(LAM_BB_MAX/lam_start) &
                         **(real(k-1,wp)/real(nl_emis-1,wp))
-          sabs_emis(k) = ion_dust_sabs_at(hc_eVum/lam_emis(k))
+          call ion_dust_optics_at(hc_eVum/lam_emis(k), sa, ss, gc)
+          sabs_emis(k, :) = sa
        end do
     end if
 
@@ -436,22 +438,24 @@ contains
   ! Equilibrium modified blackbody of one leaf:
   !   L_lambda  proportional to  s_abs(lambda) B_lambda(T_dust),
   ! the same emission dust_temp_mod's dust_ir_write integrates, with s_abs
-  ! the grain absorption the transport itself uses.
+  ! the grain absorption the transport itself uses for the grains of leaf il.
   !=========================================================================
   subroutine equilibrium_leaf_spectrum(il, pdf, esum)
-    use dust_temp_mod, only : t_dust
+    use dust_temp_mod,   only : t_dust
+    use physics_amr_mod, only : dust_leaf_grain_mix
     implicit none
     integer,       intent(in)  :: il
     real(kind=wp), intent(out) :: pdf(:), esum
-    real(kind=wp) :: T
+    real(kind=wp) :: T, a, b
     integer :: k
 
     pdf = 0.0_wp;  esum = 0.0_wp
     if (.not. allocated(t_dust)) return
     T = t_dust(il)
     if (.not. (T > 0.0_wp)) return
+    call dust_leaf_grain_mix(il, a, b)
     do k = 1, nl_emis
-       pdf(k) = sabs_emis(k)*planck_lambda(lam_emis(k), T)
+       pdf(k) = (a*sabs_emis(k, 1) + b*sabs_emis(k, 2))*planck_lambda(lam_emis(k), T)
     end do
     esum = trapezoid(lam_emis, pdf)
   end subroutine equilibrium_leaf_spectrum
