@@ -8,19 +8,22 @@ module ion_packet_mod
 ! the HG asymmetry) is evaluated at photon%energy_eV, the energy the source or
 ! diffuse sampler actually drew.  ion_packet_opacity then combines that cache
 ! with the leaf state, so the extinction a packet sees is the physical
-! sigma(E) n, not a bin representative.
+! sigma(E) n, not a bin representative.  The dust optics are cached for the
+! model's non-PAH and PAH grains apart; ion_packet_dust_optics mixes them in
+! the proportion of leaf il (physics_amr_mod::dust_leaf_grain_mix), so the
+! absorption, the albedo and the asymmetry follow the leaf's grains.
 !---------------------------------------------------------------------------
   use define
   implicit none
   private
 
-  public :: build_ion_packet_physics, ion_packet_opacity
+  public :: build_ion_packet_physics, ion_packet_opacity, ion_packet_dust_optics
 
 contains
 
   subroutine build_ion_packet_physics(photon)
     use photo_xsec,     only : sigma_HI, sigma_HeI, sigma_HeII
-    use gas_opacity_mod,only : ion_dust_sabs_at, ion_dust_ssca_at, ion_dust_g_at
+    use gas_opacity_mod,only : ion_dust_optics_at
     implicit none
     type(photon_type), intent(inout) :: photon
     real(kind=wp) :: energy
@@ -48,11 +51,40 @@ contains
        !--- Dust cross sections are evaluated at each packet's exact energy,
        !--- from the same retained extinction table the band-edge diagnostics
        !--- are tabulated from (gas_opacity_mod).
-       photon%ionphys%dust_abs = ion_dust_sabs_at(energy)
-       photon%ionphys%dust_sca = ion_dust_ssca_at(energy)
-       photon%ionphys%dust_g = ion_dust_g_at(energy)
+       call ion_dust_optics_at(energy, photon%ionphys%dust_abs, &
+            photon%ionphys%dust_sca, photon%ionphys%dust_g)
     end if
   end subroutine build_ion_packet_physics
+
+  subroutine ion_packet_dust_optics(photon, il, sabs, ssca, g)
+    !--- Dust absorption and scattering of this packet in leaf il relative to
+    !--- the reference extinction (times rhokap: per code length), and the
+    !--- HG asymmetry of what scatters there:
+    !---   sabs = a s_abs,np + b s_abs,pah,   ssca = a s_sca,np + b s_sca,pah,
+    !---   g    = (a s_sca,np g_np + b s_sca,pah g_pah) / ssca,
+    !--- with a, b the leaf's non-PAH and PAH grains relative to the model's
+    !--- (a = b = 1: the model's own mixture, whose g is the table's).
+    use physics_amr_mod, only : dust_leaf_grain_mix
+    implicit none
+    type(photon_type),       intent(in)  :: photon
+    integer,                 intent(in)  :: il
+    real(kind=wp),           intent(out) :: sabs
+    real(kind=wp), optional, intent(out) :: ssca, g
+    real(kind=wp) :: a, b, s
+
+    call dust_leaf_grain_mix(il, a, b)
+    sabs = a*photon%ionphys%dust_abs(1) + b*photon%ionphys%dust_abs(2)
+    s    = a*photon%ionphys%dust_sca(1) + b*photon%ionphys%dust_sca(2)
+    if (present(ssca)) ssca = s
+    if (present(g)) then
+       if (a == b .or. s <= 0.0_wp) then
+          g = photon%ionphys%dust_g(1)
+       else
+          g = (a*photon%ionphys%dust_sca(1)*photon%ionphys%dust_g(2) &
+             + b*photon%ionphys%dust_sca(2)*photon%ionphys%dust_g(3))/s
+       end if
+    end if
+  end subroutine ion_packet_dust_optics
 
   real(kind=wp) function ion_packet_opacity(photon, il) result(kap)
     !--- Absorption coefficient per CODE LENGTH seen by this packet in leaf il:
@@ -66,7 +98,7 @@ contains
     implicit none
     type(photon_type), intent(in) :: photon
     integer,           intent(in) :: il
-    real(kind=wp) :: metal
+    real(kind=wp) :: metal, sabs, ssca
 
     metal = 0.0_wp
     if (par%use_metals .and. par%ion_metal_abs) then
@@ -82,9 +114,9 @@ contains
        + gas_xHeII(il)*photon%ionphys%sigma_HeII) + metal) &
        * par%distance2cm
     if (par%ion_add_dust) then
-       kap = kap + amr_grid%rhokap(il)*photon%ionphys%dust_abs
-       if (par%ion_dust_scatter) &
-          kap = kap + amr_grid%rhokap(il)*photon%ionphys%dust_sca
+       call ion_packet_dust_optics(photon, il, sabs, ssca)
+       kap = kap + amr_grid%rhokap(il)*sabs
+       if (par%ion_dust_scatter) kap = kap + amr_grid%rhokap(il)*ssca
     end if
   end function ion_packet_opacity
 

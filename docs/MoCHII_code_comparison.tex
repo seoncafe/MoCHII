@@ -1811,9 +1811,10 @@ detailed-balance charge distribution with photodetachment, the
 photoelectric heating in the band field the transport has in each leaf, and
 the cooling by captured electrons and ions (\code{src/grain\_photoelectric\_mod.f90});
 and it adds the Hollenbach \& McKee (1979) exchange of neutral H and He with
-the grains (\code{src/gas\_grain\_collision\_mod.f90}).  PAH grains count in
-the heating with the weight $x_{\rm HI} + f_{\rm ion,PAH}\,x_{\rm HII}$,
-$f_{\rm ion,PAH} = 0$ by default (destroyed inside the ionized gas).  What
+the grains (\code{src/gas\_grain\_collision\_mod.f90}).  Under the laursen09
+dust laws PAH grains count in the heating with the weight $x_{\rm HI} +
+f_{\rm ion,dust}f_{\rm ion,PAH}\,x_{\rm HII}$, $f_{\rm ion,PAH} = 0$ by
+default (destroyed inside the ionized gas).  What
 MAPPINGS still has beyond that is depletion bookkeeping and grain
 destruction, which \MoCHII{} does not carry.  \MoCHII{} also has no
 grain-assisted recombination in its ionization balance (whether MAPPINGS

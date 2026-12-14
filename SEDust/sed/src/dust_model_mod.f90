@@ -22,6 +22,7 @@ module dust_model_mod
    !   kappB    [..]      Planck-integral table used by calc_P/calc_Teq (NT, NA)
    !   H        [erg]     grain enthalpy (NT, NA)
    !   kappCMB  [..]      CMB-pumped term for calc_P (NA)
+   !   pah_share [-]      fraction of dn that is PAH (NA); unallocated = 0
    !
    ! Types plus trivial (de)allocation helpers.
    use constants, only: wp
@@ -61,6 +62,14 @@ module dust_model_mod
       real(wp), allocatable :: kappB(:,:), log_kappB(:,:)   ! (NT, NA)
       real(wp), allocatable :: H(:,:),     log_H(:,:)       ! (NT, NA)
       real(wp), allocatable :: kappCMB(:)           ! (NA)
+      ! Fraction of dn(a) that is PAH, size by size: 1 for a population that
+      ! is all PAH (astrodust, Zubko); for the DL07 carbonaceous grains the
+      ! share of the two log-normal terms of DL07 eq. 11, the PAH and graphite
+      ! parts sharing one cross section and one enthalpy.  Unallocated means
+      ! no PAH.  dust_emission
+      ! puts this part of the emission in the model's pah_channel; an RT
+      ! host weights it separately where PAHs survive differently.
+      real(wp), allocatable :: pah_share(:)         ! (NA)
    end type grain_pop_t
 
    ! A full dust model = shared grids + a set of populations grouped into
@@ -75,6 +84,9 @@ module dust_model_mod
       type(grain_pop_t), allocatable :: pops(:)
       integer               :: n_channel = 0
       character(len=CHANNEL_NAME_LEN), allocatable :: channel_name(:)   ! (n_channel)
+      ! The 'PAH' channel, which receives the pah_share part of every
+      ! population's emission; 0 for a model without PAHs.
+      integer               :: pah_channel = 0
       logical               :: use_induced_emission = .false.
       ! Does every population that scatters also carry a scattering asymmetry
       ! <cos theta>?  .true. for every model whose optics come from a Mie or
@@ -140,7 +152,7 @@ contains
       if (allocated(m%kext_Cabs))    deallocate(m%kext_Cabs)
       if (allocated(m%kext_Csca))    deallocate(m%kext_Csca)
       if (allocated(m%kext_gbar))    deallocate(m%kext_gbar)
-      m%NA = 0; m%NLAM = 0; m%NT = 0; m%n_channel = 0
+      m%NA = 0; m%NLAM = 0; m%NT = 0; m%n_channel = 0; m%pah_channel = 0
       m%kext_n = 0; m%kext_path = ''
    end subroutine free_dust_model
 
@@ -156,6 +168,7 @@ contains
       if (allocated(p%H))         deallocate(p%H)
       if (allocated(p%log_H))     deallocate(p%log_H)
       if (allocated(p%kappCMB))   deallocate(p%kappCMB)
+      if (allocated(p%pah_share)) deallocate(p%pah_share)
    end subroutine free_pop
 
 end module dust_model_mod

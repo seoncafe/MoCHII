@@ -2965,8 +2965,11 @@ rates of a leaf depend on the field only and are computed once).  The
 Bakes \& Tielens (1994) fits these replaced on 2026-10-11 needed two guards
 (an $x_{\rm HI}$ weight and evaluation at $\min(T, 10^4\,{\rm K})$) against
 a 12--35~kK runaway; the WD01 terms are evaluated from the charge
-balance at the actual $T$, and only the PAH grains carry a weight, their
-survival $x_{\rm HI} + f_{\rm ion,pah}\,x_{\rm HII}$.
+balance at the actual $T$.  Under the laursen09 laws the grains of a leaf
+carry their ionized-gas survival: $x_{\rm HI} + f_{\rm ion,dust}\,x_{\rm HII}$
+for the non-PAH grains and $x_{\rm HI} + f_{\rm ion,dust}f_{\rm ion,pah}\,x_{\rm
+HII}$ for the PAHs (\S\ref{sec:dust}); the other laws keep the model's
+mixture.
 
 Under \code{par\%use\_sec\_ion} a
 photoelectron of kinetic energy $E_0 = h\nu - E_{{\rm th},s}$ from
@@ -4575,13 +4578,31 @@ The three parts of the dust coupling, now complete:
   compares it with the absorbed power of the path estimators.
 \item \textbf{Live ionization-dependent dust with a PAH split.}
   \code{dust\_density\_law='laursen09\_live'} recomputes the dust density from
-  the \emph{computed} $\xHI$ every iteration,
-  $n_{\rm d} \propto (Z/Z_{\rm ref})\,n_{\rm H}\big[(1{-}f_{\rm PAH})
-  (\xHI + f_{\rm ion}x_{\rm HII}) + f_{\rm PAH}(\xHI +
-  f_{\rm ion,PAH}\,x_{\rm HII})\big]$, the PAH share carrying its own
-  ionized-gas survival ($f_{\rm ion,PAH} = 0$ default: PAHs destroyed
-  in ionized gas) --- the generalization including its
-  PAH-specific option.
+  the \emph{computed} $\xHI$ every iteration (\code{'laursen09'} once, from
+  the \code{xHI} column of the leaf file),
+  $n_{\rm d} \propto (Z_{\rm global}/Z_{\rm ref})\,n_{\rm H}\,W$,
+  $W = (1{-}p_0)\,w_{\rm np} + p_0\,w_{\rm PAH}$,
+  $w_{\rm np} = \xHI + f_{\rm ion,dust}x_{\rm HII}$,
+  $w_{\rm PAH} = \xHI + f_{\rm ion,dust}f_{\rm ion,pah}\,x_{\rm HII}$, with
+  $p_0$ the PAH share of the model's $C_{\rm ext}(\lambda_{\rm ref})$
+  (computed from the model; 0 with \code{ion\_dust\_kext}): $f_{\rm
+  ion,dust}$ (default 0.3) of the dust survives in ionized gas and $f_{\rm
+  ion,pah}$ (default 0: PAHs destroyed in ionized gas) of that dust's PAHs.
+  Which grains are PAH is the model's: the PAH populations of astrodust and
+  Zubko, and the two log-normal terms of the DL07 carbonaceous size
+  distribution (Draine \& Li 2007 eq.~11).  The grains are not stored per
+  leaf; they follow from $\rho\kappa$ (\code{physics\_amr\_mod}): with
+  $x_{\rm HII} = 1 - \xHI$, $W = C + (1 - C)\,\xHI$,
+  $C = f_{\rm ion,dust}[(1 - p_0) + p_0 f_{\rm ion,pah}]$, so $\xHI$ and
+  then $a = w_{\rm np}/W$, $b = w_{\rm PAH}/W$ ($(1 - p_0)a + p_0 b = 1$)
+  follow from $W$, the leaf's $\rho\kappa$ divided by its neutral-gas value.
+  The absorption and scattering of a leaf are $a\,s_{\rm np} + b\,s_{\rm
+  PAH}$, its $g$ the scattering-weighted mean of the two, and the same $a$,
+  $b$ weight the grain heating, the photoelectric heating, the gas-grain
+  exchange and the SEDust emission; the other laws have $a = b = 1$.  Both
+  laws scale by $Z_{\rm global}$ alone and refuse an input with a
+  metallicity column, because $\rho\kappa$ could not then be divided into
+  its grains.
 \item \textbf{Grain heating and the equilibrium temperature.}
   \code{Heat\_dust(leaf)} $= (\rho\kappa/d_{\rm cm})\,V^{-1}\sum_{\rm seg}
   w\,L_{\rm pkt}\,\ell_{\rm eff}\,s_{\rm abs}(E)$ [erg\,s$^{-1}$\,cm$^{-3}$],
@@ -4767,18 +4788,19 @@ exact by construction:
   3.3/6.2/7.7/8.6/11.3/12.7/17~$\mu$m over a warm 20--60~$\mu$m
   plateau with the FIR falloff --- the canonical stochastically
   heated spectrum for a hot compact field.
-\item \textbf{Live PAH share} (\code{par\%sed\_pah\_live}):
-  \code{dust\_emission}'s channel output (astrodust: 'AD' + 'PAH')
-  lets each leaf's spectrum be assembled with the PAH channel weighted
-  by the leaf's PAH survival $(x_{\rm HI} + f_{\rm ion,pah}
-  x_{\rm HII})$, divided under \code{laursen09\_live} by the dust
-  survival already carried by \code{rhokap}; the
-  ${\rm Heat\_dust}\cdot V$ normalization keeps energy closure (the
-  PAH energy shifts to the large grains).  Smoke: the PAH bands drop
-  to 0.26 (7.7~$\mu$m) and 0.15 (11.3~$\mu$m) of the
-  PAH-everywhere reference, the FIR rises by 1.06--1.36$\times$, and
-  the 8-$\mu$m map turns from centrally peaked into a \emph{ring} at
-  the ionization front --- the classic Spitzer/JWST bubble morphology.
+\item \textbf{PAH share of the emission} (laursen09 laws):
+  \code{dust\_emission} returns a PAH channel (astrodust 'AD' + 'PAH';
+  DL07 'SIL' + 'PAH' + 'GRA'; Zubko 'PAH' + 'GRA' + 'SIL').  A grain of a
+  population with a size-dependent PAH share $s(a)$ (DL07: the
+  log-normal part of the carbonaceous $dn/da$, Draine \& Li 2007
+  eq.~11) is solved once and its emission is divided between the PAH
+  channel ($s$) and its own channel ($1-s$).  Each leaf's spectrum is
+  $a\,I_{\rm np} + b\,I_{\rm PAH}$ with $a$, $b$ the leaf's non-PAH and
+  PAH weights relative to the reference extinction (live
+  ionization-dependent dust above), so the PAH bands follow the PAH
+  survival in ionized gas; under the other laws the model's own mixture
+  is emitted.  The ${\rm Heat\_dust}\cdot V$ normalization keeps energy
+  closure.
 \end{itemize}
 
 \subsection{Transport of the reradiated infrared}
@@ -4804,8 +4826,8 @@ and reemission refer to one population.
   leaves.  The SEDust spectrum of a leaf is solved once, kept by the rank
   that owns the leaf, and reused by the later passes and by the written
   SED: none of its inputs (the band tally, the leaf volume, the grain
-  model, and with \code{par\%sed\_pah\_live} the PAH weight from
-  $x_{\rm HI}$ and $x_{\rm HII}$) changes after the final ionizing-band
+  model, and under the laursen09 laws the PAH weight from
+  \code{rhokap}) changes after the final ionizing-band
   transport and the final gas solve, which is where the reuse starts, and
   ${\rm Heat\_dust}$ only scales it.  Each rank then holds at most
   $\lceil n_{\rm leaf}/n_{\rm rank}\rceil$ spectra; no array of size
@@ -5065,10 +5087,12 @@ input that sets either without what it needs is refused):
   WD01's carbonaceous parameters ($W = 4.4$~eV), silicates the silicate ones
   ($W = 8$~eV); \emph{astrodust is given the silicate photoemission
   parameters} --- no yield has been measured or calculated for that
-  composite, an assumption stated at the code.  The PAH bins are weighted
-  in every leaf by their survival $x_{\rm HI} + f_{\rm ion,pah}\,x_{\rm
-  HII}$ ($f_{\rm ion,pah} = 0$ by default: PAHs are destroyed in ionized
-  gas; author's decision, 2026-10-11).  The field is the band tally
+  composite, an assumption stated at the code.  A bin carries the PAH
+  share $s$ of its grains (DL07: the log-normal part of the carbonaceous
+  size distribution); under the laursen09 laws its density in a leaf is
+  $(1-s)\,a + s\,b$ times the model's, $a$ and $b$ the non-PAH and PAH
+  weights of the leaf ($f_{\rm ion,pah} = 0$ by default: PAHs are
+  destroyed in ionized gas), and under the other laws the model's own.  The field is the band tally
   $J_\nu$ of the leaf over [\code{efuv\_min}, \code{eion\_max}] (stellar,
   diffuse and dust-scattered packets), constant in $\nu$ inside a band bin,
   with the yield resolved on sub-steps of at most 0.2~eV or 2\%; photons
@@ -6231,7 +6255,8 @@ lines (that run's metastable column is optically thick, $\tau_0 \sim
   first-order estimates --- H$_2$/CO chemistry, grain-assisted
   recombination and line-transfer cooling remain out of scope.  The grain
   photoelectric heating of ionized gas depends on whether PAHs survive
-  there (\code{f\_ion\_pah}, default 0), which the input decides.
+  there (\code{f\_ion\_pah}, default 0, under the laursen09 laws), which
+  the input decides.
 \item The cell-max convergence test stalls at the front-cell Monte
   Carlo noise floor (and at clump-surface jitter in turbulent media);
   the volume-integrated criterion (\code{conv\_crit = 'vol'}) resolves

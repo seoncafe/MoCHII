@@ -10,10 +10,13 @@ module grain_dist_mod
    ! using the project working precision `wp`.
    !
    !   grain_dist_dl07(index, dtype, a_um) -> dn/da per H  [cm^-1]
-   !     dtype = 'sil' (silicate), 'gra' (graphite), 'pah' (PAH);
+   !     dtype = 'sil' (silicate), 'gra' (graphite), 'pah' (PAH), 'vsg';
    !             matched case-insensitively on the first 3 characters.
    !     Full carbonaceous dn/da = 'gra' + 'pah' (the xi_gra split below
    !     partitions the carbonaceous distribution into the two).
+   !     'vsg' is the part of that full carbonaceous dn/da that the two
+   !     log-normal terms of DL07 eq. 11 (the b_C very small grains) carry,
+   !     the rest being the WD01 eq. 4 continuous term.
    !
    !   index -> (R_V, 10^5 b_C, case):
    !     1-7   : R_V=3.1, b_C=0..6   (case A)   [7 = MW3.1 q_PAH=4.58%]
@@ -143,7 +146,7 @@ contains
          end if
          if (a > ats) dnda = dnda * exp(((ats-a)/acs)**3)
 
-      else if (dt3 == 'gra' .or. dt3 == 'pah') then
+      else if (dt3 == 'gra' .or. dt3 == 'pah' .or. dt3 == 'vsg') then
          dnda = (cg/a) * (a/atg)**alphag
          if (betag >= 0.0_wp) then
             dnda = dnda * (1.0_wp + betag*a/atg)
@@ -172,22 +175,29 @@ contains
          end if
          dndavsg = (b1/a) * exp(-0.5_wp*(log(a/a01)/sig1)**2) + &
                    (b2/a) * exp(-0.5_wp*(log(a/a02)/sig2)**2)
-         if (dndavsg >= 1.0e-4_wp*dnda) dnda = dnda + bc5*dndavsg
+         if (dndavsg >= 1.0e-4_wp*dnda) then
+            dnda = dnda + bc5*dndavsg
+            dndavsg = bc5*dndavsg
+         else
+            dndavsg = 0.0_wp
+         end if
 
          ! Split carbonaceous into graphite (xi_gra) and PAH (1-xi_gra)
-         if (a <= 5.0e-7_wp) then
+         if (dt3 == 'vsg') then
+            dnda = dndavsg
+         else if (a <= 5.0e-7_wp) then
             xi_gra = 0.01_wp
          else
             xi_gra = 0.01_wp + 0.99_wp*(1.0_wp - (5.0e-7_wp/a)**3)
          end if
          if (dt3 == 'gra') then
             dnda = xi_gra * dnda
-         else
+         else if (dt3 == 'pah') then
             dnda = (1.0_wp - xi_gra) * dnda
          end if
 
       else
-         write(*,*) 'grain_dist_dl07: dtype should be sil, gra, or pah; got ', trim(dtype)
+         write(*,*) 'grain_dist_dl07: dtype should be sil, gra, pah or vsg; got ', trim(dtype)
       end if
 
       ! Draine (2003, ARA&A) abundance reduction for the MW sets. Disabled

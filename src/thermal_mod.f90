@@ -187,9 +187,9 @@ contains
          td = t_dust(il)
          if (par%grain_pe) &
             call grain_photoelectric_leaf(il, T, td, nH, ne, nH*xHII, &
-                 yHe*nH*xHeII, yHe*nH*xHeIII, xHI, xHII, gpe, lgr)
+                 yHe*nH*xHeII, yHe*nH*xHeIII, gpe, lgr)
          if (par%gas_grain_energy_exchange) then
-            call grain_leaf_scale(il, nH, xHI, xHII, s_other, s_pah)
+            call grain_leaf_scale(il, nH, s_other, s_pah)
             lgd = gas_grain_neutral_cooling(T, td, nH*xHI, yHe*nH*xHeI, &
                                             nH*s_other, nH*s_pah)
          end if

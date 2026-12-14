@@ -413,6 +413,12 @@ module sed_astrodust_mod
    ! does not know about charge either.
    real(wp), allocatable :: Csca_pah(:,:), gsca_pah(:,:)     ! [cm^2], - (NLAM, NA)
    real(wp), allocatable :: dn_cneu(:), dn_cion(:)           ! [1/H per bin] (NA)
+   ! PAH share of the DL07 carbonaceous dn, size by size: the two log-normal
+   ! terms of DL07 eq. 11 (grain_dist_dl07 'vsg') over the whole carbonaceous
+   ! dn/da, the rest being the WD01 eq. 4 continuous term (graphite).  Both
+   ! parts of a size bin take the same blended cross section (DL07 eqs. 5-7)
+   ! and the same enthalpy, so they are solved once and only weighted apart.
+   real(wp), allocatable :: pah_share_carb(:)                ! (NA)
    ! Scattering of the DL07 carbonaceous grains.  Charge changes the PAH
    ! absorption features only, and a PAH is a molecule whose Rayleigh
    ! scattering is negligible, so the two charge states share one scattering
@@ -1032,6 +1038,7 @@ contains
       character(len=512) :: q_h5, q_dir
       integer  :: i, ja, jw, jt, n_euv
       real(wp) :: a_um, t, da, qabs1, Q_neu, Q_ion, Q_neu_solved, Q_ion_solved
+      real(wp) :: dn_carb   ! carbonaceous dn/da of grain_dist_dl07 [cm^-1]
       real(wp) :: geo, qext1, qsca1, gsca1
       real(wp) :: sil_lam_lo, sil_lam_hi, gra_lam_lo, gra_lam_hi, d03_lam_lo
       logical  :: sil_index_read, gra_index_read
@@ -1167,6 +1174,8 @@ contains
       allocate(log_H_pah_first(NT, NA), log_kappB_pah_first(NT, NA))
       if (allocated(Cabs_cneu)) deallocate(Cabs_cneu, Cabs_cion, dn_cneu, dn_cion)
       allocate(Cabs_cneu(NLAM, NA), Cabs_cion(NLAM, NA), dn_cneu(NA), dn_cion(NA))
+      if (allocated(pah_share_carb)) deallocate(pah_share_carb)
+      allocate(pah_share_carb(NA))
       allocate(fion(NA), lna(NA))
 
       lam  = lam_grid
@@ -1295,10 +1304,16 @@ contains
          end do
          ! full carbonaceous number per bin (graphite-split + PAH-split),
          ! partitioned into neutral / cation by the ionization fraction.
-         da = ( grain_dist_dl07(sd_index, 'gra', a_um) &
-              + grain_dist_dl07(sd_index, 'pah', a_um) ) * bin_da(ja, lna)
+         dn_carb = grain_dist_dl07(sd_index, 'gra', a_um) &
+                 + grain_dist_dl07(sd_index, 'pah', a_um)
+         da = dn_carb * bin_da(ja, lna)
          dn_cneu(ja) = (1.0_wp - fion(ja)) * da
          dn_cion(ja) =          fion(ja)   * da
+         if (dn_carb > 0.0_wp) then
+            pah_share_carb(ja) = min(grain_dist_dl07(sd_index, 'vsg', a_um)/dn_carb, 1.0_wp)
+         else
+            pah_share_carb(ja) = 0.0_wp
+         end if
       end do
       ! Shared 'Car0' DL01 carbonaceous enthalpy for both charge states.
       do ja = 1, NA
@@ -1398,7 +1413,7 @@ contains
    ! =====================================================================
    subroutine sed_grain_loop(npop, dn_pop, aeff_pop, Cabs_pop, kappB_pop, H_pop, &
                               log_H_pop, log_kappB_pop, kappCMB_pop, &
-                              J_lam, grain_type, Jout)
+                              J_lam, grain_type, Jout, share_pop, Jout_share)
       integer,          intent(in)  :: npop
       real(wp),         intent(in)  :: dn_pop(:)          ! (npop)
       real(wp),         intent(in)  :: aeff_pop(:)        ! (npop) [um] radii of this population
@@ -1411,6 +1426,12 @@ contains
       real(wp),         intent(in)  :: J_lam(:)           ! (NLAM)
       character(len=*), intent(in)  :: grain_type         ! 'sil' or 'pah'
       real(wp),         intent(out) :: Jout(:)            ! (NLAM)
+      ! Optional split of the same grains: share_pop(ir) is the fraction of
+      ! dn_pop(ir) that belongs to a second output (the PAH share of a DL07
+      ! carbonaceous size bin), and Jout_share is that part of
+      ! Jout.  Each grain is solved once; only its weight differs.
+      real(wp), optional, intent(in)  :: share_pop(:)     ! (npop)
+      real(wp), optional, intent(out) :: Jout_share(:)    ! (NLAM)
 
       integer  :: ir, ii, loc1, loc2, iguard, n_guard_resolve
       integer  :: n_stoch, n_equil_eeq, n_equil_fail
@@ -1419,10 +1440,17 @@ contains
       real(wp), allocatable :: spec(:), P(:), lnP(:)
       real(wp), allocatable :: T(:), H(:), kappB(:)
       real(wp), allocatable :: Jout_local(:), emission_qm(:)
+      ! em: emission of ONE grain of size ir (without dn); Jsh, Jsh_local:
+      ! the share_pop part of Jout; wshare: share_pop, or 0 without it.
+      real(wp), allocatable :: em(:), Jsh(:), Jsh_local(:), wshare(:)
       logical :: Equil, Equil_prev, converged, qm_ok
       type(planck_grid_t) :: emission_planck_grid
 
       Jout = 0.0_wp
+      allocate(Jsh(NLAM), wshare(npop))
+      Jsh = 0.0_wp
+      wshare = 0.0_wp
+      if (present(share_pop)) wshare = share_pop(1:npop)
       call prepare_planck_grid(lam, emission_planck_grid)
       if (.not. ieee_is_finite(emission_bin_power_cutoff) .or. &
           emission_bin_power_cutoff < 0.0_wp .or. emission_bin_power_cutoff > 1.0_wp) &
@@ -1442,16 +1470,18 @@ contains
          !$omp parallel default(none) &
          !$omp&   shared(npop, dn_pop, Cabs_pop, kappB_pop, H_pop, &
          !$omp&          log_H_pop, log_kappB_pop, kappCMB_pop, J_lam, &
-         !$omp&          T_first, lam, Jout, NLAM, NT, emission_planck_grid) &
+         !$omp&          T_first, lam, Jout, Jsh, wshare, NLAM, NT, emission_planck_grid) &
          !$omp&   private(ir, ii, Teq, EEQ, Equil, converged, &
-         !$omp&           spec, P, lnP, T, H, kappB, Jout_local) &
+         !$omp&           spec, P, lnP, T, H, kappB, Jout_local, Jsh_local, em) &
          !$omp&   reduction(+:n_stoch, n_equil_eeq, n_equil_fail)
          allocate(spec(NLAM), P(NT), lnP(NT), T(NT), H(NT), kappB(NT))
-         allocate(Jout_local(NLAM))
+         allocate(Jout_local(NLAM), Jsh_local(NLAM), em(NLAM))
          Jout_local = 0.0_wp
+         Jsh_local = 0.0_wp
          !$omp do schedule(dynamic)
          do ir = 1, npop
             if (dn_pop(ir) <= 0.0_wp) cycle
+            em = 0.0_wp
             call calc_Teq(lam, Cabs_pop(:, ir), J_lam, T_first, &
                           kappB_pop(:, ir), Teq)
             call interp(T_first, H_pop(:, ir), Teq, EEQ)
@@ -1476,21 +1506,24 @@ contains
 
             if (Equil) then
                call calc_bbody(Teq, lam, spec, emission_planck_grid)
-               Jout_local = Jout_local + dn_pop(ir) * Cabs_pop(:, ir) * spec
+               em = Cabs_pop(:, ir) * spec
             else
                do ii = 1, NT
                   if (P(ii) > 0.0_wp) then
                      call calc_bbody(T(ii), lam, spec, emission_planck_grid)
-                     Jout_local = Jout_local + dn_pop(ir) * P(ii) * Cabs_pop(:, ir) * spec
+                     em = em + P(ii) * Cabs_pop(:, ir) * spec
                   end if
                end do
             end if
+            Jout_local = Jout_local + dn_pop(ir) * em
+            Jsh_local  = Jsh_local  + dn_pop(ir) * wshare(ir) * em
          end do
          !$omp end do
          !$omp critical
          Jout = Jout + Jout_local
+         Jsh  = Jsh  + Jsh_local
          !$omp end critical
-         deallocate(spec, P, lnP, T, H, kappB, Jout_local)
+         deallocate(spec, P, lnP, T, H, kappB, Jout_local, Jsh_local, em)
          !$omp end parallel
          if (sed_verbose) write(*,'(a,i4,a,i4,a,i4,a)') &
             '   [Draine narrowing: stoch=', n_stoch, ' eeq_gate=', n_equil_eeq, &
@@ -1514,11 +1547,12 @@ contains
          ! the analytic bound; it fires rarely.
          Equil_prev = .false.
          n_stoch = 0; n_guard_resolve = 0
-         allocate(spec(NLAM), P(NT), lnP(NT), T(NT), H(NT), kappB(NT))
+         allocate(spec(NLAM), P(NT), lnP(NT), T(NT), H(NT), kappB(NT), em(NLAM))
          del   = log(T_first(NT) / T_first(1))
 
          do ir = 1, npop
             if (dn_pop(ir) <= 0.0_wp) cycle
+            em = 0.0_wp
             call calc_Teq(lam, Cabs_pop(:, ir), J_lam, T_first, &
                           kappB_pop(:, ir), Teq)
 
@@ -1588,7 +1622,7 @@ contains
 
             if (Equil) then
                call calc_bbody(Teq, lam, spec, emission_planck_grid)
-               Jout = Jout + dn_pop(ir) * Cabs_pop(:, ir) * spec
+               em = Cabs_pop(:, ir) * spec
             else
                power_cut = 0.0_wp
                if (emission_bin_power_cutoff > 0.0_wp) &
@@ -1611,13 +1645,15 @@ contains
                         ! emit a photon more energetic than its enthalpy.
                         where (lam < HC_ERG_UM / H(ii)) spec = 0.0_wp
                      end if
-                     Jout = Jout + dn_pop(ir) * P(ii) * Cabs_pop(:, ir) * spec
+                     em = em + P(ii) * Cabs_pop(:, ir) * spec
                   end if
                end do
             end if
+            Jout = Jout + dn_pop(ir) * em
+            Jsh  = Jsh  + dn_pop(ir) * wshare(ir) * em
             Equil_prev = Equil
          end do
-         deallocate(spec, P, lnP, T, H, kappB)
+         deallocate(spec, P, lnP, T, H, kappB, em)
          if (sed_verbose) write(*,'(a,i4,a,i4,a)') '   [heuristic: stoch=', n_stoch, &
             ' guard_resolves=', n_guard_resolve, ']'
 
@@ -1629,17 +1665,21 @@ contains
          !$omp parallel default(none) &
          !$omp&   shared(npop, dn_pop, aeff_pop, Cabs_pop, kappB_pop, H_pop, &
          !$omp&          log_H_pop, log_kappB_pop, kappCMB_pop, J_lam, &
-         !$omp&          T_first, lam, grain_type, Jout, NLAM, NT, emission_planck_grid) &
+         !$omp&          T_first, lam, grain_type, Jout, Jsh, wshare, NLAM, NT, &
+         !$omp&          emission_planck_grid) &
          !$omp&   private(ir, ii, Teq, EEQ, Equil, converged, a_cm_qm, qm_ok, &
-         !$omp&           spec, P, lnP, T, H, kappB, Jout_local, emission_qm) &
+         !$omp&           spec, P, lnP, T, H, kappB, Jout_local, Jsh_local, em, &
+         !$omp&           emission_qm) &
          !$omp&   reduction(+:n_stoch, n_equil_eeq, n_equil_fail)
          allocate(spec(NLAM), P(NT), lnP(NT), T(NT), H(NT), kappB(NT))
-         allocate(Jout_local(NLAM), emission_qm(NLAM))
+         allocate(Jout_local(NLAM), Jsh_local(NLAM), em(NLAM), emission_qm(NLAM))
          Jout_local = 0.0_wp
+         Jsh_local = 0.0_wp
          !$omp do schedule(dynamic)
          do ir = 1, npop
             block
                if (dn_pop(ir) <= 0.0_wp) cycle
+               em = 0.0_wp
                call calc_Teq(lam, Cabs_pop(:, ir), J_lam, T_first, &
                              kappB_pop(:, ir), Teq)
                call interp(T_first, H_pop(:, ir), Teq, EEQ)
@@ -1659,8 +1699,7 @@ contains
                                       emission_qm, qm_ok)
                   if (qm_ok) then
                      do ii = 1, NLAM
-                        Jout_local(ii) = Jout_local(ii) + dn_pop(ir) * emission_qm(ii) / &
-                                         (4.0_wp * PI * lam(ii) * 1.0e-3_wp)
+                        em(ii) = emission_qm(ii) / (4.0_wp * PI * lam(ii) * 1.0e-3_wp)
                      end do
                      n_stoch = n_stoch + 1
                   else
@@ -1673,7 +1712,7 @@ contains
                         do ii = 1, NT
                            if (P(ii) > 0.0_wp) then
                               call calc_bbody(T(ii), lam, spec, emission_planck_grid)
-                              Jout_local = Jout_local + dn_pop(ir) * P(ii) * Cabs_pop(:, ir) * spec
+                              em = em + P(ii) * Cabs_pop(:, ir) * spec
                            end if
                         end do
                      else
@@ -1685,15 +1724,18 @@ contains
 
                if (Equil) then
                   call calc_bbody(Teq, lam, spec, emission_planck_grid)
-                  Jout_local = Jout_local + dn_pop(ir) * Cabs_pop(:, ir) * spec
+                  em = em + Cabs_pop(:, ir) * spec
                end if
+               Jout_local = Jout_local + dn_pop(ir) * em
+               Jsh_local  = Jsh_local  + dn_pop(ir) * wshare(ir) * em
             end block
          end do
          !$omp end do
          !$omp critical
          Jout = Jout + Jout_local
+         Jsh  = Jsh  + Jsh_local
          !$omp end critical
-         deallocate(spec, P, lnP, T, H, kappB, Jout_local)
+         deallocate(spec, P, lnP, T, H, kappB, Jout_local, Jsh_local, em)
          !$omp end parallel
          if (sed_verbose) write(*,'(a,i4,a,i4,a,i4,a)') &
             '   [QM solver: stoch=', n_stoch, ' eeq_gate=', n_equil_eeq, &
@@ -1711,6 +1753,7 @@ contains
             call calc_Teq(lam, Cabs_pop(:, ir), J_lam, T_first, kappB_pop(:, ir), Teq)
             call calc_bbody(Teq, lam, spec, emission_planck_grid)
             Jout = Jout + dn_pop(ir) * Cabs_pop(:, ir) * spec
+            Jsh  = Jsh  + dn_pop(ir) * wshare(ir) * Cabs_pop(:, ir) * spec
             n_equil_eeq = n_equil_eeq + 1
          end do
          deallocate(spec)
@@ -1722,6 +1765,8 @@ contains
          stop 1
 
       end select
+      if (present(Jout_share)) Jout_share = Jsh
+      deallocate(Jsh, wshare)
    end subroutine sed_grain_loop
 
 
@@ -2743,6 +2788,11 @@ contains
       call set_pop(m%pops(3), 'pah', 2, dn_cion, Cabs_cion, kappB_cion, H_pah_first, &
                    log_H_pah_first, log_kappB_cion, kappCMB_cion, &
                    Csca_in=Csca_pah, gsca_in=gsca_pah, rho_bulk=RHO_PAH)
+      ! Both charge states are all PAH.
+      m%pah_channel = 2
+      allocate(m%pops(2)%pah_share(NA), m%pops(3)%pah_share(NA))
+      m%pops(2)%pah_share = 1.0_wp
+      m%pops(3)%pah_share = 1.0_wp
 
       call load_model_extinction_table(m, sed_data_path(KEXT_ASTRODUST), kext_path, kok, kpath, &
                                        default_h5=sed_data_path(KEXT_H5_ASTRODUST))
@@ -2757,8 +2807,11 @@ contains
    end subroutine build_astrodust
 
 
-   ! Build the DL07 model into m. Channels: SIL, CARB (carbonaceous =
-   ! neutral + cation summed). Reuses sed_init_dl07 to set the globals.
+   ! Build the DL07 model into m. Channels: SIL, PAH, GRA.  The carbonaceous
+   ! grains (neutral + cation) are split size by size into their PAH part,
+   ! the two log-normal terms of DL07 eq. 11, which goes to PAH, and the WD01
+   ! continuous term, which goes to GRA (pah_share).  Reuses sed_init_dl07 to
+   ! set the globals.
    subroutine build_dl07(m, qtable_path, sd_index, u_isrf, &
                          NT_in, T_lo, T_hi, status, lam_min, kext_path, lam_axis, &
                          include_euv, stored_q_dir, pah_xsec)
@@ -2844,9 +2897,10 @@ contains
       m%lam = lam;  m%aeff = aeff;  m%T_first = T_first;  m%log_T_first = log_T_first
       m%use_induced_emission = use_induced_emission
       m%stoch_method = stoch_method
-      m%n_channel = 2
-      allocate(m%channel_name(2))
-      m%channel_name = [character(len=CHANNEL_NAME_LEN):: 'SIL', 'CARB']
+      m%n_channel = 3
+      allocate(m%channel_name(3))
+      m%channel_name = [character(len=CHANNEL_NAME_LEN):: 'SIL', 'PAH', 'GRA']
+      m%pah_channel = 2
 
       ! sed_init_dl07 stores silicate in dn_ad/Cabs/H_first(:,:,1) and the
       ! carbonaceous charge states in dn_cneu/cion / Cabs_cneu/cion, but it
@@ -2879,12 +2933,14 @@ contains
       call set_pop(m%pops(1), 'sil', 1, dn_ad, Cabs, kappB_first, H_first(:,:,1), &
                    log_H_first(:,:,1), log_kappB_first, kappCMB, &
                    Csca_in=Csca, gsca_in=gsca_ad, rho_bulk=RHO_ASTROSIL)
-      call set_pop(m%pops(2), 'pah', 2, dn_cneu, Cabs_cneu, kappB_cneu, H_pah_first, &
+      call set_pop(m%pops(2), 'pah', 3, dn_cneu, Cabs_cneu, kappB_cneu, H_pah_first, &
                    log_H_pah_first, log_kappB_cneu, kappCMB_cneu, &
                    Csca_in=Csca_car, gsca_in=gsca_car, rho_bulk=RHO_GRAPHITE)
-      call set_pop(m%pops(3), 'pah', 2, dn_cion, Cabs_cion, kappB_cion, H_pah_first, &
+      call set_pop(m%pops(3), 'pah', 3, dn_cion, Cabs_cion, kappB_cion, H_pah_first, &
                    log_H_pah_first, log_kappB_cion, kappCMB_cion, &
                    Csca_in=Csca_car, gsca_in=gsca_car, rho_bulk=RHO_GRAPHITE)
+      m%pops(2)%pah_share = pah_share_carb
+      m%pops(3)%pah_share = pah_share_carb
 
       ! Each vintage's own curve: what dust_extinction serves is the size
       ! integral of the very cross sections the model was built on, not of the
@@ -3570,6 +3626,12 @@ contains
             ! --- assemble the population ---
             m%pops(ic)%grain_type = gt(ic)
             m%pops(ic)%out_channel = ic
+            ! The PAH component is all PAH.
+            if (trim(cn(ic)) == 'PAH') then
+               m%pah_channel = ic
+               allocate(m%pops(ic)%pah_share(nsize))
+               m%pops(ic)%pah_share = 1.0_wp
+            end if
             ! rho is the component's own density from its ZDA optics file,
             ! and the next component overwrites the scalar, so record it here.
             m%pops(ic)%rho_bulk = rho
@@ -4808,7 +4870,7 @@ contains
       !   status = 4  emission_bin_power_cutoff outside [0,1] or nonfinite
       !   status = 5  nonzero emission_bin_power_cutoff with another solver
       integer,  optional, intent(out) :: status
-      real(wp), allocatable :: Jout_pop(:), Jchan(:,:)
+      real(wp), allocatable :: Jout_pop(:), Jout_pah(:), Jchan(:,:)
       integer :: ip, ic
 
       if (present(status)) status = 0
@@ -4881,18 +4943,30 @@ contains
       sed_verbose  = m%verbose
       if (trim(m%stoch_method) == 'qm') qm_verbose = m%verbose
 
-      allocate(Jout_pop(m%NLAM), Jchan(m%NLAM, m%n_channel))
+      allocate(Jout_pop(m%NLAM), Jout_pah(m%NLAM), Jchan(m%NLAM, m%n_channel))
       Jchan = 0.0_wp
       do ip = 1, size(m%pops)
          ! size count for each population (Zubko-like models have
-         ! component-by-component grids)
-         call sed_grain_loop(size(m%pops(ip)%dn), m%pops(ip)%dn, m%pops(ip)%aeff, &
-                             m%pops(ip)%Cabs, &
-                             m%pops(ip)%kappB, m%pops(ip)%H, m%pops(ip)%log_H, &
-                             m%pops(ip)%log_kappB, m%pops(ip)%kappCMB, &
-                             J_lam, trim(m%pops(ip)%grain_type), Jout_pop)
+         ! component-by-component grids).  The pah_share part of a
+         ! population goes to the model's PAH channel, the rest to its own.
          ic = m%pops(ip)%out_channel
-         Jchan(:, ic) = Jchan(:, ic) + Jout_pop
+         if (allocated(m%pops(ip)%pah_share) .and. m%pah_channel > 0) then
+            call sed_grain_loop(size(m%pops(ip)%dn), m%pops(ip)%dn, m%pops(ip)%aeff, &
+                                m%pops(ip)%Cabs, &
+                                m%pops(ip)%kappB, m%pops(ip)%H, m%pops(ip)%log_H, &
+                                m%pops(ip)%log_kappB, m%pops(ip)%kappCMB, &
+                                J_lam, trim(m%pops(ip)%grain_type), Jout_pop, &
+                                share_pop=m%pops(ip)%pah_share, Jout_share=Jout_pah)
+            Jchan(:, ic) = Jchan(:, ic) + (Jout_pop - Jout_pah)
+            Jchan(:, m%pah_channel) = Jchan(:, m%pah_channel) + Jout_pah
+         else
+            call sed_grain_loop(size(m%pops(ip)%dn), m%pops(ip)%dn, m%pops(ip)%aeff, &
+                                m%pops(ip)%Cabs, &
+                                m%pops(ip)%kappB, m%pops(ip)%H, m%pops(ip)%log_H, &
+                                m%pops(ip)%log_kappB, m%pops(ip)%kappCMB, &
+                                J_lam, trim(m%pops(ip)%grain_type), Jout_pop)
+            Jchan(:, ic) = Jchan(:, ic) + Jout_pop
+         end if
       end do
 
       do ic = 1, m%n_channel
@@ -4902,7 +4976,7 @@ contains
 
       lamI_total = sum(Jchan, dim=2)
       if (present(lamI_chan)) lamI_chan = Jchan
-      deallocate(Jout_pop, Jchan)
+      deallocate(Jout_pop, Jout_pah, Jchan)
    end subroutine dust_emission
 
 

@@ -128,9 +128,13 @@ private :: c_expm1, c_log1p
      !--- photoheating coefficient of each transition, sum over the absorbing
      !--- subshells of sigma_s (1 - E_th,s/E) [cm^2] (species_cross_section)
      real(kind=wp) :: heat_metal(MAX_METAL_TRANSITIONS) = 0.0_wp
-     real(kind=wp) :: dust_abs = 0.0_wp
-     real(kind=wp) :: dust_sca = 0.0_wp
-     real(kind=wp) :: dust_g = 0.0_wp
+     !--- dust optics at the packet energy relative to the reference
+     !--- extinction, split into the model's non-PAH (1) and PAH (2) grains;
+     !--- dust_g = (<cos> of all grains, of the non-PAH, of the PAH).  A leaf
+     !--- combines them with its own grain mix (ion_packet_dust_optics).
+     real(kind=wp) :: dust_abs(2) = 0.0_wp
+     real(kind=wp) :: dust_sca(2) = 0.0_wp
+     real(kind=wp) :: dust_g(3) = 0.0_wp
   end type ion_packet_physics_type
 
 ! photon type
@@ -473,8 +477,8 @@ private :: c_expm1, c_log1p
      !---               a^-3.5 power law over 0.005-0.25 um, Mie on the D03
      !---               dielectric functions.  It has NO PAH component -- its
      !---               smallest grain is a 50 A graphite sphere -- so a run on
-     !---               it carries no aromatic features and par%sed_pah_live
-     !---               has nothing to weight;
+     !---               it carries no aromatic features and f_ion_pah has
+     !---               nothing to weight;
      !---   'zubko'     Zubko, Dwek & Arendt (2004) BARE-GR-S, on that model's
      !---               own ZDA optics tables.
      !--- SEDust also builds 'themis' and 'g18d', whose wavelength axis stops at
@@ -622,8 +626,12 @@ private :: c_expm1, c_log1p
      !--- file (FITS/HDF5/text) produced by the Python builders/converters;
      !--- amr_type='ramses' is rejected (convert to 'generic' first).  The
      !--- dust opacity of each leaf follows dust_density_law: 'global_dgr'
-     !--- (nH*cext_dust*relative_DGR), 'from_file' (ndust column), or 'laursen09'
-     !--- ((Z/Z_ref)*(nHI+f_ion*nHII)*relative_DGR, requires an xHI column).
+     !--- (nH*cext_dust*relative_DGR), 'from_file' (ndust column), 'laursen09'
+     !--- or 'laursen09_live' ((Z_global/Z_ref)*nH*W*relative_DGR, with W the
+     !--- grains that survive in ionized gas, physics_amr_mod: f_ion_dust of
+     !--- the dust, and f_ion_pah of that dust's PAHs; a metallicity column is
+     !--- refused).  'laursen09' takes xHI from the leaf file (an xHI column is
+     !--- required), 'laursen09_live' the computed state at every iteration.
      character(len=32)  :: amr_type   = 'generic'
      character(len=PATH_LEN) :: amr_file   = ''
      character(len=32)  :: dust_density_law = 'global_dgr'
@@ -633,7 +641,8 @@ private :: c_expm1, c_log1p
      real(kind=wp)      :: relative_DGR = 1.0_wp
      real(kind=wp)      :: Z_global   = 0.0134_wp
      real(kind=wp)      :: Z_ref      = 0.0134_wp
-     real(kind=wp)      :: f_ion_dust = 0.01_wp
+     !--- fraction of the dust that survives in ionized gas (laursen09 laws)
+     real(kind=wp)      :: f_ion_dust = 0.3_wp
      real(kind=wp) :: cone_opening    = 0.0_wp
      !--- output-related parameters
      logical       :: save_direc0   = .false.
@@ -1090,19 +1099,15 @@ private :: c_expm1, c_log1p
      !--- them like line emissivities (IR optically thin, so a column
      !--- map IS the image).
      real(kind=wp)      :: dust_emis_bands(8) = nan64
-     !--- x_HII-dependent PAH survival in the EMISSION model: the leaf's
-     !--- SEDust spectrum is assembled from the model's output channels
-     !--- with the PAH channel weighted by (xHI + f_ion_pah xHII)
-     !--- [divided by the dust survival (xHI + f_ion_dust xHII) under
-     !--- laursen09_live, whose rhokap already carries it].  Requires a
-     !--- model with an explicit 'PAH' channel (astrodust).
-     logical            :: sed_pah_live = .false.
-     !--- PAH share of the reference extinction (laursen09_live option) and
-     !--- the PAH survival in ionized gas: the PAH grains of a leaf are
-     !--- weighted by (x_HI + f_ion_pah x_HII) in the photoelectric heating
-     !--- always, and in the emission under sed_pah_live.  Default 0: PAHs
-     !--- are destroyed inside H II regions.
-     real(kind=wp)      :: f_pah        = 0.0_wp
+     !--- fraction of the PAHs of the surviving dust that survives in ionized
+     !--- gas (laursen09 laws only): the PAHs of a leaf are
+     !--- x_HI + f_ion_dust f_ion_pah x_HII of those in neutral gas, in the
+     !--- opacity, the grain heating, the gas-grain physics and the SEDust
+     !--- emission (physics_amr_mod).  Default 0: PAHs are destroyed inside
+     !--- H II regions.  Which grains are PAH is the model's: astrodust and
+     !--- Zubko have a PAH population, DL07 the two log-normal terms of its
+     !--- carbonaceous size distribution (DL07 eq. 11).  The other laws keep
+     !--- the model's own mixture everywhere.
      real(kind=wp)      :: f_ion_pah    = 0.0_wp
      !--- ionization equilibrium + opacity feedback iteration.
      !--- gas_niter = 0 keeps the single-pass behavior (no solve).

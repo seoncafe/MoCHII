@@ -127,8 +127,9 @@ infrared dust/PAH spectrum.
   ionization front, metal electrons in the charge balance and metal
   photoheating (on with the metals), and, on by default with dust, grain
   photoelectric heating and accretion cooling (Weingartner & Draine 2001,
-  for the grains of `dust_model`, with PAHs weighted by their survival
-  x_HI + `f_ion_pah` x_HII) and neutral gas-grain energy exchange
+  for the grains of `dust_model`; under the laursen09 dust laws the PAHs are
+  weighted by x_HI + `f_ion_dust` `f_ion_pah` x_HII) and neutral gas-grain
+  energy exchange
   (Hollenbach & McKee 1979).
 - **Grids**: adaptive octree read from a generic AMR file (RAMSES /
   Illustris-TNG converters available), with optional solution-driven
@@ -208,4 +209,4 @@ Kwang-Il Seon (KASI / UST)
 
 ---
 
-Last updated: 2026-12-08 11:48 KST
+Last updated: 2026-12-14 13:27 KST

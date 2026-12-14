@@ -21,7 +21,8 @@ module raytrace_amr_mod
   use ion_score_mod, only : score_ion_path, ion_score_energy_packet, &
                             ion_score_scattered_escape, ion_score_lost_weight, &
                             FLIGHT_STOPPED_IN_GRID, FLIGHT_ESCAPED, FLIGHT_LOST
-  use ion_packet_mod, only : build_ion_packet_physics, ion_packet_opacity
+  use ion_packet_mod, only : build_ion_packet_physics, ion_packet_opacity, &
+                             ion_packet_dust_optics
   implicit none
   private
 
@@ -232,6 +233,7 @@ contains
     real(wp), parameter :: WMIN = 1.0e-4_wp, PSURV = 0.1_wp
     real(wp) :: tau_edge, wgt1, tau, a_eff, gg, cost, sint, phi
     real(wp) :: kx, ky, kz, ux, uy, uz, vx, vy, vz, norm
+    real(wp) :: sabs, ssca
     integer  :: il, flight_end
 
     call build_ion_packet_physics(photon)
@@ -261,7 +263,8 @@ contains
           exit
        end if
        !--- effective albedo at (bin, leaf): dust scattering / extinction
-       a_eff = amr_grid%rhokap(il)*photon%ionphys%dust_sca &
+       call ion_packet_dust_optics(photon, il, sabs, ssca)
+       a_eff = amr_grid%rhokap(il)*ssca &
                / max(ion_packet_opacity(photon, il), tinest)
        photon%wgt = photon%wgt*a_eff
        !--- peel-off of the scattered contribution (imaging pass only;
@@ -272,8 +275,9 @@ contains
           if (rand_number() > PSURV) exit
           photon%wgt = photon%wgt/PSURV
        end if
-       !--- Henyey-Greenstein scattering about the current direction
-       gg = photon%ionphys%dust_g
+       !--- Henyey-Greenstein scattering about the current direction,
+       !--- with the asymmetry of the grains of this leaf
+       call ion_packet_dust_optics(photon, il, sabs, g=gg)
        if (abs(gg) > 1.0e-3_wp) then
           cost = (1.0_wp + gg*gg - ((1.0_wp - gg*gg) &
                  /(1.0_wp + gg*(2.0_wp*rand_number() - 1.0_wp)))**2) &

@@ -9,9 +9,7 @@
 # Q-library data/dielectric/qlib_gra_D16MGemt_1.400, read only by
 # q_graphite_d16_mod, which no par%dust_model selects.  It copies data and
 # nothing else: the library sources under sed/src/ are a separate step, done by
-# hand against the same tree, and an optics product that came out of a newer
-# SEDust than the sources here is exactly the pairing to avoid.  See the
-# paragraph on sed/src/ below for what that step covers.
+# hand.  See the paragraph on sed/src/ below for what that step covers.
 #
 # WHAT THE LAYOUT IS.  SEDust keeps one directory per dust model, holding what
 # that model owns -- its optics product sedust_<model>.h5 and, where the model
@@ -37,13 +35,12 @@
 # a power law and two D03 dielectric functions, both of them stated in code and
 # in dielectric/, so it owns no input file of its own.
 #
-# The sources under sed/src/ and sed/build_lib.sh are byte-identical to their
-# SEDust v1.00 counterparts, so `cmp` against that tree is the whole check that
-# this copy is current.  (Until 2026-10-21 build_lib.sh differed by one entry,
-# dustem_io, missing from the upstream source list; upstream now carries it.)
-# This script copies data only; the sources are copied by hand and checked
-# with `cmp`.  The one file of the library that reaches into the
-# T-matrix, src/euv_astrodust_tmatrix.f90, is deliberately not copied: it serves
+# The sources under sed/src/ and sed/build_lib.sh are copies of their SEDust
+# v1.00 counterparts taken at an earlier SEDust revision; eleven of them
+# (constants, p_sub, q_astrodust, ...) differ from the current SEDust v1.00.
+# This script copies data only; the sources are copied by hand.  The one
+# file of the library that reaches into the T-matrix,
+# src/euv_astrodust_tmatrix.f90, is deliberately not copied: it serves
 # the astrodust EUV band, which only a lam_min shorter than the model's own axis
 # asks for, and MoCHII passes no lam_min.  Without it the archive links with no
 # T-matrix at all, and euv_tmatrix = .true. is refused (build_dust status 8;

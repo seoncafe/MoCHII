@@ -62,7 +62,7 @@ module grain_model_mod
   type(dust_model_t), save, public :: dmodel
   logical,            save, public :: grain_model_ready = .false.
 
-  public :: build_grain_model, grain_extinction_table
+  public :: build_grain_model, grain_extinction_table, grain_pah_extinction
 
 contains
   !=========================================================================
@@ -300,5 +300,40 @@ contains
     end do
     deallocate(cabs, csca)
   end subroutine grain_extinction_table
+
+  !=========================================================================
+  !--- The PAH part of the model's extinction, on the model's wavelength grid
+  !--- [cm^2/H]: the size integral over the pah_share of every population,
+  !---   C_abs,PAH = sum_pop sum_a s(a) dn(a) C_abs(lambda,a),
+  !---   C_sca,PAH likewise, and gnum = sum s dn C_sca g,
+  !--- s(a) the population's pah_share (1 for the astrodust and Zubko PAHs,
+  !--- 1 - xi_gra(a) for the DL07 carbonaceous grains).  The rest of the
+  !--- grains is the served curve minus this (gas_opacity_mod), so the two
+  !--- add up to the curve the transport reads.  All zero for a model
+  !--- without PAHs (MRN).
+  subroutine grain_pah_extinction(cabs, csca, gnum)
+    implicit none
+    real(kind=wp), allocatable, intent(out) :: cabs(:), csca(:), gnum(:)
+    integer :: ip, ja, n
+
+    call build_grain_model()
+    n = dust_nlam(dmodel)
+    allocate(cabs(n), csca(n), gnum(n))
+    cabs = 0.0_wp;  csca = 0.0_wp;  gnum = 0.0_wp
+    do ip = 1, size(dmodel%pops)
+       if (.not. allocated(dmodel%pops(ip)%pah_share)) cycle
+       associate (pop => dmodel%pops(ip))
+         do ja = 1, size(pop%dn)
+            if (pop%pah_share(ja) <= 0.0_wp .or. pop%dn(ja) <= 0.0_wp) cycle
+            cabs = cabs + pop%pah_share(ja)*pop%dn(ja)*pop%Cabs(:, ja)
+            if (allocated(pop%Csca)) then
+               csca = csca + pop%pah_share(ja)*pop%dn(ja)*pop%Csca(:, ja)
+               if (allocated(pop%gsca)) gnum = gnum + pop%pah_share(ja) &
+                  *pop%dn(ja)*pop%Csca(:, ja)*pop%gsca(:, ja)
+            end if
+         end do
+       end associate
+    end do
+  end subroutine grain_pah_extinction
 
 end module grain_model_mod
