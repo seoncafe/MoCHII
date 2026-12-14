@@ -302,19 +302,22 @@ contains
   !=========================================================================
   subroutine ion_peel_scatter(photon)
     use raytrace_amr_mod, only : raytrace_ion_tau_only_amr
+    use ion_packet_mod,   only : ion_packet_dust_optics
     implicit none
     type(photon_type), intent(in) :: photon
     type(photon_type) :: pobs
     real(kind=wp) :: r2, r, vdet(3), tau, cosa, gg, peel, contrib
-    real(kind=wp) :: knorm2, hg_den, hg_den_min
+    real(kind=wp) :: knorm2, hg_den, hg_den_min, sabs
     integer :: ix, iy, i, k, ch
     logical :: complete
 
     ch = peel_channel(photon%inu)
-    !--- the D03 table carries <cos> = 1.000 in the EUV; g = 1 with a
-    !--- perfectly forward peel direction gives 0/0 in the HG phase
-    !--- function — clamp (one NaN contribution poisons the image sum).
-    gg = min(max(photon%ionphys%dust_g, -0.9999_wp), 0.9999_wp)
+    !--- g of the grains of the scattering leaf.  The D03 table carries
+    !--- <cos> = 1.000 in the EUV; g = 1 with a perfectly forward peel
+    !--- direction gives 0/0 in the HG phase function — clamp (one NaN
+    !--- contribution poisons the image sum).
+    call ion_packet_dust_optics(photon, photon%icell_amr, sabs, g=gg)
+    gg = min(max(gg, -0.9999_wp), 0.9999_wp)
     do k = 1, par%nobs
        pobs = photon
        pobs%kx = observer(k)%x - photon%x

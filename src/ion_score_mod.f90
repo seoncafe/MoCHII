@@ -432,12 +432,13 @@ contains
     use jtally_mod,       only : jt_ion_path, jt_ion_on
     use dust_ir_band_mod, only : transported_band, BAND_DUST_IR, &
                                  dust_ir_absorb_path
+    use ion_packet_mod,   only : ion_packet_dust_optics
     implicit none
     type(photon_type), intent(in) :: photon
     integer,           intent(in) :: il
     real(kind=wp),     intent(in) :: path_lum
     integer :: inu
-    real(kind=wp) :: energy, coeff(NHHE)
+    real(kind=wp) :: energy, coeff(NHHE), sabs
 
     if (path_lum == 0.0_wp) return
     !--- Dust thermal re-emission packets sit below every gas photoionization
@@ -447,16 +448,19 @@ contains
     !--- interaction is grain absorption, which is scored into the infrared
     !--- band's own estimator; every ionizing-band estimator is left untouched.
     if (transported_band == BAND_DUST_IR) then
-       call dust_ir_absorb_path(il, path_lum*photon%ionphys%dust_abs)
+       call ion_packet_dust_optics(photon, il, sabs)
+       call dust_ir_absorb_path(il, path_lum*sabs)
        return
     end if
     inu = photon%inu
     if (jt_ion_on) jt_ion_path(inu,il) = jt_ion_path(inu,il) + path_lum
     band_path(il) = band_path(il) + path_lum
     !--- EUV grain-heating integral: accumulate the packet's dust absorption
-    !--- cross section, evaluated at its exact energy.
-    if (allocated(dust_abs_path)) &
-       dust_abs_path(il) = dust_abs_path(il) + path_lum*photon%ionphys%dust_abs
+    !--- cross section, evaluated at its exact energy for the grains of leaf il.
+    if (allocated(dust_abs_path)) then
+       call ion_packet_dust_optics(photon, il, sabs)
+       dust_abs_path(il) = dust_abs_path(il) + path_lum*sabs
+    end if
     !--- photoelectron energy above E_SECONDARY, by absorber and energy node,
     !--- at the packet's own energy.
     if (allocated(sec_ion_path)) then
@@ -520,12 +524,13 @@ contains
   !--- photons absorbed on one scored segment, by absorber, with the
   !--- opacity terms of ion_packet_opacity (dust: absorption only)
   subroutine ledger_score(photon, il, path_lum)
-    use octree_mod,    only : amr_grid
-    use gas_state_mod, only : gas_nH, gas_xHI, gas_xHeI, gas_xHeII
+    use octree_mod,     only : amr_grid
+    use gas_state_mod,  only : gas_nH, gas_xHI, gas_xHeI, gas_xHeII
+    use ion_packet_mod, only : ion_packet_dust_optics
     type(photon_type), intent(in) :: photon
     integer,           intent(in) :: il
     real(kind=wp),     intent(in) :: path_lum
-    real(kind=wp) :: kap(LEDGER_NABS), nH
+    real(kind=wp) :: kap(LEDGER_NABS), nH, sabs
     integer :: is
     nH = gas_nH(il)
     kap = 0.0_wp
@@ -539,7 +544,10 @@ contains
                   photon%ionphys%n_metal, il)*par%distance2cm
        end block
     end if
-    if (par%ion_add_dust) kap(5) = amr_grid%rhokap(il)*photon%ionphys%dust_abs
+    if (par%ion_add_dust) then
+       call ion_packet_dust_optics(photon, il, sabs)
+       kap(5) = amr_grid%rhokap(il)*sabs
+    end if
     is = min(max(photon%source_channel, 0), LEDGER_NSRC-1)
     kap = path_lum*kap/(photon%ionphys%energy_eV*ev2erg)
     ledger_absorbed(:,is) = ledger_absorbed(:,is) + real(kap, ENERGY_ACC_WP)

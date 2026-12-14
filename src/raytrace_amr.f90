@@ -27,6 +27,7 @@ module raytrace_amr_mod
                             ion_score_gain_history_weight, &
                             FLIGHT_STOPPED_IN_GRID, FLIGHT_ESCAPED, FLIGHT_LOST
   use ion_packet_mod, only : build_ion_packet_physics, ion_packet_opacity, &
+                             ion_packet_dust_optics, &
                              ion_packet_gas_opacity, ion_packet_absorber_opacities
   implicit none
   private
@@ -279,6 +280,7 @@ contains
     real(wp) :: tau_edge, wgt1, tau, a_eff, gg, cost, sint, phi
     real(wp) :: kx, ky, kz, ux, uy, uz, vx, vy, vz, norm
     real(wp) :: wgt_in, kap, kap_gas, kap_dabs, kap_sca, kap_reemit, kap_continue, t
+    real(wp) :: sabs, ssca
     real(wp) :: k_abs(NABSORBER), k_reemit(NABSORBER), e_erg, u_abs
     integer  :: il, flight_end, is_abs
     logical  :: reemit, scatter, gained
@@ -323,8 +325,9 @@ contains
           kap_dabs = 0.0_wp
           kap_sca  = 0.0_wp
           if (par%ion_add_dust) then
-             kap_dabs = amr_grid%rhokap(il)*photon%ionphys%dust_abs
-             if (par%ion_dust_scatter) kap_sca = amr_grid%rhokap(il)*photon%ionphys%dust_sca
+             call ion_packet_dust_optics(photon, il, sabs, ssca)
+             kap_dabs = amr_grid%rhokap(il)*sabs
+             if (par%ion_dust_scatter) kap_sca = amr_grid%rhokap(il)*ssca
           end if
           kap = kap_gas + kap_dabs + kap_sca
           !--- the re-emitting absorbers: k_s y_s(E) [per code length]
@@ -379,7 +382,8 @@ contains
        else
           scatter = .true.
           !--- effective albedo at (bin, leaf): dust scattering / extinction
-          a_eff = amr_grid%rhokap(il)*photon%ionphys%dust_sca &
+          call ion_packet_dust_optics(photon, il, sabs, ssca)
+          a_eff = amr_grid%rhokap(il)*ssca &
                   / max(ion_packet_opacity(photon, il), tinest)
           photon%wgt = photon%wgt*a_eff
           call ion_score_interaction(photon, wgt_in)
@@ -399,8 +403,9 @@ contains
           if (gained) call ion_score_gain_history_weight(photon%wgt)
        end if
        if (scatter) then
-          !--- Henyey-Greenstein scattering about the current direction
-          gg = photon%ionphys%dust_g
+          !--- Henyey-Greenstein scattering about the current direction,
+          !--- with the asymmetry of the grains of this leaf
+          call ion_packet_dust_optics(photon, il, sabs, g=gg)
           if (abs(gg) > 1.0e-3_wp) then
              cost = (1.0_wp + gg*gg - ((1.0_wp - gg*gg) &
                     /(1.0_wp + gg*(2.0_wp*rand_number() - 1.0_wp)))**2) &

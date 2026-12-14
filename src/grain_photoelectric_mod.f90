@@ -196,19 +196,19 @@ contains
   ! lambda = accretion cooling net of the energy the neutralized ions return.
   !=========================================================================
   subroutine grain_photoelectric_leaf(il, T, Td, nH, ne, nHII, nHeII, nHeIII, &
-                                      xHI, xHII, gamma, lambda)
+                                      gamma, lambda)
     use jtally_mod,   only : jt_ion_sum
     use ion_band_mod, only : ion_eedge, nnu_band
     use octree_mod,   only : leaf_half
     use grain_size_bins_mod, only : photon_rates_from_band, grain_leaf_scale
     integer,       intent(in)  :: il
-    real(kind=wp), intent(in)  :: T, Td, nH, ne, nHII, nHeII, nHeIII, xHI, xHII
+    real(kind=wp), intent(in)  :: T, Td, nH, ne, nHII, nHeII, nHeIII
     real(kind=wp), intent(out) :: gamma, lambda
     real(kind=wp) :: s_other, s_pah, fac, nphot(n_egrid), fband(nnu_band)
     type(grain_collider_type) :: ions(4)
 
     gamma = 0.0_wp;  lambda = 0.0_wp
-    call grain_leaf_scale(il, nH, xHI, xHII, s_other, s_pah)
+    call grain_leaf_scale(il, nH, s_other, s_pah)
     if (s_other <= 0.0_wp .and. s_pah <= 0.0_wp) return
     if (il /= leaf_loaded) then
        fac = 1.0_wp/((2.0_wp*leaf_half(il))**3*par%distance2cm**2)
@@ -227,7 +227,7 @@ contains
 
   !=========================================================================
   ! Sum over the bins of the loaded field: [erg cm^-3 s^-1] with dens_other
-  ! (dens_pah) the H density times the abundance scale of the other (PAH)
+  ! (dens_pah) the H density times the abundance scale of the non-PAH (PAH)
   ! bins.
   !=========================================================================
   subroutine grain_charge_terms(T, Td, ne, ions, dens_other, dens_pah, gamma, lambda)
@@ -238,11 +238,7 @@ contains
     integer :: ib
     gamma = 0.0_wp;  lambda = 0.0_wp
     do ib = 1, n_gbin
-       if (gbin(ib)%pah) then
-          d = dens_pah
-       else
-          d = dens_other
-       end if
+       d = (1.0_wp - gbin(ib)%pah_share)*dens_other + gbin(ib)%pah_share*dens_pah
        if (d <= 0.0_wp) cycle
        call grain_bin_terms(ib, T, Td, ne, ions, g1, l1)
        gamma  = gamma  + d*gbin(ib)%n_per_H*g1
