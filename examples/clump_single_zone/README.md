@@ -220,7 +220,7 @@ Reading.
 
 The wall times are those of `Total Execution Time` in the logs (8 MPI
 ranks), also in `walltime.txt`.  Every run uses `conv_crit = 'vol'` with
-the floor stop (`conv_stop_on_floor`) and `gas_niter = 150`, and every run
+the floor stop (`stop_on_noise_floor`) and `gas_niter = 150`, and every run
 stopped before that limit.  The zone runs stopped in 8-42 iterations
 (0.04-1.42 min): at n_H = 10 and 100 (both sets) and 3000 (metal set) on
 the Monte Carlo floor, the others by convergence.  The resolved runs

@@ -518,8 +518,8 @@ parameter & default & meaning \\
 \code{conv\_crit} & 'cell' & convergence measure: 'cell' (cell maxima; stalls at the front-cell noise floor), 'vol' (volume-integrated $L_1$; noise-robust, recommended) or 'cell\_fraction' (MOCASSIN's test: the share of leaves whose $x_{\rm HI}$ has converged); any other value is refused.  See \S\ref{sec:convergence} \\
 \code{conv\_xHI\_tol} & 0.05 & the largest relative change $|\Delta x_{\rm HI}|/x_{\rm HI}$ over one iteration of a leaf counted as converged (MOCASSIN's \code{convLimit}); $\ge 0$.  The share of such leaves is printed every iteration whatever \code{conv\_crit} is \\
 \code{conv\_cell\_fraction} & 0.95 & with \code{conv\_crit = 'cell\_fraction'}: the iteration stops when at least this share of the leaves with gas has converged (MOCASSIN's \code{minConvergence}/100); in $(0, 1]$ \\
-\code{conv\_drift\_test} & F & with \code{conv\_crit = 'vol'} and \code{conv\_stop\_on\_floor = F}: require a signed composition-step Student statistic $t < 2.365$ over the last eight iterations when accepting the noise floor.  F tests only the last absolute step against \code{gas\_tol}.  Does not control the optional floor stop \\
-\code{conv\_stop\_on\_floor} & F & with \code{conv\_crit = 'vol'}: permit a statistical floor stop using three consecutive, nonoverlapping eight-iteration windows and a last-step cap of ten times the relevant tolerance.  Also apply the decay or floor test to $T_e$ when \code{solve\_te = T}.  T is rejected in other convergence modes; the default F remains valid.  See \S\ref{sec:convergence} \\
+\code{conv\_drift\_test} & F & with \code{conv\_crit = 'vol'} and \code{stop\_on\_noise\_floor = F}: require a signed composition-step Student statistic $t < 2.365$ over the last eight iterations when accepting the noise floor.  F tests only the last absolute step against \code{gas\_tol}.  Does not control the optional floor stop \\
+\code{stop\_on\_noise\_floor} & F & with \code{conv\_crit = 'vol'}: permit a statistical floor stop using three consecutive, nonoverlapping eight-iteration windows and a last-step cap of ten times the relevant tolerance.  Also apply the decay or floor test to $T_e$ when \code{solve\_te = T}.  With \code{conv\_crit = 'cell'} the same test (extrapolation or floor) is a second exit, on the cell values in place of the volume ones: $\max|\Delta x_{\rm HII}|$ and, with \code{solve\_te = T}, $\max|\Delta T_e|/T_e$, each with the signed change of the cell that holds the maximum as its signed step; it is a stopping rule, not a convergence criterion, and with a Monte Carlo floor of the cell maxima above ten times the tolerance it does not stop the run.  T is rejected with \code{'cell\_fraction'}; the default F remains valid.  See \S\ref{sec:convergence} \\
 \code{ion\_relax} & 1.0 & under-relaxation on $x$ ($<1$ damps front oscillation) \\
 \code{recombination\_continuum} & 'transported' & what becomes of the ground-state recombination photons (the H\,\textsc{i}, He\,\textsc{i}, He\,\textsc{ii} ground continua): 'on\_the\_spot' absorbed where they are made, the balance uses $\alpha_B$ (Baker \& Menzel case B for the continuum; the He\,\textsc{i} photons that can ionize H are given to H by \code{hei\_on\_the\_spot}, the He\,\textsc{ii} ones to H and He$^0$ by \code{heii\_on\_the\_spot}); 'transported' (default since 2026-09-26; 'on\_the\_spot' before, which the tests/ and results/ inputs that relied on it pin) emitted as diffuse-field packets and followed through the grid, the balance uses $\alpha_A$, and the He\,\textsc{i}/He\,\textsc{iii} cascade channels follow it when the input leaves them out; the metal ground free--bound continua (channel 6) and the free--free emission inside the band (channel 7, H$^+$, He$^+$, He$^{2+}$ and, with \code{metal\_freefree}, the metal ions) are transported with it and are not transported in the other two modes (their photons leave); 'escaping' lost from an optically thin nebula, $\alpha_A$ and no packets.  Replaces \code{case\_ab} and \code{diffuse\_field} (2026-09-25) \\
 \code{lyman\_lines} & 'on\_the\_spot' & what becomes of the Lyman-\emph{line} photons ($n\ge3\to1$) of H\,\textsc{i} and He\,\textsc{ii}, which selects the SH95 recombination-line tables: 'on\_the\_spot' (default) absorbed by the ground state and re-emitted as Balmer lines and Ly$\alpha$ (case B; the photon is converted, not turned into heat), 'escaping' optically thin Lyman lines (case A).  The same case sets the H\,\textsc{i} and He\,\textsc{ii} two-photon continua (the $2s$ share of one Storey \& Hummer cascade) and the He\,\textsc{iii} cascade of the diffuse field (\code{heii\_diffuse}: in case A every He\,\textsc{ii} Lyman line to the series limit is emitted, which needs \code{eion\_max} $\ge54.36$~eV).  Independent of \code{recombination\_continuum}: a nebula whose continuum is transported still traps its Lyman lines.  Replaces \code{line\_case} \\
@@ -574,7 +574,7 @@ counts converged leaves instead and has no $T_e$ test (below).
   before and after the iteration.  This normalization treats global growth
   and decline symmetrically; it does not bound every spatial or thermal
   step by one (the cell maximum
-  $\max|\Delta T_e|/T_e$ likewise divides by the larger $T_e$).  With \code{conv\_stop\_on\_floor = F}, the ionization measures are tested on the
+  $\max|\Delta T_e|/T_e$ likewise divides by the larger $T_e$).  With \code{stop\_on\_noise\_floor = F}, the ionization measures are tested on the
   \emph{estimated change still to come}: fit $\ln d$ over the last eight
   iterations, giving the decay ratio $\rho$ and fitted latest step
   $d_{\rm fit}$.  A decaying measure ($\rho < 0.95$) passes when
@@ -611,7 +611,7 @@ counts converged leaves instead and has no $T_e$ test (below).
   \code{efuv\_min} to 13.6~eV, whose packets cross the neutral gas that
   ionizing packets do not reach.  A leaf with $x^{\rm old}_{\rm HI}=0$ has converged when
   $x^{\rm new}_{\rm HI}=0$ too and a packet crossed it.  $T_e$,
-  \code{gas\_tol}, \code{gas\_tol\_te}, \code{conv\_drift\_test} and \code{conv\_stop\_on\_floor} do not
+  \code{gas\_tol}, \code{gas\_tol\_te}, \code{conv\_drift\_test} and \code{stop\_on\_noise\_floor} do not
   enter the test; \code{gas\_niter} is still the limit.  The analytic edge
   walk scores every leaf a direct flight crosses until $e^{-\tau}$
   underflows, whereas a MOCASSIN packet stops where it is absorbed; and
@@ -659,7 +659,7 @@ counts converged leaves instead and has no $T_e$ test (below).
 For example, enable the option in the input namelist with
 \begin{verbatim}
  par%conv_crit = 'vol'
- par%conv_stop_on_floor = T
+ par%stop_on_noise_floor = T
 \end{verbatim}
 The option defaults to F, preserving the ordinary tests above.  With T,
 test every applicable measure: H\,\textsc{ii}, He$^0$--He$^+$,

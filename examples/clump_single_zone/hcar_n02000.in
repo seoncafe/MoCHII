@@ -29,7 +29,7 @@
  par%gas_niter     = 150
  par%conv_crit     = 'vol'
  par%gas_tol       = 5.0e-3
- par%conv_stop_on_floor = .true.   ! accept the Monte Carlo floor (three windows of 8 iterations)
+ par%stop_on_noise_floor = .true.   ! accept the Monte Carlo floor (three windows of 8 iterations)
  par%recombination_continuum = 'transported'
 
  par%te_fixed      = 1.0e4          ! fixed electron temperature [K]

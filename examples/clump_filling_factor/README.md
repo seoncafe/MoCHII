@@ -28,7 +28,7 @@ Common to all: n_H = 1000 cm^-3 in the gas (`clump_nH`, `nH_const`), He/H =
 0.1, a 4e4 K blackbody of 3.177837e38 erg/s in 13.598-100 eV at the origin,
 the transported diffuse field (`recombination_continuum = 'transported'`),
 no dust, `conv_crit = 'vol'` with `gas_tol = 5e-3` and the Monte Carlo floor
-stop (`conv_stop_on_floor`), Sobol launch with `qmc_seed = 12345`,
+stop (`stop_on_noise_floor`), Sobol launch with `qmc_seed = 12345`,
 `absorption_ledger = .true.` (the photon ledger in the log).  Clumps start at
 `rmin = 0.05` pc so that no clump sits on the star.
 
@@ -145,7 +145,7 @@ Reading:
 
 ### Convergence
 
-The stopping test is the code's floor stop (`conv_stop_on_floor`,
+The stopping test is the code's floor stop (`stop_on_noise_floor`,
 UserGuide Section "Convergence of the gas iteration"): every measure
 (x_HII, He0-He+, and T_e in the metal runs) must either decay (step
 contraction ratio rho < 0.95 and the remaining change extrapolated from

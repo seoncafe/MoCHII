@@ -1,0 +1,56 @@
+&parameters
+ ! fbm_laursen09_sed.in with f_ion_pah = 1.0: in ionized gas the PAHs
+ ! survive in the same proportion as the other grains (f_ion_dust = 0.3 of
+ ! the neutral-gas amount), in place of none (f_ion_pah = 0).
+ par%no_photons    = 8388608        ! 2^23
+ par%iseed         = 1234
+
+ par%grid_type     = 'car'
+ par%density_file  = 'fbm_M2_N128.fits.gz'  ! 128^3 fBm n_H cube, Mach 2, mean 100 cm^-3 (make_fbm_cube.py)
+ par%xmax = 4.0
+ par%ymax = 4.0
+ par%zmax = 4.0
+ par%distance_unit = 'pc'
+
+ par%nnu_ion       = 32
+ par%tstar         = 4.0e4          ! blackbody source [K]
+ par%luminosity    = 3.177837e38    ! ionizing-band luminosity [erg/s]
+ par%abund_He      = 0.1
+ par%xHI_init      = 1.0e-3
+
+ par%gas_niter     = 150
+ par%conv_crit     = 'vol'
+ par%stop_on_noise_floor = .true.   ! stop on the Monte Carlo floor (d < 10 gas_tol, no drift in three 8-step windows)
+ par%gas_tol       = 5.0e-3
+ par%gas_tol_te    = 1.0e-2
+ par%recombination_continuum = 'transported'
+
+ par%solve_te      = .true.
+ par%te_min        = 3.0e3
+ par%te_max        = 3.0e4
+ par%use_metals    = .true.
+ par%metal_ne      = .true.
+ par%metal_heat    = .true.
+ par%atomic_dir    = '../../data/atomic'
+ par%abund_C       = 2.2e-4
+ par%abund_N       = 4.0e-5
+ par%abund_O       = 3.3e-4
+ par%abund_Ne      = 5.0e-5
+ par%abund_S       = 9.0e-6
+
+ par%dust_density_law = 'laursen09_live' ! refreshed every iteration from x_HI, x_HII
+ par%f_ion_dust    = 0.3            ! dust survival in ionized gas (the default)
+ par%f_ion_pah     = 1.0            ! the PAHs survive in ionized gas as the other grains do
+ par%relative_DGR  = 1.0
+ par%ion_add_dust  = .true.         ! dust absorption and grain heating
+ par%ion_dust_scatter = .true.
+ par%dust_sed      = .true.         ! SEDust stochastic emission of each cell
+ par%dust_emis_bands = 3.3, 7.7, 11.3, 8.0, 24.0, 70.0, 100.0, 160.0  ! band emissivities [um] -> <base>_dustemis.h5
+
+ par%emis_output     = .true.       ! <base>_emis.h5 (line emissivities)
+ par%source_geometry = 'point'
+ par%file_format     = 'hdf5'
+ par%out_file        = 'fbm_laursen09_pah1_sed.h5'
+ par%launch_sequence = 'sobol'
+ par%qmc_seed      = 12345
+/

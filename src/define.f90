@@ -1009,13 +1009,19 @@ private :: c_expm1, c_log1p
      !--- 2026-09-26, and the tests/ and results/ inputs that relied on it pin
      !--- .true.).
      logical            :: conv_drift_test = .false.
-     !--- Only with conv_crit='vol': retain decaying extrapolation, or stop
+     !--- With conv_crit='vol': retain decaying extrapolation, or stop
      !--- on a Monte Carlo floor below 10 times the tolerance after three
      !--- disjoint eight-step windows without detectable signed drift.
-     !--- Applies also to T_e when solved. Default false preserves the old
+     !--- Applies also to T_e when solved.  With conv_crit='cell' the run
+     !--- also stops when that same test (extrapolation or floor) passes on
+     !--- the cell values in place of the volume ones: max|delta x_HII| and,
+     !--- with solve_te, max|delta Te|/Te, each with the signed change of the
+     !--- cell that holds the maximum as its signed step.  It is a stopping
+     !--- rule, not a convergence criterion.
+     !--- Refused with 'cell_fraction'.  Default false preserves the old
      !--- tests. Valid for representative stationary noise; weak/correlated
      !--- drift or canceling local changes can escape the finite-window test.
-     logical            :: conv_stop_on_floor = .false.
+     logical            :: stop_on_noise_floor = .false.
      !--- abort (nonzero exit) if the gas iteration hits gas_niter without
      !--- acceptance by the selected stopping test (including an opted-in
      !--- floor stop); default off -> warn but still write the output.

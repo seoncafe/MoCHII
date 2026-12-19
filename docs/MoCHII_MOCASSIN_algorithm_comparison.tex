@@ -685,8 +685,10 @@ latest $d_T<\code{gas\_tol\_te}$
 changes in every metal stage are not extra conditions in these outer
 logical expressions (\ms{main.f90}{566--591}).
 
-\Source The optional \code{conv\_stop\_on\_floor} set to true applies to
-\code{vol} in both MoCHII versions.  Each active composition measure
+\Source The optional \code{stop\_on\_noise\_floor} set to true applies to
+\code{vol} in both MoCHII versions, and gives \code{cell} the same test
+on the cell maxima (each with the signed change of its cell) as a second
+exit.  Each active composition measure
 and solved temperature must pass either eight-update extrapolation
 ($\rho<0.95$, fitted remaining change below tolerance), or a floor test
 ($\rho\ge0.95$, latest step below ten times tolerance, and $t<2.365$
@@ -730,7 +732,7 @@ The composition and thermal tolerances are each 0.001; outer
 \code{ion\_relax} defaults to 1. Drift testing, strict convergence,
 floor stopping, and restart-history restoration default to false
 (\code{conv\_drift\_test}, \code{require\_convergence},
-\code{conv\_stop\_on\_floor}, and
+\code{stop\_on\_noise\_floor}, and
 \code{restart\_iteration\_history}, respectively;
 \ms{define.f90}{937--966,\allowbreak 1038,\allowbreak 1118--1122,\allowbreak 1281--1283}). The default
 \code{gas\_niter=0} means one fixed-state transfer, not an attempted

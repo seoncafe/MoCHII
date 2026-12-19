@@ -249,7 +249,7 @@ contains
   ! heii_cascade_mod::heii_cascade_transported), and 'transported' carries
   ! every recombination photon.
   subroutine gas_thermal_update(max_dx, max_dte, dx_vol, dte_vol, dhe_vol, &
-                                drift_vol, xhi_counts, dte_signed)
+                                drift_vol, xhi_counts, dte_signed, signed_at_max)
     use mpi
     use cellinfo_mod, only : leaf_volume, leaf_extent
     use photo_xsec, only : sigma_HI, sigma_HeI
@@ -258,9 +258,13 @@ contains
     real(kind=wp), intent(out) :: drift_vol(3)
     integer,       intent(out) :: xhi_counts(3)
     real(kind=wp), intent(out), optional :: dte_signed
+    !--- the signed changes of x_HII and of T_e/max(T_e,old, T_e,new) in the
+    !--- cells that hold max_dx and max_dte (the 'cell' floor stop)
+    real(kind=wp), intent(out), optional :: signed_at_max(2)
 
     real(kind=wp) :: nH, ne, xHI, xHeI, xHeII, xHeIII, w, vol, xHII
-    real(kind=wp) :: max_local(2), max_host(2)
+    real(kind=wp) :: max_local(2), max_host(2), signed_local(2), signed_host(2)
+    real(kind=wp) :: maxloc_local(2, 2), maxloc_host(2, 2), dcell
     real(kind=wp) :: sum_local(12), sum_host(12), metrics(9)
     real(kind=wp) :: signed_te_step, mass_te_local(2), mass_te_host(2)
     real(kind=wp) :: t0, ta, tb, dir, du, net_lo, net_mid, te
@@ -283,6 +287,7 @@ contains
     call gas_state_new_reset(.true.)
 
     max_local = 0.0_wp
+    signed_local = 0.0_wp
     sum_local = 0.0_wp
     mass_te_local = 0.0_wp
     grain_local = 0.0_wp
@@ -471,9 +476,16 @@ contains
        call neutral_hydrogen_convergence_count(gas_xHI(il), xHI_new(il), &
                                                band_path_luminosity(il) > 0.0_wp, &
                                                xhi_counts)
-       max_local(1) = max(max_local(1), abs(xHII_new(il) - gas_xHII(il)))
-       max_local(2) = max(max_local(2), abs(te_new(il) - gas_Te(il)) &
-                                        /max(te_new(il), gas_Te(il)))
+       !--- the cell maxima and the signed change of the cell that holds
+       !--- each of them (signed_at_max)
+       dcell = xHII_new(il) - gas_xHII(il)
+       if (abs(dcell) > max_local(1)) then
+          max_local(1) = abs(dcell);  signed_local(1) = dcell
+       end if
+       dcell = (te_new(il) - gas_Te(il))/max(te_new(il), gas_Te(il))
+       if (abs(dcell) > max_local(2)) then
+          max_local(2) = abs(dcell);  signed_local(2) = dcell
+       end if
        sum_local(1) = sum_local(1) + vol*abs(xHII_new(il) - gas_xHII(il))
        sum_local(2) = sum_local(2) + vol*xHII_new(il)
        sum_local(3) = sum_local(3) &
@@ -491,8 +503,18 @@ contains
        mass_te_local(2) = mass_te_local(2) + vol*nH*max(te_new(il), gas_Te(il))
     end do
 
-    call MPI_ALLREDUCE(max_local, max_host, 2, MPI_DOUBLE_PRECISION, MPI_MAX, &
-                       MPI_COMM_WORLD, ierr)
+    !--- the maxima with the rank that holds each (lowest rank on a tie), and
+    !--- the signed change there from that rank
+    maxloc_local(1, :) = max_local
+    maxloc_local(2, :) = real(mpar%p_rank, wp)
+    call MPI_ALLREDUCE(maxloc_local, maxloc_host, 2, MPI_2DOUBLE_PRECISION, &
+                       MPI_MAXLOC, MPI_COMM_WORLD, ierr)
+    max_host = maxloc_host(1, :)
+    signed_host = signed_local
+    call MPI_BCAST(signed_host(1), 1, MPI_DOUBLE_PRECISION, nint(maxloc_host(2, 1)), &
+                   MPI_COMM_WORLD, ierr)
+    call MPI_BCAST(signed_host(2), 1, MPI_DOUBLE_PRECISION, nint(maxloc_host(2, 2)), &
+                   MPI_COMM_WORLD, ierr)
     call MPI_ALLREDUCE(sum_local, sum_host, 12, MPI_DOUBLE_PRECISION, MPI_SUM, &
                        MPI_COMM_WORLD, ierr)
     call MPI_ALLREDUCE(flag_local, flag_host, 8, MPI_DOUBLE_PRECISION, MPI_SUM, &
@@ -573,6 +595,7 @@ contains
     drift_vol = metrics(7:9)
     call MPI_BCAST(signed_te_step, 1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
     if (present(dte_signed)) dte_signed = signed_te_step
+    if (present(signed_at_max)) signed_at_max = signed_host
   contains
 
     !--- a trial value of H - C must be finite to give a sign; a trial whose
