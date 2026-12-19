@@ -1170,12 +1170,16 @@ contains
   ! MOCASSIN's measure, leaves with gas, leaves whose x_HI converged, leaves
   ! no packet crossed (neutral_hydrogen_convergence_count).
   subroutine gas_equilibrium_update(max_dx, dx_vol, dhe_vol, drift_vol, &
-                                    xhi_counts)
+                                    xhi_counts, dx_signed_at_max)
     use mpi
     use octree_mod, only : amr_grid, leaf_half
     implicit none
     real(kind=wp), intent(out) :: max_dx, dx_vol, dhe_vol(2), drift_vol(3)
     integer,       intent(out) :: xhi_counts(3)
+    !--- the signed change of x_HII in the cell that holds max_dx (the
+    !--- 'cell' floor stop)
+    real(kind=wp), intent(out), optional :: dx_signed_at_max
+    real(kind=wp) :: dcell, dx_signed, maxloc_pair(2)
 
     real(kind=wp) :: T, yHe, w, vol, sums(9)
     real(kind=wp) :: nH, ne, xHI, xHeI, xHeII, xHeIII, xHII
@@ -1194,6 +1198,7 @@ contains
     !--- Separate host-shared new state; old gas state remains read-only.
     call gas_state_new_reset(.false.)
 
+    dx_signed = 0.0_wp
     max_dx  = 0.0_wp
     sums    = 0.0_wp
     xhi_counts = 0
@@ -1235,7 +1240,10 @@ contains
        call neutral_hydrogen_convergence_count(gas_xHI(il), xHI_new(il), &
                                                band_path_luminosity(il) > 0.0_wp, &
                                                xhi_counts)
-       max_dx = max(max_dx, abs(xHII_new(il) - gas_xHII(il)))
+       dcell = xHII_new(il) - gas_xHII(il)
+       if (abs(dcell) > max_dx) then
+          max_dx = abs(dcell);  dx_signed = dcell
+       end if
        vol = (2.0_wp*leaf_half(il))**3
        sums(1) = sums(1) + vol*abs(xHII_new(il) - gas_xHII(il))
        sums(2) = sums(2) + vol*xHII_new(il)
@@ -1249,8 +1257,15 @@ contains
     end do
     !--- the metrics compare with the state before this update, so they are
     !--- reduced before the new state replaces the current state
-    call MPI_ALLREDUCE(MPI_IN_PLACE, max_dx, 1, MPI_DOUBLE_PRECISION, MPI_MAX, &
-                       MPI_COMM_WORLD, ierr)
+    !--- the maximum with the rank that holds it (lowest rank on a tie), and
+    !--- the signed change there from that rank
+    maxloc_pair = [max_dx, real(mpar%p_rank, wp)]
+    call MPI_ALLREDUCE(MPI_IN_PLACE, maxloc_pair, 1, MPI_2DOUBLE_PRECISION, &
+                       MPI_MAXLOC, MPI_COMM_WORLD, ierr)
+    max_dx = maxloc_pair(1)
+    call MPI_BCAST(dx_signed, 1, MPI_DOUBLE_PRECISION, nint(maxloc_pair(2)), &
+                   MPI_COMM_WORLD, ierr)
+    if (present(dx_signed_at_max)) dx_signed_at_max = dx_signed
     call MPI_ALLREDUCE(MPI_IN_PLACE, sums, 9, MPI_DOUBLE_PRECISION, MPI_SUM, &
                        MPI_COMM_WORLD, ierr)
     !--- an integer sum is exact and the same on every rank whatever the

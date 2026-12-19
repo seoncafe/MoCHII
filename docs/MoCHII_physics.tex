@@ -2478,7 +2478,7 @@ no-heating cells whose \code{te\_min}-pinned oscillation dominates
 $\max|\Delta T_e|$ in FUV/PDR configurations.  \code{'vol'} is the
 recommended production setting; \code{'cell'} (the historical
 behavior) remains the default so the recorded gates reproduce.
-\emph{The default volume test (\code{conv\_stop\_on\_floor = F}).}
+\emph{The default volume test (\code{stop\_on\_noise\_floor = F}).}
 Under \code{'vol'} the ionization
 measures are no longer tested on their last step: with $d_n$ the step and
 $\rho$ its decay ratio, a measure passes when the drift still to come,
@@ -2525,8 +2525,14 @@ count in use (here $5{\times}10^{-3}$ and $10^{-2}$ would stop the
 loop at iteration $\sim$23); the floors scale as
 $1/\sqrt{N_{\rm packets}}$.
 \paragraph{Optional statistical floor stop.}
-With \code{par\%conv\_stop\_on\_floor = T} (default F), only
-\code{conv\_crit = 'vol'} changes.  Each applicable H/He measure and,
+With \code{par\%stop\_on\_noise\_floor = T} (default F),
+\code{conv\_crit = 'vol'} changes as follows, and \code{conv\_crit =
+'cell'} gains a second exit: a \code{'cell'} run also stops when this
+test passes on the cell values in place of the volume ones,
+$\max|\Delta x_{\rm HII}|$ and, when solved, $\max|\Delta T_e|/T_e$, each
+with the signed change of the cell that holds the maximum as its signed
+step (a stopping rule, not a convergence criterion);
+\code{'cell\_fraction'} refuses the option.  Each applicable H/He measure and,
 when solved, the $n_e$-weighted temperature measure must pass either
 the eight-update decay extrapolation ($\rho<0.95$ and fitted remaining
 change below its tolerance), or a floor test: $\rho\ge0.95$, latest
@@ -4736,7 +4742,15 @@ exact by construction:
   underestimated the hardness of the stochastic temperature spikes.)  SEDust then
   returns the emission spectrum of the grain population in this field:
   equilibrium large grains plus the full temperature-distribution solve
-  for small grains and PAHs.
+  for small grains and PAHs.  The emission sum of a stochastically heated
+  grain leaves out the temperature bins whose $P(T)\,\kappa_B(T)$ is below
+  $10^{-8}$ of the grain's largest bin (SEDust
+  \code{emission\_bin\_power\_cutoff}, fixed in \code{sedust\_mod}; $P(T)$
+  itself is solved in full).  That sum is 73--85\% of a leaf's solve time;
+  on astrodust at \code{par\%sed\_NT} $=200$ and diluted 40~kK fields over
+  4.78--100~eV the cutoff makes the leaf spectrum 1.4--1.9 times faster and
+  changes it by at most $9{\times}10^{-9}$ (band values, each spectrum
+  normalized to its power).
 \item \textbf{The single-photon bound is a property of the field.}  The
   enthalpy window of the stochastic solve is capped by the hardest photon
   the \emph{radiation field} carries, \code{hardest\_photon\_energy}$(\lambda,
