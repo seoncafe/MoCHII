@@ -46,7 +46,8 @@ module sedust_mod
 ! inputs on a 4096-leaf grid).  Outside that window every request is solved.
 !---------------------------------------------------------------------------
   use define
-  use dust_lib,        only : dust_model_t, dust_emission, dust_nlam, dust_lambda
+  use dust_lib,        only : dust_model_t, dust_emission, dust_nlam, dust_lambda, &
+                              emission_bin_power_cutoff
   !--- the grain population model is shared with gas_opacity_mod / dust_temp_mod
   !--- (grain_model_mod): the absorbed power and the reemitted spectrum then
   !--- refer to the SAME grains.  gas_opacity_setup builds it first when the
@@ -115,11 +116,26 @@ contains
     !--- the model's 'PAH' output channel (SEDust pah_channel).
     ipah_chan = dmodel%pah_channel
 
+    !--- In the emission sum of a stochastically heated grain, leave out the
+    !--- temperature bins whose P(T) kappa_B(T) is below 1e-8 of the grain's
+    !--- largest bin power (SEDust emission_bin_power_cutoff; P(T) itself is
+    !--- solved in full, and grains at equilibrium are not affected).  The
+    !--- sum is 73-85% of a leaf's solve time; measured on astrodust with
+    !--- NT = 200 and diluted 40 kK fields over 4.78-100 eV (2026-12-18,
+    !--- scratch_v1.20_claude/sedust_profile), the leaf spectrum is 1.4-1.9
+    !--- times faster and changes by at most 9e-9 (band values, each
+    !--- spectrum normalized to its power) and 8e-10 (whole spectrum above
+    !--- 1 um).  Valid for the heuristic solver, the one MoCHII uses (SEDust
+    !--- stops with any other).
+    emission_bin_power_cutoff = 1.0e-8_wp
+
     if (mpar%p_rank == 0) then
        write(*,'(a)')    ' SEDU: SEDust dust-emission model ready'
        write(*,'(2a)')   ' SEDU: model  = ', trim(dmodel%name)
        write(*,'(a,i6,a,2es11.3)') ' SEDU: grid   = ', nl_sed, &
           ' points, lambda range [um] = ', lam_sed(1), lam_sed(nl_sed)
+       write(*,'(a,es9.2,a)') ' SEDU: emission bins below ', emission_bin_power_cutoff, &
+          ' of a grain''s largest P(T) kappa_B are left out of its emission sum'
        if (ipah_chan > 0 .and. dust_law_is_laursen) write(*,'(a,i2,a)') &
           ' SEDU: leaf PAH weighting on channel', ipah_chan, ' (''PAH'')'
     end if

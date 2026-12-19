@@ -55,6 +55,12 @@ program main
   real(kind=wp)       :: dtime, max_dx, max_dte, dx_vol, dte_vol, dhe_vol(2)
   real(kind=wp)       :: drift_vol(3), dte_signed
   type(iteration_history) :: hist_te
+  !--- with conv_crit = 'cell' and stop_on_noise_floor: the histories of the
+  !--- cell maxima max|delta x_HII| and max|delta Te|/Te, each with the
+  !--- signed change of the cell that holds the maximum
+  type(iteration_history) :: hist_cell_x, hist_cell_te
+  real(kind=wp) :: cell_signed(2) = 0.0_wp
+  logical :: stopped_by_cell_history = .false.
   logical :: stopped_on_floor = .false.
   real(kind=wp)       :: thermal_t0, thermal_dt
   real(kind=wp)       :: eps_hmax, eps_hvol
@@ -221,7 +227,9 @@ program main
   ! No temperature dataset is added. Even with restored H/He histories,
   ! restart begins with an empty T_e history (8 extrapolation / 24 floor steps).
   call history_reset(hist_te)
-  if (par%conv_stop_on_floor .and. par%solve_te .and. mpar%p_rank == 0) &
+  call history_reset(hist_cell_x)
+  call history_reset(hist_cell_te)
+  if (par%stop_on_noise_floor .and. par%solve_te .and. mpar%p_rank == 0) &
      write(*,'(a)') ' FLOOR: T_e history starts empty; it is not saved in restart files.'
   max_dx = 0.0_wp;  max_dte = 0.0_wp;  dx_vol = 0.0_wp;  dte_vol = 0.0_wp
   do iter = 1, niter
@@ -232,7 +240,7 @@ program main
      if (par%solve_te) then
         thermal_t0 = MPI_WTIME()
         call gas_thermal_update(max_dx, max_dte, dx_vol, dte_vol, dhe_vol, &
-                                drift_vol, xhi_counts, dte_signed)
+                                drift_vol, xhi_counts, dte_signed, cell_signed)
         thermal_dt = MPI_WTIME() - thermal_t0
         call record_change_history()
         if (mpar%p_rank == 0) then
@@ -251,7 +259,7 @@ program main
         end if
      else
         call gas_equilibrium_update(max_dx, dx_vol, dhe_vol, drift_vol, &
-                                    xhi_counts)
+                                    xhi_counts, cell_signed(1))
         call record_change_history()
         if (mpar%p_rank == 0) then
            write(6,'(a,i4,2(a,es12.4))') &
@@ -266,7 +274,7 @@ program main
         '                  x_HI within', 100.0_wp*par%conv_xHI_tol, '%:', &
         100.0_wp*leaf_share(xhi_counts(2)), ' % of leaves,  no packet:', &
         100.0_wp*leaf_share(xhi_counts(3)), ' %'
-     if (par%conv_stop_on_floor .and. par%solve_te .and. mpar%p_rank == 0) &
+     if (par%stop_on_noise_floor .and. par%solve_te .and. mpar%p_rank == 0) &
         write(*,'(a,es14.6)') '                  signed vol delta T_e = ', dte_signed
      converged = stopping_test_passed()
      !--- distance from the fixed point, H and He (fixed_point_distance_mod):
@@ -279,9 +287,14 @@ program main
         call report_fixed_point_distance(' He0-He+', hist_dhe1)
         if (dhe_vol(2) >= 0.0_wp) &
            call report_fixed_point_distance(' He+-He2+', hist_dhe3)
-        if (par%conv_stop_on_floor .and. par%solve_te) &
+        if (par%stop_on_noise_floor .and. par%solve_te) &
            call report_fixed_point_distance(' T_e ', hist_te)
-        if (trim(par%conv_crit) == 'vol' .and. hist_dx%n < NWIN) write(6,'(a,i0,a)') &
+        if (trim(par%conv_crit) == 'cell' .and. par%stop_on_noise_floor) then
+           call report_fixed_point_distance(' max xHII', hist_cell_x)
+           if (par%solve_te) call report_fixed_point_distance(' max T_e', hist_cell_te)
+        end if
+        if ((trim(par%conv_crit) == 'vol' .or. par%stop_on_noise_floor) .and. &
+            hist_dx%n < NWIN) write(6,'(a,i0,a)') &
            '                  (the stopping test needs ', NWIN, ' iterations)'
      end if
      !--- residual of hydrogen's ionization balance on the written state,
@@ -305,16 +318,27 @@ program main
         call history_reset(hist_dhe1)    ! about the new one
         call history_reset(hist_dhe3)
         call history_reset(hist_te)
+        call history_reset(hist_cell_x)
+        call history_reset(hist_cell_te)
         stopped_on_floor = .false.
      end if
      if (converged) then
         if (mpar%p_rank == 0) then
            if (stopped_on_floor) then
               write(*,'(a,i0,a)') '     stopped on the Monte Carlo floor after ', iter, ' iterations'
-              call report_floor_stop('x_HII', hist_dx, par%gas_tol)
-              call report_floor_stop('He0-He+', hist_dhe1, par%gas_tol)
-              if (dhe_vol(2) >= 0.0_wp) call report_floor_stop('He+-He2+', hist_dhe3, par%gas_tol)
-              if (par%solve_te) call report_floor_stop('T_e', hist_te, par%gas_tol_te)
+              if (trim(par%conv_crit) == 'cell') then
+                 call report_floor_stop('max x_HII', hist_cell_x, par%gas_tol)
+                 if (par%solve_te) &
+                    call report_floor_stop('max T_e', hist_cell_te, par%gas_tol_te)
+              else
+                 call report_floor_stop('x_HII', hist_dx, par%gas_tol)
+                 call report_floor_stop('He0-He+', hist_dhe1, par%gas_tol)
+                 if (dhe_vol(2) >= 0.0_wp) call report_floor_stop('He+-He2+', hist_dhe3, par%gas_tol)
+                 if (par%solve_te) call report_floor_stop('T_e', hist_te, par%gas_tol_te)
+              end if
+           else if (stopped_by_cell_history) then
+              write(6,'(a,i4,a)') '     stopped by the extrapolation test on the cell maxima after ', &
+                 iter, ' iterations'
            else
               write(6,'(a,i4,a)') '     converged after ', iter, ' iterations'
            end if
@@ -348,7 +372,9 @@ program main
   if (converged) then
      if (stopped_on_floor) then
         run_stop_reason = 'stopped on the Monte Carlo floor'
-     else if (trim(par%conv_crit) == 'vol' .and. par%conv_stop_on_floor) then
+     else if (stopped_by_cell_history) then
+        run_stop_reason = 'converged by the extrapolation test on the cell maxima'
+     else if (trim(par%conv_crit) == 'vol' .and. par%stop_on_noise_floor) then
         run_stop_reason = 'converged by the extrapolation test'
      else if (trim(par%conv_crit) == 'vol') then
         run_stop_reason = 'converged by the requested volume tolerance test'
@@ -542,9 +568,13 @@ program main
 contains
 
   subroutine record_change_history()
-    if (par%conv_stop_on_floor .and. par%solve_te) &
+    if (par%stop_on_noise_floor .and. par%solve_te) &
        call history_push(hist_te, dte_vol, dte_signed)
     call history_push(hist_dx, dx_vol, drift_vol(1))
+    if (trim(par%conv_crit) == 'cell' .and. par%stop_on_noise_floor) then
+       call history_push(hist_cell_x, max_dx, cell_signed(1))
+       if (par%solve_te) call history_push(hist_cell_te, max_dte, cell_signed(2))
+    end if
     call history_push(hist_dhe1, dhe_vol(1), drift_vol(2))
     if (dhe_vol(2) >= 0.0_wp) then
        call history_push(hist_dhe3, dhe_vol(2), drift_vol(3))
@@ -556,10 +586,15 @@ contains
   !--- the stopping test of the gas iteration, chosen by par%conv_crit
   !--- (validated by setup_mod::read_input):
   !---   'cell'          max |delta x_HII| < gas_tol and, with solve_te,
-  !---                   max |delta Te|/Te < gas_tol_te;
-  !---   'vol'           composition_converged and, with solve_te,
-  !---                   the n_e-weighted vol |delta Te|/Te < gas_tol_te
-  !---                   by default, or the same history test with floor stopping;
+  !---                   max |delta Te|/Te < gas_tol_te; with
+  !---                   stop_on_noise_floor, or the test of 'vol'
+  !---                   (fixed_point_converged: extrapolation or floor) on
+  !---                   the cell maxima, each with the signed change of the
+  !---                   cell that holds it, in place of the volume measures;
+  !---   'vol'           volume_test_passed: composition_converged and, with
+  !---                   solve_te, the n_e-weighted vol |delta Te|/Te <
+  !---                   gas_tol_te by default, or the same history test with
+  !---                   floor stopping;
   !---   'cell_fraction' MOCASSIN's test (iteration_mod.f90, minConvergence):
   !---                   the share of leaves with gas whose x_HI changed by at
   !---                   most conv_xHI_tol (relative) is >= conv_cell_fraction;
@@ -568,24 +603,31 @@ contains
   !---                   converged; T_e, gas_tol, gas_tol_te and
   !---                   conv_drift_test do not enter it.
   logical function stopping_test_passed() result(done)
-    logical :: te_floor
+    logical :: x_floor, te_floor
     stopped_on_floor = .false.
     select case (trim(par%conv_crit))
     case ('cell')
        done = max_dx < par%gas_tol
        if (par%solve_te) done = done .and. max_dte < par%gas_tol_te
-    case ('vol')
-       done = composition_converged()
-       if (par%solve_te) then
-          if (par%conv_stop_on_floor) then
-             te_floor = .false.
-             done = fixed_point_converged(hist_te, par%gas_tol_te, &
+       !--- with stop_on_noise_floor, also the test of 'vol' (extrapolation or
+       !--- floor, fixed_point_converged) on the cell values in place of the
+       !--- volume ones: max|delta x_HII| with the signed change of its cell,
+       !--- and with solve_te max|delta Te|/Te likewise.
+       stopped_by_cell_history = .false.
+       if (.not. done .and. par%stop_on_noise_floor) then
+          done = fixed_point_converged(hist_cell_x, par%gas_tol, &
+                    par%conv_drift_test, .true., x_floor)
+          stopped_on_floor = x_floor
+          if (par%solve_te) then
+             done = fixed_point_converged(hist_cell_te, par%gas_tol_te, &
                        par%conv_drift_test, .true., te_floor) .and. done
              stopped_on_floor = stopped_on_floor .or. te_floor
-          else
-             done = done .and. dte_vol < par%gas_tol_te
           end if
+          if (.not. done) stopped_on_floor = .false.
+          stopped_by_cell_history = done
        end if
+    case ('vol')
+       done = volume_test_passed()
     case ('cell_fraction')
        done = leaf_share(xhi_counts(2)) >= par%conv_cell_fraction
     case default
@@ -593,6 +635,24 @@ contains
                       trim(par%conv_crit)//''' has no stopping test.')
     end select
   end function stopping_test_passed
+
+  !--- the 'vol' test: composition_converged and, with solve_te, the
+  !--- n_e-weighted T_e step (or its history test with stop_on_noise_floor);
+  !--- sets stopped_on_floor when a measure passed on its floor.
+  logical function volume_test_passed() result(done)
+    logical :: te_floor
+    done = composition_converged()
+    if (par%solve_te) then
+       if (par%stop_on_noise_floor) then
+          te_floor = .false.
+          done = fixed_point_converged(hist_te, par%gas_tol_te, &
+                    par%conv_drift_test, .true., te_floor) .and. done
+          stopped_on_floor = stopped_on_floor .or. te_floor
+       else
+          done = done .and. dte_vol < par%gas_tol_te
+       end if
+    end if
+  end function volume_test_passed
 
   !--- a count of leaves over the leaves with gas, xhi_counts(1) (0 when
   !--- the grid has no gas, as MOCASSIN's percentage of an empty grid)
@@ -625,14 +685,14 @@ contains
   logical function composition_converged() result(done)
     logical :: h_done, he_done, he3_done, h_floor, he_floor, he3_floor
     h_done = fixed_point_converged(hist_dx, par%gas_tol, par%conv_drift_test, &
-                                  par%conv_stop_on_floor, h_floor)
+                                  par%stop_on_noise_floor, h_floor)
     he_done = fixed_point_converged(hist_dhe1, par%gas_tol, par%conv_drift_test, &
-                                   par%conv_stop_on_floor, he_floor)
+                                   par%stop_on_noise_floor, he_floor)
     done = h_done .and. he_done
     stopped_on_floor = h_floor .or. he_floor
     if (dhe_vol(2) >= 0.0_wp) then
        he3_done = fixed_point_converged(hist_dhe3, par%gas_tol, par%conv_drift_test, &
-                                       par%conv_stop_on_floor, he3_floor)
+                                       par%stop_on_noise_floor, he3_floor)
        done = done .and. he3_done
        stopped_on_floor = stopped_on_floor .or. he3_floor
     end if
@@ -669,7 +729,7 @@ contains
     logical :: available
     character(len=40) :: tail
     call fixed_point_distance(h, rho, dist, available)
-    if (par%conv_stop_on_floor .and. .not. available) call floor_statistics(h, rho, ts)
+    if (par%stop_on_noise_floor .and. .not. available) call floor_statistics(h, rho, ts)
     call net_drift(h, smean, tstat)
     write(tail,'(a,es10.2,a,f7.2)') ' s = ', smean, ' t = ', min(tstat, 9999.0_wp)
     if (available) then
