@@ -22,8 +22,6 @@ program main
   use raytrace_amr_mod,only : slab_walk_report
   use ionizing_field_mod, only : ionizing_field_setup, ionizing_field_and_rates
   use gas_rates_mod,   only : gas_rates_write, &
-                              gamma_HI, gamma_HeI, gamma_HeII, &
-                              heat_HI, heat_HeI, heat_HeII, &
                               run_converged, run_iters, run_final_dx, &
                               run_final_dte, run_state_solved_in_field, run_stop_reason
   use ion_balance_mod, only : gas_equilibrium_update, &

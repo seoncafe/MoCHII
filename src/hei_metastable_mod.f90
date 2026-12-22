@@ -169,12 +169,16 @@ module hei_metastable_mod
   !--- Sum(path_lum sigma_3(E) (1 - IP_3/E)), rank local then reduced, and
   !--- the rates [s^-1] and heating [erg s^-1 per 2^3S atom] they give.
   real(kind=wp), allocatable :: phi3_path(:), heat3_path(:)
-  !--- Distinct node-shared sums; packet scoring remains private.
-  real(kind=wp), pointer, contiguous :: phi3_sum(:) => null(), heat3_sum(:) => null()
-  type(shared_owner) :: path_sum_owner(2)
-  !--- the rates are the same on every rank: node-shared (2026-10-12)
+  !--- node-shared (2026-10-12), the same on every rank:
+  !--- phi3_sum   Sum(path_lum sigma_3/(h nu)) of the last reduced pass;
+  !--- phi3_leaf  the rate Phi_3, kept apart from phi3_sum because the He I
+  !---            diffuse emission of a pass (diffuse_mod) reads the Phi_3 of
+  !---            the previous pass;
+  !--- heat3_leaf the heating rate, formed in place in its reduced path sum
+  !---            (hei_metastable_path_reduce).
+  real(kind=wp), pointer, contiguous :: phi3_sum(:) => null()
   real(kind=wp), pointer, contiguous :: phi3_leaf(:) => null(), heat3_leaf(:) => null()
-  type(shared_owner) :: phi3_owner(2)
+  type(shared_owner) :: phi3_sum_owner(1), phi3_owner(1), heat3_owner(1)
 
   real(kind=wp), parameter :: kb_eV = kboltz_cgs / ev2erg    ! [eV/K]
 
@@ -380,21 +384,27 @@ contains
     if (associated(phi3_leaf)) then
        if (size(phi3_leaf) /= n) call phi3_leaf_free()
     end if
-    if (.not. associated(phi3_leaf)) then
-       call allocate_shared(phi3_owner(1), phi3_leaf, [n])
-       call allocate_shared(phi3_owner(2), heat3_leaf, [n])
+    if (.not. associated(phi3_leaf)) call allocate_shared(phi3_owner(1), phi3_leaf, [n])
+    if (associated(heat3_leaf)) then
+       if (size(heat3_leaf) /= n) call heat3_leaf_free()
     end if
+    if (.not. associated(heat3_leaf)) call allocate_shared(heat3_owner(1), heat3_leaf, [n])
   end subroutine phi3_leaf_windows
 
   subroutine phi3_leaf_free()
     if (.not. shared_is_live(phi3_owner(1))) return
-    call phi3_leaf_sync()
+    call publish_shared(phi3_owner)
     call free_shared(phi3_owner(1), phi3_leaf)
-    call free_shared(phi3_owner(2), heat3_leaf)
   end subroutine phi3_leaf_free
 
+  subroutine heat3_leaf_free()
+    if (.not. shared_is_live(heat3_owner(1))) return
+    call publish_shared(heat3_owner)
+    call free_shared(heat3_owner(1), heat3_leaf)
+  end subroutine heat3_leaf_free
+
   subroutine phi3_leaf_sync()
-    call publish_shared(phi3_owner)
+    call publish_shared([phi3_owner, heat3_owner])
   end subroutine phi3_leaf_sync
 
   !=========================================================================
@@ -408,10 +418,10 @@ contains
     call hei_metastable_load()
     if (allocated(phi3_path)) deallocate(phi3_path, heat3_path)
     call phi3_leaf_free()
-    if (shared_is_live(path_sum_owner(1))) call free_shared(path_sum_owner(1), phi3_sum)
-    if (shared_is_live(path_sum_owner(2))) call free_shared(path_sum_owner(2), heat3_sum)
-    call allocate_shared(path_sum_owner(1), phi3_sum, [nleaf])
-    call allocate_shared(path_sum_owner(2), heat3_sum, [nleaf])
+    call heat3_leaf_free()
+    if (shared_is_live(phi3_sum_owner(1))) call free_shared(phi3_sum_owner(1), phi3_sum)
+    call allocate_shared(phi3_sum_owner(1), phi3_sum, [nleaf])
+    call allocate_shared(heat3_owner(1), heat3_leaf, [nleaf])
     allocate(phi3_path(nleaf), heat3_path(nleaf))
     phi3_path  = 0.0_wp
     heat3_path = 0.0_wp
@@ -420,7 +430,7 @@ contains
   subroutine hei_metastable_path_reset()
     if (.not. associated(phi3_sum)) return
     if (.not. allocated(phi3_path)) &
-       allocate(phi3_path(size(phi3_sum)), heat3_path(size(heat3_sum)))
+       allocate(phi3_path(size(phi3_sum)), heat3_path(size(phi3_sum)))
     phi3_path  = 0.0_wp
     heat3_path = 0.0_wp
   end subroutine hei_metastable_path_reset
@@ -436,23 +446,24 @@ contains
   end subroutine hei_metastable_path_score
 
   !--- sum over the ranks, then turn Sum(path_lum coeff) into
-  !--- Int 4 pi J_nu coeff dnu in each leaf, as for Gamma_i.
+  !--- Int 4 pi J_nu coeff dnu in each leaf, as for Gamma_i; the heating in
+  !--- place.
   subroutine hei_metastable_path_reduce()
     integer :: il, n
     real(kind=wp) :: fac
     if (.not. allocated(phi3_path)) return
-    n = size(phi3_path)
-    call sum_into_shared(phi3_path, path_sum_owner(1))
-    call sum_into_shared(heat3_path, path_sum_owner(2))
+    call sum_into_shared(phi3_path, phi3_sum_owner(1))
+    call sum_into_shared(heat3_path, heat3_owner(1))
+    deallocate(phi3_path, heat3_path)
+    n = size(phi3_sum)
     call phi3_leaf_windows(n)
     call phi3_leaf_sync()
     do il = shared_host_rank() + 1, n, shared_host_size()
        fac = 1.0_wp/(leaf_volume(il)*par%distance2cm**2)
        phi3_leaf(il)  = phi3_sum(il)*fac
-       heat3_leaf(il) = heat3_sum(il)*fac
+       heat3_leaf(il) = heat3_leaf(il)*fac
     end do
     call phi3_leaf_sync()
-    deallocate(phi3_path, heat3_path)
   end subroutine hei_metastable_path_reduce
 
   !=========================================================================
@@ -654,8 +665,8 @@ contains
 
   subroutine hei_metastable_release()
     call phi3_leaf_free()
-    if (shared_is_live(path_sum_owner(1))) call free_shared(path_sum_owner(1), phi3_sum)
-    if (shared_is_live(path_sum_owner(2))) call free_shared(path_sum_owner(2), heat3_sum)
+    call heat3_leaf_free()
+    if (shared_is_live(phi3_sum_owner(1))) call free_shared(phi3_sum_owner(1), phi3_sum)
     if (allocated(phi3_path)) deallocate(phi3_path, heat3_path)
   end subroutine hei_metastable_release
 

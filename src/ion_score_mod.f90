@@ -42,7 +42,8 @@ module ion_score_mod
 
   public :: ion_score_setup, ion_score_resize, ion_score_reset
   public :: score_ion_path, ion_score_reduce
-  public :: ion_score_apply_hhe
+  public :: ion_score_apply_hhe, ion_score_rates_publish
+  public :: heat_HI, heat_HeI, heat_HeII
   public :: ion_score_apply_dust_heat
   public :: band_path_luminosity
   public :: ion_score_apply_sec
@@ -111,7 +112,19 @@ module ion_score_mod
                                                    ! energy deposited above 30 eV,
                                                    ! by absorber and energy node.
   ! Private paths are transport scores only; published sums serve all readers.
+  !--- hhe_rate_sum (NHHE, nleaf), node-shared: the path sums of the last
+  !--- reduced pass.  Rows I_GHI..I_GHEII stay path sums until the next
+  !--- reduction (previous_photoionizations reads them after the rates are
+  !--- formed and in the next pass); rows I_HHI..I_HHEII are the path sums
+  !--- from the reduction until ion_score_apply_hhe multiplies them in place
+  !--- into the photoheating rates [erg/s per absorber particle] heat_HI,
+  !--- heat_HeI, heat_HeII (gas_rates_mod), which those rows hold until the
+  !--- next reduction: nothing reads them in between.
   real(kind=wp), pointer, contiguous :: hhe_rate_sum(:,:) => null()
+  !--- the photoheating rates: views of rows I_HHI, I_HHEI, I_HHEII of
+  !--- hhe_rate_sum, associated with it and nullified when it is freed
+  real(kind=wp), pointer :: heat_HI(:) => null(), heat_HeI(:) => null(), &
+                            heat_HeII(:) => null()
   real(kind=wp), pointer, contiguous :: band_path_sum(:) => null()
   real(kind=wp), pointer, contiguous :: sec_ion_sum(:,:) => null()
   type(shared_owner) :: score_result_owner(3)
@@ -292,6 +305,9 @@ contains
     allocate(hhe_rate_path(NHHE,nleaf))
     hhe_rate_path = 0.0_wp
     call allocate_shared(score_result_owner(1), hhe_rate_sum, [NHHE, nleaf])
+    heat_HI   => hhe_rate_sum(I_HHI,:)
+    heat_HeI  => hhe_rate_sum(I_HHEI,:)
+    heat_HeII => hhe_rate_sum(I_HHEII,:)
     allocate(band_path(nleaf))
     band_path = 0.0_wp
     call allocate_shared(score_result_owner(2), band_path_sum, [nleaf])
@@ -1009,12 +1025,18 @@ contains
     end do
   end subroutine ion_score_report_ledger
 
-  subroutine ion_score_apply_hhe(gHI, gHeI, gHeII, hHI, hHeI, hHeII)
+  !--- The H/He rates of the reduced pass: the photoionization rates
+  !--- Gamma [s^-1] into gHI, gHeI, gHeII, and the photoheating rates formed
+  !--- in place in rows I_HHI..I_HHEII of hhe_rate_sum (heat_HI, heat_HeI,
+  !--- heat_HeII).  The node's ranks take disjoint leaves;
+  !--- ion_score_rates_publish publishes the rows once every writer of the
+  !--- node (diffuse_mod::diffuse_apply_hei_584 too) has finished.  Call
+  !--- once after each reduction: a second call would normalize twice.
+  subroutine ion_score_apply_hhe(gHI, gHeI, gHeII)
     use cellinfo_mod, only : leaf_volume
     implicit none
     !--- inout: each rank writes its share of a node-shared array
     real(kind=wp), intent(inout) :: gHI(:), gHeI(:), gHeII(:)
-    real(kind=wp), intent(inout) :: hHI(:), hHeI(:), hHeII(:)
     real(kind=wp) :: fac
     integer :: il
 
@@ -1026,11 +1048,15 @@ contains
        gHI(il)   = hhe_rate_sum(I_GHI,il)*fac
        gHeI(il)  = hhe_rate_sum(I_GHEI,il)*fac
        gHeII(il) = hhe_rate_sum(I_GHEII,il)*fac
-       hHI(il)   = hhe_rate_sum(I_HHI,il)*fac
-       hHeI(il)  = hhe_rate_sum(I_HHEI,il)*fac
-       hHeII(il) = hhe_rate_sum(I_HHEII,il)*fac
+       hhe_rate_sum(I_HHI,il)   = hhe_rate_sum(I_HHI,il)*fac
+       hhe_rate_sum(I_HHEI,il)  = hhe_rate_sum(I_HHEI,il)*fac
+       hhe_rate_sum(I_HHEII,il) = hhe_rate_sum(I_HHEII,il)*fac
     end do
   end subroutine ion_score_apply_hhe
+
+  subroutine ion_score_rates_publish()
+    call publish_shared(score_result_owner(1:1))
+  end subroutine ion_score_rates_publish
 
   !--- Sum(path_lum) [erg/s * code length] of the last reduced pass in
   !--- leaf il over every band the gas iteration transports (band_path):
@@ -1337,6 +1363,7 @@ contains
     if (shared_is_live(absorbed_owner(1))) call free_shared(absorbed_owner(1), gas_absorbed_power)
     absorbed_field_valid = .false.
     call publish_shared(score_result_owner)
+    nullify(heat_HI, heat_HeI, heat_HeII)
     if (shared_is_live(score_result_owner(1))) call free_shared(score_result_owner(1), hhe_rate_sum)
     if (shared_is_live(score_result_owner(2))) call free_shared(score_result_owner(2), band_path_sum)
     if (shared_is_live(score_result_owner(3))) call free_shared(score_result_owner(3), sec_ion_sum)

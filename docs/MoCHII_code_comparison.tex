@@ -1090,8 +1090,8 @@ absorbs the ground-capture photons where they are made, and
 gives hydrogen its share of the He\,\textsc{i} and He\,\textsc{ii}
 recombination photons that can ionize it (Osterbrock \& Ferland 2006,
 eqs.~2.24--2.25 and sec.~2.5).  \code{'transported'} (the default since 2026-09-26) uses case A and emits
-diffuse packets from an emission table rebuilt each iteration from the
-current state: the H\,\textsc{ii}, He\,\textsc{ii} and He\,\textsc{iii}
+diffuse packets from a leaf distribution rebuilt each iteration from the
+current state, the channel computed from the state of the leaf at launch: the H\,\textsc{ii}, He\,\textsc{ii} and He\,\textsc{iii}
 ground continua, the He\,\textsc{i} excited cascade (19.82~eV, resonance-escaping 584~\AA{},
 two-photon) and the He\,\textsc{iii} case-B cascade (free--bound into
 $n\ge2$, 40.8-eV Ly$\alpha$, two-photon), the last two on by default in this
@@ -3340,8 +3340,7 @@ ionizing photons beyond the ground continuum already carried
   with its ionizing probability precomputed.
 \end{itemize}
 
-Implementation is the \code{hei\_diffuse} pattern verbatim: a fifth
-channel in \code{dif\_ch} weighted by the case-B \HeIII{}
+Implementation is the \code{hei\_diffuse} pattern verbatim: a fifth diffuse emission channel weighted by the case-B \HeIII{}
 recombination rate in each leaf, branch fractions from the hydrogenic
 $2{\rm s}/2{\rm p}$ cascade shares (Osterbrock \& Ferland tables),
 energies fixed (Ly$\alpha$), threshold-plus-exponential (Balmer

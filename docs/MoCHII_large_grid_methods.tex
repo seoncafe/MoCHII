@@ -49,7 +49,8 @@ data, and which changes to \MoCHII\ were considered. The limiting quantity
 is memory. Every MPI rank of \MoCHII\ holds private copies of the path
 estimators (80 bytes for each cell in a hydrogen and helium run, 80\,GiB
 for each rank at $\cube{1024}$), and the node-shared state adds about 47
-real64 values for each cell (376\,GiB). \CMac\ keeps one copy of 39 real64
+real64 values for each cell (376\,GiB; 23 values, 184\,GiB, since the
+changes of December 21--22, 2026). \CMac\ keeps one copy of 39 real64
 values for each cell, whatever the number of threads; its authors report
 that a typical node of about 200\,GB holds a $\cube{512}$ grid and that
 they ran a $\cube{1024}$ grid on a 1.5\,TB node. The version of \CMac\
@@ -66,9 +67,9 @@ arrays, because their reduction is no longer needed. Accumulating the
 sums in real32 loses up to 1 percent in the cells next to a source once a
 cell receives more than about $2^{24}$ increments, so the sums must stay
 real64; real32 is acceptable only for the stored state. Array counts were
-read from the allocation statements; time estimates are extrapolations
-from one existing log. Apart from the compiled sizes of the \CMac\ cell,
-nothing here is a new measurement.
+read from the allocation statements. No $\cube{1024}$ run was made: the
+largest measurements are at $\cube{512}$, and every figure at $\cube{1024}$
+is an extrapolation.
 \end{abstract}
 \tableofcontents
 
@@ -78,16 +79,16 @@ Statements are labeled by their basis:
 \begin{description}[leftmargin=2.1em,style=nextline,itemsep=2pt]
 \item[Source reading] A statement read from source code or from the
 published paper. \MoCHII\ references are to
-\path{MoCHII_v1.20/src/} as of December 19, 2026, before the change of
-grid construction made on December 21 (Section~\ref{sec:grid}), which
-the inventory of Section~\ref{sec:mochii} does not yet reflect; \CMac\ references are to
+\path{MoCHII_v1.20/src/} as of December 19, 2026. The inventory of
+Section~\ref{sec:mochii} describes that state, before the changes of grid
+construction (Section~\ref{sec:grid}) and of the stored values
+(Section~\ref{sec:lean}) made on December 21--22; \CMac\ references are to
 the local copy \path{~/RT_Codes/CMacIonize/CMacIonize-master/src/} (the
 master branch as downloaded in January 2024, which is still the head of
 the public repository; Section~\ref{sec:fork}).
 \item[Quoted measurement] A number taken from an existing run log, not
 measured for this memo.
-\item[Measured] A number obtained for this memo (only the sizes of the
-\CMac\ cell in Section~\ref{sec:fork}).
+\item[Measured] A number obtained for this memo.
 \item[Inference] An estimate derived from the two kinds above.
 \end{description}
 The two papers that describe \CMac\ (Vandenbroucke \& Wood 2018;
@@ -972,22 +973,78 @@ the ranks to OpenMP threads.
 \FloatBarrier
 \subsection{Fewer stored values for each cell}
 \label{sec:lean}
-\Inferred With the estimators accumulated in shared memory, the 47 shared
-values of Table~\ref{tab:inventory} can be reduced as follows. These are
-candidates read from the allocations; the uses of each array were not
-examined in full.
+\Source The 47 shared values of Table~\ref{tab:inventory} hold several
+quantities twice. Four reductions were identified; all are now in v1.00,
+v1.10, and v1.20 (December 21--22, 2026), as far as the readers of each
+array allow. The counts are for v1.20 with \code{diffuse\_launch =
+'leaf\_emissivity'}.
 \begin{itemize}[itemsep=2pt]
-\item Keep the path sums and the normalized rates in one array, as \CMac\
-does: $-6$ (H and He rates) and $-2$ (He\,\textsc{i} $2^{3}$S).
-\item Update the gas state in place instead of in a second set of arrays:
-$-7$. The present code keeps the old state unchanged until every measure
-of the change has been formed.
-\item Compute the channel shares of the diffuse emission at launch from
-the state instead of storing \code{dif\_ch} and \code{dif\_hei}: $-12$.
-\item Store the dust opacity once: $-1$.
+\item \emph{Path sums and rates in one array, as \CMac\ does: $-4$.} The
+three photoheating rates and the He\,\textsc{i} $2^{3}$S heating are formed
+in place in the reduced path sums. The photoionization rates stay
+separate ($+3$), because \code{absorption\_reemission} reads the raw sums
+again in the next pass (\code{previous\_photoionizations}), and so does the
+$2^{3}$S photoionization rate ($+1$), because the diffuse emission of a pass
+uses the rate of the previous one. v1.00 does not have
+\code{absorption\_reemission} and merges the three photoionization rates
+too.
+\item \emph{Gas state updated in place: $-7$} ($-6$ at a fixed
+temperature). A rank stores the new state of a cell over the old one after
+it has formed the measures of the change of that cell; a cell solve reads
+no other cell. With several nodes the hosts then exchange the cells that
+their ranks solved, in blocks.
+\item \emph{Channel luminosities of the diffuse emission computed where
+they are needed: $-11$.} The launch and the leaf CDF call one routine
+(\code{leaf\_channel\_emission}). The CDF stays stored ($+1$), and so does
+the local absorption of 584\,\AA\ photons ($+1$): computing it again for
+every cell added about 8\,s to each pass at $\cube{512}$.
+\item \emph{Dust opacity: $-2$ without dust, $-1$ with dust}
+(Section~\ref{sec:grid}).
 \end{itemize}
-That leaves 19 values, 152\,GiB at $\cube{1024}$, which fits a 251\,GB
-node.
+That leaves 23 values without dust (20 in v1.00), 184\,GiB at
+$\cube{1024}$, where the first estimate of this memo was 19 values and
+152\,GiB. Under \code{absorption\_reemission} the channel luminosities stay
+stored, because the rate file records the emission that the last pass
+transported; there the change saves 13 values instead of 21. The three
+versions stay at this state; further reductions are left to a separate
+version, v1.30.
+
+\Direct \emph{Memory.} At $\cube{512}$ (hydrogen and helium, fixed
+temperature, 36 ranks on one node) the shared memory of the node fell from
+45.0 to 24.0\,GiB, 21 values for each cell. Both figures include about
+1\,GiB beyond the counted arrays.
+
+\Direct \emph{Results.} Built with value-safe floating-point options, the
+code before and after gives identical output files in 29 pairs of runs with
+8 ranks over the three versions (hydrogen and helium, metals with solved
+temperature, dust, a refined grid, clumps, a restart, and
+\code{absorption\_reemission}) and in 4 pairs on two nodes with 5 and 3
+ranks. After the 584\,\AA\ absorption was stored again, 17 of the pairs with
+8 ranks were run again and are identical as well. With the production options the reordered sums differ by at most
+$3.9\times10^{-10}$ of the largest value of each array. The $\cube{512}$ runs were
+stopped before their output, so the results were not compared at that
+size.
+
+\Source An independent review of the three versions (Codex, December 22,
+2026) found no change of the physical solution. It noted that the rates formed
+in place are not contiguous in memory, so that writing one to the rate file
+needs a contiguous copy on world rank 0 (8\,GiB at $\cube{1024}$; the path
+sums of that rank have been released by then). \Direct The compiler put
+that copy on the stack, and a $\cube{128}$ run with a stack of 8\,MiB
+stopped with a segmentation fault; the copy is now made on the heap, one
+rate at a time, and the same run completes in the three versions.
+
+\Direct \emph{Time} (36 ranks). At $\cube{512}$ a pass takes
+$-1$ and $-4$ percent (172.4 to 170.1\,s and 164.0 to 157.9\,s in two pairs
+of runs, whose scatter is about 5 percent), and the gas update falls from
+18.8 and 18.3\,s to 14.6 and 15.9\,s. Within the pass the build of the
+diffuse emission becomes shorter (20 to 14\,s). These two pairs were run
+before the 584\,\AA\ absorption was stored again, when the formation of
+the rates had become longer (1.5 to 9.2\,s); with that value stored it
+takes 1.4\,s, and a pass 155.3\,s, in one run on the same server. At $\cube{128}$, where the packets are many for each cell, a pass
+takes 6 percent more, since every diffuse packet computes the channel
+luminosities of its cell; with metals and a solved temperature the
+difference is below 1 percent.
 
 \subsection{Grid construction}
 \label{sec:grid}
@@ -1092,10 +1149,11 @@ rates).
 \Source An element of $s$ stages keeps, for each cell, the
 photoionization rates and heating rates of its $s-1$ ionizable stages,
 its $s$ stage fractions (\src{species_mod.f90}{449--451}), and $2(s-1)$
-path sums (\src{species_mod.f90}{631--632}), which are private to each
-rank now and become shared with shared accumulation: $5s-4$ values, 31 for
+path sums (\src{species_mod.f90}{631--632}), which exist in every rank and,
+reduced, once in shared memory: $5s-4$ shared values, 31 for
 seven stages and 16 for stages I--IV. Merging the sums with the rates, as
-for hydrogen and helium in Section~\ref{sec:lean}, leaves $3s-2$.
+for the heating of hydrogen and helium in Section~\ref{sec:lean}, would
+leave $3s-2$; this has not been done for metals.
 
 \Inferred With shared accumulation and merged sums and rates a
 seven-stage metal needs 19 values (12 rates, 7 stage fractions); limited
@@ -1104,9 +1162,10 @@ to stages I--IV it needs 10. For five metals at $\cube{1024}$:
 \item seven stages: 95 values, 760\,GiB;
 \item stages I--IV: 50 values, 400\,GiB;
 \item stages I--IV with the twelve rate sums in real64 and the four
-fractions in real32 (Section~\ref{sec:real32}): 320\,GiB, or 432\,GiB
-together with the 19 values of Section~\ref{sec:lean} stored the same way
-(the nine accumulated sums in real64, the other ten in real32: 112\,GiB).
+fractions in real32 (Section~\ref{sec:real32}): 320\,GiB, or 448\,GiB
+together with the 23 values of Section~\ref{sec:lean} stored the same way
+(the nine accumulated sums in real64, the other fourteen in real32:
+128\,GiB).
 \end{itemize}
 The last case fits a 503\,GB node and not a 251\,GB node. Without metals
 there is no line cooling and the electron temperature cannot be solved,
@@ -1151,15 +1210,16 @@ ranks on a node; one real64 value for each cell is 8\,GiB.}
 \midrule
 1 & One shared copy of the path sums instead of one in each rank
 (Sections~\ref{sec:shared} and~\ref{sec:time128}) & 72\,GiB for each rank;
-5.1\,TiB with 72 ranks & none & tested at $\cube{128}$; $\cube{512}$
-running \\
+5.1\,TiB with 72 ranks & none & tested at $\cube{128}$ and $\cube{512}$ in
+a copy of the source; not in the three versions \\
 2 & Remove the other arrays held by each rank: the transient arrays of
 grid construction (Section~\ref{sec:grid}) and \code{heat\_dust} when
 dust is off & 52 and 8\,GiB for each rank & none & implemented \\
 3 & Store fewer values for each cell: sums and rates in one array, the
 state updated in place, the shares of the diffuse emission computed at
-launch (Section~\ref{sec:lean}) & 376 to 152\,GiB & none; the order of
-some operations changes & not implemented \\
+launch (Section~\ref{sec:lean}) & 360 to 184\,GiB without dust & none;
+the order of some operations changes & implemented for hydrogen and helium
+\\
 4 & Store in real32 the values that are not accumulated
 (Section~\ref{sec:real32}) & half of those arrays & none for the state;
 accumulated sums lose up to 1 percent near a source, so they stay real64
@@ -1175,7 +1235,8 @@ of $N$ nodes & none & not designed \\
 
 \Inferred Ways 1 and 2 are a precondition: without them a
 $\cube{1024}$ run holds no more than one or two ranks on a 503\,GB node.
-Way 3 brings hydrogen and helium within a 251\,GB node. Ways 4 and 5 are
+Way 2 is done; way 1 remains. Way 3 brings hydrogen and helium within a
+251\,GB node once way 1 is in place. Ways 4 and 5 are
 what metals need. Only way 6 goes past the memory of one node; ways 1 to
 5 all fit the whole grid into one node.
 
@@ -1196,21 +1257,23 @@ merged).}
 Ways applied & H, He & Room for metals & Examples that fit \\
 \midrule
 1 only & $376+60R$\,GiB & none with 72 ranks & -- \\
-1 and 2 & 376\,GiB & about 70\,GiB & one element, stages I--IV,
+1 and 2 & 360\,GiB & about 80\,GiB & one element, stages I--IV,
 merged and mixed \\
-1, 2, and 3 & 152\,GiB & about 290\,GiB & real64: three elements I--IV
-(merged); mixed: four elements I--IV or two I--VII \\
-1, 2, 3, H and He state in real32 & 112\,GiB & about 330\,GiB & mixed:
-five elements I--IV \\
+1, 2, and 3 & 184\,GiB & about 258\,GiB & real64: three elements I--IV
+(merged); mixed: four elements I--IV (256\,GiB) or two I--VII \\
+1, 2, 3, H and He state in real32 & 128\,GiB & about 315\,GiB & mixed:
+four elements I--IV; five take 320\,GiB, slightly above the margin
+adopted here \\
 \bottomrule
 \end{tabular}
 \end{table}
-On a 251\,GB node, with ways 1 to 3, about 70\,GiB remains, one element.
-Five elements C, N, O, Ne, and S in stages I--IV (432\,GiB in all with
+On a 251\,GB node, with ways 1 to 3, about 35\,GiB remains, less than the
+64\,GiB of one element of stages I--IV.
+Five elements C, N, O, Ne, and S in stages I--IV (448\,GiB in all with
 the state in real32, Section~\ref{sec:metals}) cover every coolant ion of
 \CMac\ and the additional O and Ne stages of the fork of
-Section~\ref{sec:fork}; they fit a 503\,GB node with a margin of about 15
-percent. Storing the accumulated sums in real32, which would leave more
+Section~\ref{sec:fork}; they fit a 503\,GB node with a margin of about 10
+percent, the memory of the 72 ranks included. Storing the accumulated sums in real32, which would leave more
 room, is excluded by Section~\ref{sec:real32test}.
 
 \Inferred The atomic levels and the processes cost almost no memory.
@@ -1530,8 +1593,9 @@ layout that keeps the nine values of a cell together
 (Section~\ref{sec:shared}, deferred) and a spread placement of the windows
 address these. \code{unsynchronized} is excluded; the combining table is
 not worth its cost; the sums stay real64 (Section~\ref{sec:real32test}). At $\cube{512}$ a
-run with 72 ranks is limited by the memory of grid construction, not by
-the tallies (Table~\ref{tab:mem512}).
+run with 72 ranks was limited by the memory of grid construction, not by
+the tallies (Table~\ref{tab:mem512}); that memory has since been removed
+(Section~\ref{sec:grid}).
 
 \subsection{real32 in converged runs}
 \label{sec:real32test}
@@ -1606,24 +1670,21 @@ whether it fits.}
 \toprule
 State of the code & Memory & 251\,GB & 503\,GB \\
 \midrule
-v1.20 & $376+80R$\,GiB & no & one rank \\
-Shared accumulation, grid construction changed (the latter done) & $376+8R$\,GiB & no & up to 10 ranks \\
-In addition, \code{heat\_dust} only when dust is on (done) & 376\,GiB & no & yes \\
-In addition, the reductions of Section~\ref{sec:lean} & 152\,GiB & yes & yes \\
-In addition, five metals, stages I--IV; sums in real64, the rest in real32 & 432\,GiB & no & yes \\
+v1.20 on December 19, 2026 & $376+80R$\,GiB & no & one rank \\
+Grid construction changed, dust arrays only with dust (done) & $360+72R$\,GiB & no & one rank \\
+In addition, the reductions of Section~\ref{sec:lean} (done; the present code) & $184+72R$\,GiB & no & three ranks \\
+In addition, shared accumulation (not in the three versions) & 184\,GiB & yes & yes \\
+In addition, five metals, stages I--IV; sums in real64, the rest in real32 & 448\,GiB & no & yes \\
 \bottomrule
 \end{tabular}
 \end{table}
-Shared accumulation removes nine of the ten private values of
-Table~\ref{tab:inventory}. The tenth, \code{heat\_dust}, is not a path sum:
-every rank allocates it and sets it to zero even when dust is off
-(\src{gas_rates_mod.f90}{117--118}), 8\,GiB for each rank at
-$\cube{1024}$, so it must also be removed or shared.
+The nine private path sums that remain in every rank (72\,GiB for each
+rank) are what shared accumulation removes; it is the one step still
+needed before a node of the present servers can hold the grid.
 
 Not determined: the cost of the shared schemes with 72 ranks
 at $\cube{512}$ and with the shared windows spread over both NUMA nodes;
-which arrays make the memory of grid construction; whether every array of
-Section~\ref{sec:lean} can in fact be removed; the cost of transport on a
+the cost of transport on a
 working set of this size; where the time of the gas update is spent; the
 output and input paths for $2^{30}$ cells; and the configuration with
 which McCallum et al.\ ran \CMac: the commit, the build options, and the
@@ -1633,7 +1694,7 @@ cells).
 
 A practical first step that needs no change of the storage is a
 $\cube{512}$ hydrogen and helium run, which the present code can hold with
-about 19 ranks on a 251\,GB node, to exercise the two missing
+about 20 ranks on a 251\,GB node, to exercise the two missing
 capabilities (88 sources and the all-sky interior observer) at a
 resolution that the reference paper found to agree with $\cube{1024}$
 within 2 percent of the photon budget.
