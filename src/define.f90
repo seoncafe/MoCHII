@@ -213,24 +213,6 @@ private :: c_expm1, c_log1p
      real(kind=wp) :: I,Q,U,V
   end type photon_type
 
-! cylindrical grid type
-! nr, np, nz          - number of cells
-! rface, pface, zface - locations of cell faces
-! opacity             - opacity per unit length
-  type grid_type
-     integer :: nx,ny,nz
-     integer :: i0 = 0, j0 = 0, k0 = 0
-     real(kind=wp) :: rmax
-     real(kind=wp) :: xmin,xmax,xrange
-     real(kind=wp) :: ymin,ymax,yrange
-     real(kind=wp) :: zmin,zmax,zrange
-     real(kind=wp) :: dx,dy,dz
-     real(kind=wp), pointer :: xface(:)      => null()
-     real(kind=wp), pointer :: yface(:)      => null()
-     real(kind=wp), pointer :: zface(:)      => null()
-     real(kind=wp), pointer :: rhokap(:,:,:) => null()
-  end type grid_type
-
 ! input parameters
   type params_type
      integer(kind=int64) :: nphotons   = 1e5
@@ -663,7 +645,8 @@ private :: c_expm1, c_log1p
      !--- MoCHII: a uniform 3D density cube (FITS/HDF5, NAXIS1/2/3 = nx/ny/nz,
      !--- values = nH [cm^-3]) read onto the 'car' grid; nx/ny/nz come from the
      !--- file, the box is par%xmax/ymax/zmax.  reduce_factor downsamples by an
-     !--- integer factor; centering selects the reduction anchor.
+     !--- integer factor; centering = 1 (2) moves the density minimum (maximum)
+     !--- to the center cell by a circular shift of the cube, 0 leaves it.
      character(len=PATH_LEN) :: density_file  = ''
      integer            :: reduce_factor = 1
      integer            :: centering     = 0
@@ -1512,71 +1495,6 @@ private :: c_expm1, c_log1p
   procedure(peel_hook_intf), pointer :: ion_peel_reemission_hook => null()
 
   !------------------------------------------------------------
-  ! define procedure pointers
-  procedure(raytrace_tau), pointer :: raytrace_to_tau => null()
-  abstract interface
-     subroutine raytrace_tau(photon,grid,tau_in)
-     import
-     type(photon_type), intent(inout) :: photon
-     type(grid_type),   intent(inout) :: grid
-     real(kind=wp),     intent(in)    :: tau_in
-     end subroutine raytrace_tau
-  end interface
-
-  procedure(raytrace_edge), pointer :: raytrace_to_edge => null()
-  abstract interface
-     subroutine raytrace_edge(photon,grid,tau)
-     import
-     type(photon_type), intent(in)  :: photon
-     type(grid_type),   intent(in)  :: grid
-     real(kind=wp),     intent(out) :: tau
-   end subroutine raytrace_edge
-  end interface
-
-  procedure(peeling_direct), pointer :: peeling_direct_photon => null()
-  abstract interface
-     subroutine peeling_direct(photon,grid)
-     import
-     type(photon_type), intent(in) :: photon
-     type(grid_type),   intent(in) :: grid
-   end subroutine peeling_direct
-  end interface
-
-  procedure(peeling_scattered), pointer :: peeling_scattered_photon => null()
-  abstract interface
-     subroutine peeling_scattered(photon,grid)
-     import
-     type(photon_type), intent(in) :: photon
-     type(grid_type),   intent(in) :: grid
-   end subroutine peeling_scattered
-  end interface
-
-  procedure(scatter), pointer :: scattering => null()
-  abstract interface
-     subroutine scatter(photon,grid)
-     import
-     type(photon_type), intent(inout) :: photon
-     type(grid_type),   intent(inout) :: grid
-     end subroutine scatter
-  end interface
-
-  procedure(run_sim), pointer :: run_simulation => null()
-  abstract interface
-     subroutine run_sim(grid)
-     import
-     type(grid_type),   intent(inout) :: grid
-     end subroutine run_sim
-  end interface
-
-  procedure(write_out), pointer :: write_output => null()
-  abstract interface
-     subroutine write_out(filename,grid)
-     import
-     character(len=*),  intent(in) :: filename
-     type(grid_type),   intent(in) :: grid
-     end subroutine write_out
-  end interface
-  !------------------------------------------------------------
   !--- the C library's expm1 and log1p (libimf with the Intel compilers,
   !--- libm otherwise), for the attenuation functions below
   interface
@@ -1624,4 +1542,24 @@ contains
     real(kind=wp), intent(in) :: x
     e = c_expm1(x)
   end function exp_minus_one
+
+  !=========================================================================
+  ! Whether this run reads a grey dust opacity: the leaf opacity
+  ! amr_grid%rhokap (octree_mod) and the dust heating rate heat_dust
+  ! (gas_rates_mod) are allocated only then.  Every reader of the leaf
+  ! opacity is under par%ion_add_dust: the packet opacity and the dust
+  ! scattering (ion_packet_mod, raytrace_amr), the absorption ledger and the
+  ! EUV grain heating (ion_score_mod, gas_rates_mod), the dust temperature,
+  ! the infrared transport and the SED (dust_temp_mod, dust_ir_band_mod,
+  ! dust_emis_transport_mod, sedust_mod), and the grain terms of the thermal
+  ! balance (par%grain_pe, par%gas_grain_energy_exchange, which setup refuses
+  ! without par%ion_add_dust).  The writers and the remaining readers (the
+  ! fill and the optical-depth diagnostics of grid_mod_amr,
+  ! the 'laursen09_live' refill of gas_opacity_mod, the remap of
+  ! amr_refine_mod) ask this function; without dust the optical depths they
+  ! report are zero.
+  !=========================================================================
+  logical function dust_opacity_used() result(used)
+    used = par%ion_add_dust
+  end function dust_opacity_used
 end module define

@@ -40,6 +40,11 @@ contains
   call io_close(file,status)
   end subroutine
   !=================================================================
+  ! Read the 3D image of fname into array.  Without a reduction (no
+  ! reduce_factor, or reduce_factor <= 1) the image is read straight into
+  ! array, whose shape must be that of the image; with reduce_factor > 1 the
+  ! full-resolution image is read into a scratch cube and averaged over
+  ! reduce_factor^3 blocks (incomplete blocks at the high ends dropped).
   subroutine read_3D(fname,array,reduce_factor,centering)
   implicit none
   character(len=*),    intent(in) :: fname
@@ -48,105 +53,88 @@ contains
 
   !--- local variables
   type(io_file_type) :: file
-  integer :: status = 0
-  integer :: n1,n2,n3
+  integer :: status
+  integer :: n1,n2,n3,nreduce
   integer :: loc(3),n1cen,n2cen,n3cen
   integer :: i,j,k,i1,i2,j1,j2,k1,k2
   real(kind=wp), allocatable :: arr(:,:,:)
+  character(len=160) :: reason
+  real(kind=wp) :: extreme
 
+  nreduce = 1
+  if (present(reduce_factor)) nreduce = max(reduce_factor, 1)
+  status = 0
   call io_open_old(file,trim(fname),status)
   if (status == 0) then
      call io_get_keyword(file,'NAXIS1',n1,status)
      call io_get_keyword(file,'NAXIS2',n2,status)
      call io_get_keyword(file,'NAXIS3',n3,status)
-     if (.not. allocated(arr)) allocate(arr(n1,n2,n3))
-     call io_read_image(file,arr,status)
-     call io_close(file,status)
-  else
-     write(*,*) 'Error in reading the data file :', trim(fname),' status = ',status
   endif
-  !--- abort on open/read failure: falling through would use an unallocated
-  !--- (or garbage) arr and undefined n1/n2/n3 below.
+  if (status == 0) then
+     if (any(shape(array) /= [n1,n2,n3]/nreduce)) then
+        write(reason,'(a,3(i0,1x),a,i0,a,3(i0,1x),a)') 'image ', n1, n2, n3, &
+             'reduced by ', nreduce, ' does not fill an array of ', shape(array), '.'
+        call abort_run('read_3D: '//trim(fname)//': '//trim(reason))
+     endif
+     if (nreduce == 1) then
+        call io_read_image(file,array,status)
+     else
+        allocate(arr(n1,n2,n3))
+        call io_read_image(file,arr,status)
+     endif
+     call io_close(file,status)
+  endif
+  !--- abort on open/read failure: falling through would use an unread
+  !--- array and undefined n1/n2/n3 below.
   if (status /= 0) then
-     block
-       character(len=32) :: status_text
-       write(status_text,'(i0)') status
-       call abort_run('read_3D: cannot read '//trim(fname)//' (status = '// &
-                      trim(status_text)//') - aborting.')
-     end block
+     write(*,*) 'Error in reading the data file :', trim(fname),' status = ',status
+     write(reason,'(a,i0,a)') ' (status = ', status, ') - aborting.'
+     call abort_run('read_3D: cannot read '//trim(fname)//trim(reason))
   endif
 
-  if (present(reduce_factor)) then
-     if (reduce_factor > 1) then
-        n1 = n1/reduce_factor
-        n2 = n2/reduce_factor
-        n3 = n3/reduce_factor
-        do k=1,n3
-        do j=1,n2
-        do i=1,n1
-           i2 = reduce_factor*i
-           i1 = i2 - (reduce_factor-1)
-           j2 = reduce_factor*j
-           j1 = j2 - (reduce_factor-1)
-           k2 = reduce_factor*k
-           k1 = k2 - (reduce_factor-1)
-           array(i,j,k) = sum(arr(i1:i2,j1:j2,k1:k2))/reduce_factor**3
-        enddo
-        enddo
-        enddo
-     else
-        array(:,:,:) = arr(:,:,:)
-     endif
-  else
-     array(:,:,:) = arr(:,:,:)
+  if (nreduce > 1) then
+     n1 = n1/nreduce
+     n2 = n2/nreduce
+     n3 = n3/nreduce
+     do k=1,n3
+     do j=1,n2
+     do i=1,n1
+        i2 = nreduce*i
+        i1 = i2 - (nreduce-1)
+        j2 = nreduce*j
+        j1 = j2 - (nreduce-1)
+        k2 = nreduce*k
+        k1 = k2 - (nreduce-1)
+        array(i,j,k) = sum(arr(i1:i2,j1:j2,k1:k2))/nreduce**3
+     enddo
+     enddo
+     enddo
+     deallocate(arr)
   endif
-  if (allocated(arr)) deallocate(arr)
 
   if (present(centering)) then
      if (centering == 1 .or. centering == 2) then
-        allocate(arr(n1,n2,n3))
-        n1cen = n1/2
-        n2cen = n2/2
-        n3cen = n3/2
+        !--- move the density minimum (centering = 1) or maximum (2) to the
+        !--- center cell by a circular shift of the cube: the middle cell for
+        !--- an odd length, the lower of the two middle ones for an even length.
+        n1cen = (n1+1)/2
+        n2cen = (n2+1)/2
+        n3cen = (n3+1)/2
         if (centering == 1) then
            loc = minloc(array)
         else
            loc = maxloc(array)
         endif
-        if (loc(1) < n1cen) then
-           arr(n1cen-loc(1)+1:n1,:,:)   = array(1:loc(1)+n1cen,:,:)
-           arr(1:n1cen-loc(1),:,:)      = array(loc(1)+n1cen+1:n1,:,:)
-           array(:,:,:) = arr(:,:,:)
-        else if (loc(1) > n1cen) then
-           arr(1:3*n1cen-loc(1),:,:)    = array(loc(1)-n1cen+1:n1,:,:)
-           arr(3*n1cen-loc(1)+1:n1,:,:) = array(1:loc(1)-n1cen,:,:)
-           array(:,:,:) = arr(:,:,:)
-        endif
-        if (loc(2) < n2cen) then
-           arr(:,n2cen-loc(2)+1:n2,:)   = array(:,1:loc(2)+n2cen,:)
-           arr(:,1:n2cen-loc(2),:)      = array(:,loc(2)+n2cen+1:n2,:)
-           array(:,:,:) = arr(:,:,:)
-        else if (loc(2) > n2cen) then
-           arr(:,1:3*n2cen-loc(2),:)    = array(:,loc(2)-n2cen+1:n2,:)
-           arr(:,3*n2cen-loc(2)+1:n2,:) = array(:,1:loc(2)-n2cen,:)
-           array(:,:,:) = arr(:,:,:)
-        endif
-        if (loc(3) < n3cen) then
-           arr(:,:,n3cen-loc(3)+1:n3)   = array(:,:,1:loc(3)+n3cen)
-           arr(:,:,1:n3cen-loc(3))      = array(:,:,loc(3)+n3cen+1:n3)
-           array(:,:,:) = arr(:,:,:)
-        else if (loc(3) > n3cen) then
-           arr(:,:,1:3*n3cen-loc(3))    = array(:,:,loc(3)-n3cen+1:n3)
-           arr(:,:,3*n3cen-loc(3)+1:n3) = array(:,:,1:loc(3)-n3cen)
-           array(:,:,:) = arr(:,:,:)
-        endif
-        deallocate(arr)
+        call circular_shift_3d(array, loc(1)-n1cen, loc(2)-n2cen, loc(3)-n3cen)
+        !--- check by value: several cells may share the extremum (zero-density
+        !--- cells, a reduced clumpy cube), and minloc/maxloc then return the
+        !--- first of them, which need not be the cell moved to the center.
         if (centering == 1) then
-           loc = minloc(array)
+           extreme = minval(array)
         else
-           loc = maxloc(array)
+           extreme = maxval(array)
         endif
-        if (loc(1) /= n1cen .or. loc(2) /= n2cen .or. loc(3) /= n3cen) then
+        if (array(n1cen,n2cen,n3cen) /= extreme) then
            write(6,*) '++++++++++++++++++++++++++++++++++++++++++++++++++++++'
            write(6,*) 'Something wrong. Please check the centering algorithm.'
            write(6,*) '++++++++++++++++++++++++++++++++++++++++++++++++++++++'
@@ -155,5 +143,40 @@ contains
   endif
 
   end subroutine read_3D
+!--------------------------------------------------------------
+  subroutine circular_shift_3d(array, s1, s2, s3)
+  !--- array(i,j,k) <- array(i+s1, j+s2, k+s3) with the indices taken
+  !--- cyclically (the result of cshift along each dimension), made one plane
+  !--- at a time with explicit index arithmetic: the extra memory is the one
+  !--- plane allocated here, with no compiler temporary on the stack.
+  real(kind=wp), intent(inout) :: array(:,:,:)
+  integer,       intent(in)    :: s1, s2, s3
+  real(kind=wp), allocatable   :: plane(:,:)
+  integer :: n1, n2, n3, i, j, k, t1, t2, t3
+  n1 = size(array,1);  n2 = size(array,2);  n3 = size(array,3)
+  t1 = modulo(s1,n1);  t2 = modulo(s2,n2);  t3 = modulo(s3,n3)
+  if (t1 /= 0 .or. t2 /= 0) then
+     allocate(plane(n1,n2))
+     do k = 1, n3
+        plane(:,:) = array(:,:,k)
+        do j = 1, n2
+           do i = 1, n1
+              array(i,j,k) = plane(modulo(i-1+t1,n1)+1, modulo(j-1+t2,n2)+1)
+           enddo
+        enddo
+     enddo
+     deallocate(plane)
+  endif
+  if (t3 /= 0) then
+     allocate(plane(n1,n3))
+     do j = 1, n2
+        plane(:,:) = array(:,j,:)
+        do k = 1, n3
+           array(:,j,k) = plane(:, modulo(k-1+t3,n3)+1)
+        enddo
+     enddo
+     deallocate(plane)
+  endif
+  end subroutine circular_shift_3d
 !--------------------------------------------------------------
 end module read_mod

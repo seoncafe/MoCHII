@@ -54,7 +54,7 @@ par%diffuse_energy_model = 'milne'
 
  par%source_geometry = 'point'
  par%file_format     = 'hdf5'
- par%out_file        = '/nfs/mocafe/kiseon/MoCHII/MoCHII_v1.00/results/continuous_energy/milne_acceptance/hii20_milne.h5'
+ par%out_file        = 'hii20_milne.h5'
  par%charge_exchange_heating = .false.   ! pinned: this input predates the default .true.
  par%hei_metastable_coupling = .false.   ! pinned: this input predates the default .true.
  par%twophoton_quenching = 'lumped_ne'   ! pinned: this input predates the default 'colliders'

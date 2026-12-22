@@ -58,7 +58,7 @@
  par%source_geometry = 'point'
  par%file_format     = 'hdf5'
  par%data_dir        = '/nfs/mocafe/kiseon/MoCHII/MoCHII_v1.00/data'
- par%out_file        = '/nfs/mocafe/kiseon/MoCHII/MoCHII_v1.00/results/continuous_energy/metal_bound/hii40_nometals.h5'
+ par%out_file        = 'hii40_nometals.h5'
  par%charge_exchange_heating = .false.   ! pinned: this input predates the default .true.
  par%hei_metastable_coupling = .false.   ! pinned: this input predates the default .true.
  par%twophoton_quenching = 'lumped_ne'   ! pinned: this input predates the default 'colliders'

@@ -2,8 +2,10 @@
 
 Run templates, following the MoCafe examples/ pattern (one directory per case
 with an input namelist + `run.sh`). Each `run.sh` launches the case with
-`mpirun -np 8 ../../MoCHII.x <name>.in`; outputs are written next to the input
-with the `out_file` basename.
+`mpirun -np 8 ../../MoCHII.x <name>.in` from the case directory; `out_file`
+carries no directory there, so the outputs (`<base>_rates.h5`, `<base>_lines.txt`,
+...) are written next to the input.  A directory in `out_file` is kept (relative
+to the working directory) and must exist, or the run stops at setup.
 
 Most cases build a uniform-density sphere or shell directly from the namelist
 (`grid_type='car'` with `nx/ny/nz`, `xmax/ymax/zmax`, `nH_const`, and `rmax` or
