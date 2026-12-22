@@ -21,8 +21,9 @@ module gas_state_mod
 !
 ! The state is INITIALIZED (from the file columns where present,
 ! else from par%xHI_init etc.); when gas_niter = 0 it is never updated —
-! no equilibrium solve, no opacity feedback.  gas_state_setup is called
-! from grid_create_amr before the transient read arrays are deallocated.
+! no equilibrium solve, no opacity feedback.  grid_create_amr allocates
+! gas_nH (gas_density_allocate), fills it on h_rank 0 of each node and then
+! calls gas_state_setup for the rest of the state.
 !
 ! Where the cell solves run.  The state is one node-shared copy per node;
 ! the ionization/thermal solves of the leaves are divided over ALL ranks of
@@ -45,7 +46,7 @@ module gas_state_mod
   public :: gas_state_release, gas_state_new_reset
   public :: xHI_new, xHII_new, xHeI_new, xHeII_new, xHeIII_new, ne_new, te_new
 
-  public :: gas_state_setup, gas_state_recreate, gas_state_sync
+  public :: gas_density_allocate, gas_state_setup, gas_state_recreate, gas_state_sync
   public :: gas_state_publish, gas_leaf_owner_first, gas_leaf_owner_stride
   public :: gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, gas_xHeIII
   public :: gas_ne, gas_Te
@@ -77,25 +78,38 @@ module gas_state_mod
 contains
 
   !=========================================================================
-  ! nH is mandatory (from the AMR file); xHI is optional (file column) —
-  ! when absent every leaf starts at par%xHI_init.  x_HII starts at 1 - x_HI
-  ! (the only information the file or the namelist gives).  He fractions
-  ! start at par%xHeI_init / par%xHeII_init (no He columns in the generic
-  ! format), x_HeIII at max(0, 1 - xHeI_init - xHeII_init); with
-  ! helium_starts_as_hydrogen (conv_crit = 'cell_fraction', both He items
-  ! left out of the input) at x_HeI = x_HI, x_HeII = x_HII, x_HeIII = 0 in
-  ! each leaf, as MOCASSIN starts.  T_e starts at par%te_start with
-  ! solve_te and is held at par%te_fixed without it.
+  ! The node-shared hydrogen density of each leaf, allocated (zeroed) ahead
+  ! of the rest of the state so that the grid builder writes it in place:
+  ! h_rank 0 of each node fills it (density cube, leaf file or clump table,
+  ! then the density model of grid_create_amr) and calls gas_state_sync
+  ! before any rank reads it.  Collective on the node.
   !=========================================================================
-  subroutine gas_state_setup(nH, nleaf, xHI)
+  subroutine gas_density_allocate(nleaf)
     implicit none
-    real(kind=wp), intent(in)           :: nH(:)
-    integer,       intent(in)           :: nleaf
-    real(kind=wp), intent(in), optional :: xHI(:)
-    integer :: il
-
+    integer, intent(in) :: nleaf
     gas_nleaf = nleaf
     call allocate_shared(state_owner(1), gas_nH, [nleaf])
+  end subroutine gas_density_allocate
+
+  !=========================================================================
+  ! gas_nH is filled and published (gas_density_allocate); xHI is optional
+  ! (file column) — when absent every leaf starts at par%xHI_init. x_HII
+  ! starts at 1 - x_HI (the only information the file or the namelist
+  ! gives). He fractions start at par%xHeI_init / par%xHeII_init (no He
+  ! columns in the generic format), x_HeIII at max(0, 1 - xHeI_init -
+  ! xHeII_init); with helium_starts_as_hydrogen (conv_crit =
+  ! 'cell_fraction', both He items left out of the input) at x_HeI = x_HI,
+  ! x_HeII = x_HII, x_HeIII = 0 in each leaf, as MOCASSIN starts. T_e starts
+  ! at par%te_start with solve_te and is held at par%te_fixed without it.
+  !=========================================================================
+  subroutine gas_state_setup(xHI)
+    implicit none
+    real(kind=wp), intent(in), optional :: xHI(:)
+    integer :: il, nleaf
+
+    if (.not. shared_is_live(state_owner(1))) &
+       call abort_run('gas_state_setup: gas_nH is not allocated (gas_density_allocate)')
+    nleaf = gas_nleaf
     call allocate_shared(state_owner(2), gas_xHI, [nleaf])
     call allocate_shared(state_owner(3), gas_xHII, [nleaf])
     call allocate_shared(state_owner(4), gas_xHeI, [nleaf])
@@ -105,9 +119,6 @@ contains
     call allocate_shared(state_owner(8), gas_Te, [nleaf])
 
     if (mpar%h_rank == 0) then
-       do il = 1, nleaf
-          gas_nH(il) = nH(il)
-       end do
        if (present(xHI)) then
           do il = 1, nleaf
              gas_xHI(il) = xHI(il)

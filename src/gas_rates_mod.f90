@@ -108,12 +108,16 @@ contains
        call allocate_shared(rate_owner(6), heat_HeII, [nleaf])
     end if
     !--- heat_dust stays private: the dust emission transport adds the
-    !--- reabsorbed infrared to it on every rank
-    if (allocated(heat_dust)) then
-       if (size(heat_dust) /= nleaf) deallocate(heat_dust)
+    !--- reabsorbed infrared to it on every rank.  It exists only in a run
+    !--- with dust (define::dust_opacity_used); every reader and writer is
+    !--- behind par%ion_add_dust, so a run without dust holds no array.
+    if (dust_opacity_used()) then
+       if (allocated(heat_dust)) then
+          if (size(heat_dust) /= nleaf) deallocate(heat_dust)
+       end if
+       if (.not. allocated(heat_dust)) allocate(heat_dust(nleaf))
+       heat_dust = 0.0_wp
     end if
-    if (.not. allocated(heat_dust)) allocate(heat_dust(nleaf))
-    heat_dust = 0.0_wp
 
     !--- The already reduced packet-energy path estimators are the rates.
     !--- jt_ion_sum supplies spectral diagnostics and dust physics; H/He gas
@@ -189,7 +193,7 @@ contains
   !--- and the iteration count, so restart_file can resume from it.
   subroutine gas_rates_write(iterate)
     use iofile_mod
-    use utility, only : get_base_name, abort_run
+    use utility, only : abort_run
     implicit none
     logical, intent(in), optional :: iterate
     type(io_file_type) :: file
@@ -217,12 +221,12 @@ contains
     if (present(iterate)) write_iterate = iterate
     status = 0
     if (write_iterate) then
-       filename = trim(get_base_name(par%out_file))//'_rates_iterate'// &
+       filename = trim(par%base_name)//'_rates_iterate'// &
                   trim(io_file_extension(par%file_format))
-       partname = trim(get_base_name(par%out_file))//'_rates_iterate_part'// &
+       partname = trim(par%base_name)//'_rates_iterate_part'// &
                   trim(io_file_extension(par%file_format))
     else
-       filename = trim(get_base_name(par%out_file))//'_rates'// &
+       filename = trim(par%base_name)//'_rates'// &
                   trim(io_file_extension(par%file_format))
        partname = filename
     end if

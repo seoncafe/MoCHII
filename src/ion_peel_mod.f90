@@ -384,7 +384,7 @@ contains
     use mpi
     use memory_mod, only : sum_to_root
     use iofile_mod
-    use utility, only : get_base_name, abort_run
+    use utility, only : abort_run
     implicit none
     type(io_file_type) :: file
     character(len=PATH_LEN) :: outname
@@ -426,7 +426,7 @@ contains
     if (mpar%p_rank /= 0) return
 
     status = 0
-    outname = trim(get_base_name(par%out_file))//'_image'// &
+    outname = trim(par%base_name)//'_image'// &
               trim(io_file_extension(par%file_format))
     call io_open_new(file, trim(outname), status)
     do k = 1, par%nobs

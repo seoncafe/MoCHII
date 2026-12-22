@@ -437,7 +437,8 @@ contains
        !--- target the optical depth of the INITIAL state rather than a
        !--- value discarded at the first refill.  It is never re-solved, so
        !--- the realized tau then follows the grain survival factor freely.
-       if (trim(par%dust_density_law) == 'laursen09_live') then
+       if (dust_opacity_used() .and. &
+           trim(par%dust_density_law) == 'laursen09_live') then
           do il = 1, gas_nleaf
              amr_grid%rhokap(il) = (par%Z_global/max(par%Z_ref,1.0e-30_wp)) &
                 * gas_nH(il)*dust_survival(gas_xHI(il), gas_xHII(il)) &

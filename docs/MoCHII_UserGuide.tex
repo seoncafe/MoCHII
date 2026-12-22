@@ -104,7 +104,11 @@ the arrays computed from the reduced transport tallies that every rank
 would otherwise hold identically: the H, He and metal photoionization and
 heating rates, the metal stage fractions behind the opacity, the He\,\textsc{i}
 $2^3S$ rate $\Phi_3$, and the diffuse-field leaf tables; the ranks of a
-node fill disjoint leaves of each.  The leaf emissivities of the metal
+node fill disjoint leaves of each.  A \code{density\_file} cube is
+read by the first rank of each node straight into the node's shared
+density (rank 0 alone reads its dimensions), so the other ranks hold no
+copy of it; the dust opacity of the leaves, and the grain heating that
+each rank keeps, are allocated only in a run with \code{ion\_add\_dust}.  The leaf emissivities of the metal
 lines (\code{emis\_output}) are summed onto rank 0 in chunks, so only rank
 0 holds that table.  What each rank keeps for
 itself is what the photons deposit during a transport pass: the
@@ -126,9 +130,9 @@ nodes with Intel MPI, for example
 \begin{verbatim}
    mpirun -hosts node1,node2 -ppn 36 -np 72 ./MoCHII.x input.in
 \end{verbatim}
-from a directory both nodes see: the outputs are written by rank 0 into
-the working directory, under the base name of \code{out\_file} (its
-directory part is dropped).
+from a directory both nodes see: the outputs are written by rank 0 under
+the stem of \code{out\_file}, in its directory (\S\ref{sec:out_file}), so
+that directory must also be one both nodes see.
 
 %==========================================================================
 \section{Input parameters}
@@ -156,8 +160,9 @@ that was removed or renamed, with the replacement named
 \code{diffuse\_field} and \code{line\_case} on 2026-09-25), and
 \code{metal\_excitation\_model = 'extended'}; a band (\code{eion\_max})
 above the ionization potential of the last carried stage (VII) of an
-element present (lowest: Cl\,\textsc{vii}, 114.2~eV); and the
-combinations the tables below call refused.
+element present (lowest: Cl\,\textsc{vii}, 114.2~eV); an
+\code{out\_file} whose directory does not exist (\S\ref{sec:out_file}); and
+the combinations the tables below call refused.
 
 \paragraph{Failures during the run.}  Any other failure (a missing or
 unreadable grid, data or restart file, an inconsistent table, a failed
@@ -227,7 +232,7 @@ parameter & default & meaning \\
 \code{nx, ny, nz} & 1, 1, 11 & \code{'car'}-from-namelist cell counts (cubic cells required: $2\,x_{\max}/n_x = 2\,y_{\max}/n_y = 2\,z_{\max}/n_z$) \\
 \code{xmax, ymax, zmax} & 1, 1, 1 & \code{'car'}-from-namelist box half-extents [\code{distance\_unit}]; box is $[-x_{\max},x_{\max}]$ etc. \\
 \code{nH\_const} & $-1$ & if $\ge 0$, override every leaf's $n_{\rm H}$ with this uniform value [cm$^{-3}$] (both \code{'car'} and \code{'amr'}); $<0$ keeps the file/column density \\
-\code{density\_file} & '' & read the leaf $n_{\rm H}$ from a uniform 3D density cube onto a \code{'car'} grid (FITS 3D image, or the MoCHII HDF5 image format; NAXIS$1/2/3 = n_x/n_y/n_z$, values $n_{\rm H}$ [cm$^{-3}$]).  $n_x/n_y/n_z$ come from the file, the box is \code{xmax/ymax/zmax}; an alternative to \code{amr\_file}.  \code{reduce\_factor}$>1$ downsamples it (next row); a \code{rmax/rmin} cut can mask the cube to a sphere \\
+\code{density\_file} & '' & read the leaf $n_{\rm H}$ from a uniform 3D density cube onto a \code{'car'} grid (FITS 3D image, or the MoCHII HDF5 image format; NAXIS$1/2/3 = n_x/n_y/n_z$, values $n_{\rm H}$ [cm$^{-3}$]).  $n_x/n_y/n_z$ come from the file, the box is \code{xmax/ymax/zmax}; an alternative to \code{amr\_file}.  \code{reduce\_factor}$>1$ downsamples it (next row); a \code{rmax/rmin} cut can mask the cube to a sphere.  The first rank of each node reads the cube into the node's shared density; the other ranks hold no copy.  A gzip-compressed FITS cube (\code{.fits.gz}) is first decompressed by CFITSIO into the memory of each reading rank, a private copy the size of the cube (1.0\,GiB for a $512^3$ double-precision cube, measured 2026-12-21); give a large cube as uncompressed FITS or as HDF5, which are read straight into the shared density without that copy (0.03 and 0.05\,GiB of private memory on the reading rank at $512^3$).  With \code{reduce\_factor}$>1$ the reading rank also holds the full-resolution cube while it averages \\
 \code{reduce\_factor}, \code{centering} & 1, 0 & integer downsampling of \code{density\_file} and its anchor \\
 \code{rmax, rmin} & $-999$, 0 & spherical density cut on leaf centers (both grids): $n_{\rm H}=0$ for $r>r_{\max}$ (\code{rmax}$>0$) and for $r<r_{\min}$ (\code{rmin}$>0$; a shell); radii in \code{distance\_unit} \\
 \code{distance\_unit} & 'kpc' & length unit of the grid and of every position: 'kpc'/'pc'/'au', or '' for cm; anything else stops the run \\
@@ -841,7 +846,7 @@ parameter & default & meaning \\
 \endhead
 \bottomrule
 \endlastfoot
-\code{ion\_add\_dust} & F & dust absorption in the band (dusty Str\"omgren) \\
+\code{ion\_add\_dust} & F & dust absorption in the band (dusty Str\"omgren).  Without it neither the dust opacity of the leaves nor the grain heating is allocated, and the dust optical depths in the log are 0 \\
 \code{ion\_dust\_kext} & '' & optional kext table (e.g.\ \code{data/kext\_albedo\_WD\_MW\_3.1\_60\_D03.all\_2003}).  Blank (the default) takes $C_{\rm ext}$, albedo and $\langle\cos\rangle$ from the grain model named by \code{dust\_model}, so the transport and the emission refer to the same grains; a file OVERRIDES the model and is then consistent with the emission only if it came from the same grains.  Taken from the model, the curve is \code{/kext} of that model's own optics product, \code{SEDust/data/<model>/sedust\_<model>.h5}, which carries the wavelength axis and the cross-section tables in the same file, interpolated onto the model's own grid (\code{sed\_kext} replaces it).  The model must cover the band, and all four do on their own: astrodust spans 1762 wavelengths over $1.0{\times}10^{-4}$--$3.981{\times}10^{4}\,\mu$m from the T-matrix optics table, so below the Lyman limit the optics are the $b/a = 1.4$ oblate spheroid itself rather than a sphere approximation; DL07 and MRN share their own axis, 1823 wavelengths from $6.2{\times}10^{-5}\,\mu$m; and Zubko's DustEM optics span 0.001--$10^4\,\mu$m.  Nothing is extended at any energy the code transports; an extension can only be asked for above \code{eion\_max} $= 12398.4$~eV, and astrodust refuses it there with a message naming \code{eion\_max} rather than substitute an equal-volume sphere \\
 \code{ion\_dust\_scatter} & F & sample dust scattering (HG, albedo weights) \\
 \code{dust\_sed} & F & SEDust stochastic dust SED at output time (with \code{ion\_add\_dust}) \\
@@ -888,9 +893,17 @@ with \code{save\_direc0}, \code{direc0/direct}$\,=e^{+\tau}$ is again the
 line-of-sight optical-depth map.
 
 \subsection{Output}
-\code{out\_file} names the outputs: its directory part is dropped, a
-\code{.h5}, \code{.hdf5}, \code{.fits} or \code{.fits.gz} extension is stripped, and every file is \code{<base>\_<suffix>} in the working
-directory.  Left blank (the default) the base is the input file's name without \code{.in}.
+\label{sec:out_file}
+\code{out\_file} names the outputs: a \code{.h5}, \code{.hdf5},
+\code{.fits} or \code{.fits.gz} extension is stripped, and every file is
+\code{<base>\_<suffix>}, where \code{<base>} keeps the directory part of
+\code{out\_file}, so \code{out\_file = 'out/run.h5'} writes
+\code{out/run\_rates.h5}, \code{out/run\_lines.txt}, and so on.  A relative
+directory is taken from the working directory, as for any file the run opens.
+The directory must exist: setup refuses the input otherwise (the run does not
+create it).  Left blank (the default) the base is the input file's name
+without its directory and without \code{.in}, and the outputs are written in
+the working directory.
 \code{file\_format} = 'hdf5' (default; \code{.h5}; 'h5' is the same) or
 'fits' (\code{.fits.gz}), in either case, sets the format of the section files (\code{\_rates},
 \code{\_emis}, \code{\_heimeta}, \code{\_dustemis}, \code{\_image}); the
@@ -918,15 +931,13 @@ the SED mode (\code{use\_sed}, \code{nlambda}, \code{lambda\_min},
 \code{use\_reduced\_wgt}, \code{use\_mrw}, \code{mrw\_gamma}, \code{allsky*},
 \code{sightline\_tau}, \code{use\_amr\_grid}, \code{output\_normalization},
 \code{radiation\_angular\_PDF\_file}, \code{out\_bitpix},
-\code{out\_bitpix\_force}.  Thirty-three of these appear nowhere in
-\code{src/} outside \code{define.f90}; the other nineteen are read only
-where they have no effect: the density geometries and \code{use\_sed} by the
-box grid of \code{grid\_mod\_car::grid\_create}, whose opacity
-\code{grid\_create\_amr} zeroes and whose optical depths it overwrites, the
-two symmetries by the walk after \code{grid\_create\_amr} has set them
-\code{.false.}, and the SED-mode wavelength grid, \code{kext\_file},
-\code{source\_spectrum}, \code{hgg} and \code{albedo} by
-\code{sed\_mod::setup\_sed}, which nothing calls.  Two MoCafe items with
+\code{out\_bitpix\_force}.  Forty-two of these (the density geometries and
+\code{use\_sed} among them) appear nowhere in \code{src/} outside
+\code{define.f90} and the refusal; the other ten are read only where they
+have no effect: \code{grid\_create\_amr} sets the two symmetries
+\code{.false.} and nothing reads them, and the SED-mode wavelength grid,
+\code{kext\_file}, \code{source\_spectrum}, \code{hgg} and \code{albedo}
+are read by \code{sed\_mod::setup\_sed}, which nothing calls.  Two MoCafe items with
 more than one value are kept with one: \code{src\_geometry} must be
 \code{'point'} in every slot, and \code{amr\_type} must be
 \code{'generic'} (\code{'ramses'} is refused; convert to the generic leaf

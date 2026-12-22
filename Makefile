@@ -127,7 +127,6 @@ OBJS	= \
 	ion_score_mod.o \
 	raytrace_amr.o \
 	ion_peel_mod.o \
-	grid_mod_car.o \
 	grid_mod_amr.o \
 	amr_refine_mod.o \
 	dust_temp_mod.o \

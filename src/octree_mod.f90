@@ -1,16 +1,17 @@
 ! MoCHII: copied from MoCafe_v2.00/src/octree_mod.f90 (2026-07-11)
 module octree_mod
 !---------------------------------------------------------------------------
-! AMR octree (dust-only).
+! AMR octree (and the single-level Cartesian grid, grid_type='car').
 !
 ! Tree storage is a flat array of cells (internal + leaf), 1-indexed.
 ! Root = cell 1.  Octant ordering: child index = 1 + ix + 2*iy + 4*iz with
 ! ix=1 if x >= cell_center_x else 0 (similarly iy, iz).  Tree-structure and
 ! the dust opacity of each leaf are MPI-3 shared memory (one copy per node).
 !
-! Each leaf carries a single grey dust opacity rhokap(il) (extinction per
-! unit code length).  The octree geometry (build, neighbor table, leaf
-! finder, ray traversal incl. the pole-gap fix) is preserved.
+! In a run with dust (define::dust_opacity_used) each leaf carries a single
+! grey dust opacity rhokap(il) (extinction per unit code length); without
+! dust the array is not allocated.  The octree geometry (build, neighbor
+! table, leaf finder, ray traversal incl. the pole-gap fix) is preserved.
 !---------------------------------------------------------------------------
   use define
   use memory_mod
@@ -48,7 +49,7 @@ module octree_mod
     integer, pointer :: neighbor(:,:) => null()
 
     ! ------ dust opacity of each leaf (size nleaf) -- shared memory ------
-    real(wp), pointer :: rhokap(:) => null()  ! grey dust opacity per code length
+    real(wp), pointer :: rhokap(:) => null()  ! grey dust opacity [1/code length]; dust runs only
 
     ! ------ single-level Cartesian mode (grid_type='car') ------
     ! A single-level Cartesian grid in raster order (leaf = cell =
@@ -451,10 +452,13 @@ contains
   end subroutine amr_build_tree
 
   !=========================================================================
-  ! Allocate the dust opacity of each leaf as shared memory.  h_rank==0 fills it
-  ! and calls amr_opacity_sync after this returns.
+  ! Allocate the dust opacity of each leaf as shared memory when the run
+  ! reads it (define::dust_opacity_used); otherwise amr_grid%rhokap stays
+  ! unassociated.  h_rank==0 fills it and calls amr_opacity_sync after this
+  ! returns.
   !=========================================================================
   subroutine amr_alloc_phys()
+    if (.not. dust_opacity_used()) return
     call allocate_shared(amr_grid%storage(11), amr_grid%rhokap, [amr_grid%nleaf])
   end subroutine amr_alloc_phys
 
