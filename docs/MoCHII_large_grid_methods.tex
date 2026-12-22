@@ -1,0 +1,1648 @@
+%% Source-based study of what a 1024^3 Cartesian grid needs in MoCHII v1.20.
+%% Section 6 reports the measured test of shared accumulation at 128^3 and
+%% 512^3, the NUMA placement, and the converged check of real32 sums.
+\documentclass[english,a4paper]{my_memo}
+\synctex=1
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{placeins}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc}
+\tikzset{
+  step/.style={draw,rounded corners=2pt,align=center,font=\footnotesize,
+    inner sep=3pt,minimum height=6mm,text width=#1},
+  step/.default=4.3cm,
+  test/.style={draw,diamond,aspect=2.4,align=center,font=\footnotesize,
+    inner sep=0.5pt},
+  flow/.style={-{Stealth[length=2mm]},semithick},
+  bar/.style={draw,align=center,font=\scriptsize,inner sep=1pt,
+    minimum height=7mm},
+}
+\hypersetup{hidelinks}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\MoCHII}{\textsc{MoCHII}}
+\newcommand{\CMac}{\textsc{CMacIonize}}
+\newcommand{\src}[2]{\texttt{\detokenize{#1}}:\allowbreak#2}
+\newcommand{\cube}[1]{#1^{3}}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\Source}{\noindent\textbf{Source reading.}\ }
+\newcommand{\Measured}{\noindent\textbf{Quoted measurement.}\ }
+\newcommand{\Inferred}{\noindent\textbf{Inference.}\ }
+\newcommand{\Direct}{\noindent\textbf{Measured.}\ }
+\begin{document}
+\title{MoCHII on a $\cube{1024}$ Grid:\\Requirements and the Methods Considered}
+\author{Kwang-Il Seon}
+\date{\docmoddate}
+\rhead{\bfseries MoCHII on a $\cube{1024}$ grid}
+\maketitle
+\begin{abstract}
+McCallum et al.\ (2025) computed the photoionization of the local
+interstellar medium on a $\cube{1024}$ Cartesian grid with \CMac. This memo
+records what the same calculation would require of \MoCHII\ v1.20, why the
+present code cannot run it, how \CMac\ stores and accumulates its cell
+data, and which changes to \MoCHII\ were considered. The limiting quantity
+is memory. Every MPI rank of \MoCHII\ holds private copies of the path
+estimators (80 bytes for each cell in a hydrogen and helium run, 80\,GiB
+for each rank at $\cube{1024}$), and the node-shared state adds about 47
+real64 values for each cell (376\,GiB). \CMac\ keeps one copy of 39 real64
+values for each cell, whatever the number of threads; its authors report
+that a typical node of about 200\,GB holds a $\cube{512}$ grid and that
+they ran a $\cube{1024}$ grid on a 1.5\,TB node. The version of \CMac\
+kept by the first author of the reference paper stores 70 values (560
+bytes) for each cell at the last commit before the paper was submitted,
+560\,GiB at $\cube{1024}$. The principal remedy
+considered is to accumulate the estimators directly in the node-shared
+arrays. A test of eight accumulation schemes at $\cube{128}$ (Section~\ref{sec:time128})
+found that the exact schemes remove the private arrays at the cost of
+25--30 percent more transport time with 72 ranks, mostly from sharing
+cache lines among cores rather than from the atomic instructions; at
+$\cube{512}$ with 36 ranks the time of a pass is the same as with private
+arrays, because their reduction is no longer needed. Accumulating the
+sums in real32 loses up to 1 percent in the cells next to a source once a
+cell receives more than about $2^{24}$ increments, so the sums must stay
+real64; real32 is acceptable only for the stored state. Array counts were
+read from the allocation statements; time estimates are extrapolations
+from one existing log. Apart from the compiled sizes of the \CMac\ cell,
+nothing here is a new measurement.
+\end{abstract}
+\tableofcontents
+
+\section{Scope and evidence}
+\label{sec:scope}
+Statements are labeled by their basis:
+\begin{description}[leftmargin=2.1em,style=nextline,itemsep=2pt]
+\item[Source reading] A statement read from source code or from the
+published paper. \MoCHII\ references are to
+\path{MoCHII_v1.20/src/} as of December 19, 2026, before the change of
+grid construction made on December 21 (Section~\ref{sec:grid}), which
+the inventory of Section~\ref{sec:mochii} does not yet reflect; \CMac\ references are to
+the local copy \path{~/RT_Codes/CMacIonize/CMacIonize-master/src/} (the
+master branch as downloaded in January 2024, which is still the head of
+the public repository; Section~\ref{sec:fork}).
+\item[Quoted measurement] A number taken from an existing run log, not
+measured for this memo.
+\item[Measured] A number obtained for this memo (only the sizes of the
+\CMac\ cell in Section~\ref{sec:fork}).
+\item[Inference] An estimate derived from the two kinds above.
+\end{description}
+The two papers that describe \CMac\ (Vandenbroucke \& Wood 2018;
+Vandenbroucke \& Camps 2020) were read in their published form.
+The version of \CMac\ used by McCallum et al., its build options, and the
+computer are not stated in their paper and were not determined; the
+version kept by the first author is described in Section~\ref{sec:fork}.
+One real64
+array on a $\cube{1024}$ grid ($2^{30}$ cells) is exactly 8\,GiB, and on a
+$\cube{512}$ grid 1\,GiB; all memory figures follow from that.
+
+\section{The reference calculation}
+\label{sec:reference}
+\Source McCallum et al.\ (2025, Section~2) describe the calculation as
+follows.
+\begin{itemize}[itemsep=2pt]
+\item Grid: a regular $\cube{1024}$ Cartesian grid in a cube of side
+2.5\,kpc centered on the Sun. The hydrogen density comes from the mean
+three-dimensional dust map of Edenhofer et al.\ (2024).
+\item Sources: 87 O stars and one Wolf--Rayet star, each with its own
+WMBasic spectrum selected by effective temperature.
+\item Transport: \CMac, 10 iterations of $10^{9}$ photon packets. The
+equilibrium ionization and temperature structure is computed; the
+dust-to-gas ratio enters the photoionization calculation.
+\item Product: the H$\alpha$ emissivity grid, then a separate Monte Carlo
+dust-scattering calculation with $4\times10^{9}$ packets that produces the
+all-sky map seen from the Sun.
+\item Resolution check: a $\cube{512}$ run. The escape fraction, dust
+losses, dense and diffuse gas contributions, and high-latitude dust
+scattering agree ``within 2 per cent of the total photon budget''. By
+volume 41 percent of the grid is ionized and 51 percent neutral.
+\end{itemize}
+
+\section{What MoCHII v1.20 stores}
+\label{sec:mochii}
+
+\subsection{Arrays sized by the number of cells}
+\Source The \code{car} grid has no tree arrays: cell centers, sizes, and
+neighbors follow from the raster index, and the traversal is a
+three-dimensional DDA (\src{octree_mod.f90}{53--62,\allowbreak 646--675}).
+The arrays that scale with the number of cells are those of
+Table~\ref{tab:inventory}. The run is hydrogen and helium with a
+transported diffuse field, \code{diffuse\_launch = 'leaf\_emissivity'},
+\code{hei\_diffuse} and \code{hei\_metastable\_coupling} on, no dust, no
+metals, and no $J_\nu$ tally.
+
+\begin{table}[ht]
+\centering
+\caption{Arrays of \MoCHII\ v1.20 that scale with the number of cells, in
+real64 values for each cell. ``Shared'' arrays exist once on a node
+(MPI-3 shared window); ``private'' arrays exist in every MPI rank.}
+\label{tab:inventory}
+\small
+\begin{tabular}{P{.34\linewidth}rP{.14\linewidth}P{.30\linewidth}}
+\toprule
+Array & Values & Kind & Allocation \\
+\midrule
+Gas state ($n_{\rm H}$, five fractions, $n_{\rm e}$, $T_{\rm e}$) & 8 & shared &
+\src{gas_state_mod.f90}{98--105} \\
+New state of the gas update & 7 & shared &
+\src{gas_state_mod.f90}{229--238} \\
+Photoionization and heating rates & 6 & shared &
+\src{gas_rates_mod.f90}{105--110} \\
+Path sums \code{hhe\_rate\_sum}, \code{band\_path\_sum} & 7 & shared &
+\src{ion_score_mod.f90}{294--297} \\
+He\,\textsc{i} $2^{3}$S sums and normalized rates & 4 & shared &
+\src{hei_metastable_mod.f90}{384--385,\allowbreak 413--414} \\
+Diffuse emission tables \code{dif\_cdf}, \code{dif\_ch}, \code{dif\_hei} & 13 & shared &
+\src{diffuse_mod.f90}{244--252} \\
+Dust opacity \code{rhokap}, stored twice & 2 & shared &
+\src{octree_mod.f90}{459}; \src{grid_mod_car.f90}{122} \\
+\midrule
+Total shared & 47 & & \\
+\midrule
+Path estimators \code{hhe\_rate\_path}, \code{band\_path} & 7 & private &
+\src{ion_score_mod.f90}{292--295} \\
+He\,\textsc{i} $2^{3}$S path estimators & 2 & private &
+\src{hei_metastable_mod.f90}{415} \\
+\code{heat\_dust} (allocated in every run) & 1 & private &
+\src{gas_rates_mod.f90}{117} \\
+\midrule
+Total private, each rank & 10 & & \\
+\midrule
+Grid construction: \code{xleaf}, \code{yleaf}, \code{zleaf}, \code{nH},
+the int32 \code{lev}, and two read buffers while the file is read
+(Section~\ref{sec:grid}) & 6.5 (4.5 after) & private, transient &
+\src{grid_mod_amr.f90}{94--124} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Source Three points about Table~\ref{tab:inventory}:
+\begin{itemize}[itemsep=2pt]
+\item The transient arrays of the grid construction are allocated by every
+rank, and every rank reads the density cube. The coordinate arrays are not
+needed by the \code{car} grid, whose geometry is analytic.
+\item Each path estimator exists three times: the private array of every
+rank, the shared sum, and the normalized rate derived from the sum.
+\item Local arrays inside the gas update and the output routines (for
+example \src{hei_metastable_mod.f90}{210} and
+\src{gas_rates_mod.f90}{478}) are not in the table; they were not counted.
+\end{itemize}
+
+\Source Optional physics adds the following.
+\begin{itemize}[itemsep=2pt]
+\item A metal with seven stages: shared \code{egam} (6), \code{eheat} (6),
+\code{stage\_frac} (7), and the reduced path sums (12), that is 31 values;
+private path estimators \code{raw(2,6,nleaf)}, 12 values
+(\src{species_mod.f90}{447--451,\allowbreak 631--632}).
+\item The $J_\nu$ tally, on with grain photoelectric heating, the SEDust
+emission, or \code{jnu\_output}: \code{nnu\_band} values, private and
+shared (\src{jtally_mod.f90}{152--178}); 40 bins in the quoted log of
+Section~\ref{sec:time}.
+\item \code{diffuse\_launch = 'absorption\_reemission'}: 23 shared and 10
+private values (\src{diffuse_mod.f90}{267--270};
+\src{ion_score_mod.f90}{344--349}).
+\end{itemize}
+
+\subsection{Totals}
+\Inferred Table~\ref{tab:totals} gives the totals. The servers lart1 and
+lart2 have 503\,GB of memory and lart3 and lart4 have 251\,GB; all four
+have 72 hardware threads.
+
+\begin{table}[ht]
+\centering
+\caption{Memory of \MoCHII\ v1.20 from Table~\ref{tab:inventory}, for
+$R$ MPI ranks on one node.}
+\label{tab:totals}
+\small
+\begin{tabular}{P{.36\linewidth}rr}
+\toprule
+Quantity & $\cube{512}$ & $\cube{1024}$ \\
+\midrule
+Shared, hydrogen and helium & 47\,GiB & 376\,GiB \\
+Private path estimators & $10R$\,GiB & $80R$\,GiB \\
+Transient, grid construction & $6.5R$\,GiB & $52R$\,GiB \\
+One metal, seven stages: shared & 31\,GiB & 248\,GiB \\
+One metal, seven stages: private & $12R$\,GiB & $96R$\,GiB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Inferred Consequences:
+\begin{itemize}[itemsep=2pt]
+\item $\cube{1024}$, hydrogen and helium: the shared arrays alone exceed
+251\,GB, and on a 503\,GB node they leave room for one rank.
+\item $\cube{512}$, hydrogen and helium: about 19 ranks fit in 251\,GB and
+about 44 in 503\,GB.
+\item $\cube{512}$ with five metals: 202\,GiB shared and 70\,GiB for each
+rank; four ranks at most on a 503\,GB node.
+\end{itemize}
+
+\subsection{Integer range}
+\Source The number of cells $2^{30}$ is inside the range of a default
+integer ($2^{31}-1$). The shared allocation computes the element count in
+int64 (\src{memory_mod_mpi.f90}{137--160}), and the sums over ranks are
+sent in pieces of $10^{8}$ elements (\src{memory_mod_mpi.f90}{29}). The
+number of packets is int64 (\src{define.f90}{236}). Not checked: the HDF5
+and FITS output of a $2^{30}$-element data set, \code{read\_3D} for an
+8\,GiB cube, and uses of the default-integer \code{size} on
+two-dimensional arrays, whose element count exceeds $2^{31}$. A
+$\cube{2048}$ grid would exceed the default integer.
+
+\subsection{Time}
+\label{sec:time}
+\Measured The log
+\path{examples/fbm_cube_dust/fbm_global_dgr_sed.log} is a $\cube{128}$
+run with 72 ranks, five metals with CHIANTI atoms, dust, and the SEDust
+emission. In it the thermal solve takes about 300\,s for each iteration
+after the first few (768\,s in the first), and the first stellar pass
+moves $1.05\times10^{7}$ packets in 34\,s.
+
+\Inferred From those two numbers:
+\begin{itemize}[itemsep=2pt]
+\item Thermal solve: $300\,{\rm s}\times72/\cube{128}\approx10$\,ms of
+rank time for each cell. At $\cube{1024}$ that is about 43 hours for each
+iteration on 72 ranks, 18 days for 10 iterations.
+\item Transport: $2.3\times10^{-4}$ rank-seconds for each packet at
+$\cube{128}$. With eight times as many cells along a path, $10^{9}$
+packets take about 7 hours on 72 ranks, and the diffuse pass about as
+much again. The effect of the larger working set on the cache was not
+measured.
+\end{itemize}
+The thermal solve was not profiled, and the quoted run carries more
+physics than the reference calculation needs. In the loops read
+(\src{thermal_mod.f90}{309--319};
+\src{ion_balance_mod.f90}{1205--1212}) only cells with
+$n_{\rm H}\le0$ are passed over.
+
+\subsection{Capabilities the reference calculation needs}
+\Source Two are missing.
+\begin{itemize}[itemsep=2pt]
+\item Sources: \code{MAX\_SRC = 16} (\src{define.f90}{99}); 88 are needed.
+A separate spectrum for each source is supported by the columns of
+\code{src\_spectrum\_file}.
+\item All-sky interior observer: \code{par\%allsky} and its companions are
+declared (\src{define.f90}{617--625}) and used nowhere;
+\src{setup.f90}{1394} lists them among the items referenced only in
+\code{define.f90}. The H$\alpha$ emissivity cube is written with
+\code{emis\_output}.
+\end{itemize}
+
+\section{How CMacIonize does it}
+\label{sec:cmac}
+
+\subsection{Cell storage}
+\Source Each cell is one \code{IonizationVariables} object
+(\path{IonizationVariables.hpp}): number density (1), temperature (1),
+ionic fractions (one for each ion), mean-intensity integrals (one for each
+ion), re-emission probabilities (5), heating integrals for H and He (2), a
+cosmic-ray factor (1), and a tracker pointer (1). The default build
+carries 14 ions (\src{ElementNames.hpp}{36--153}): H$^{0}$, He$^{0}$,
+C$^{+}$, C$^{2+}$, N$^{0}$, N$^{+}$, N$^{2+}$, O$^{0}$, O$^{+}$,
+Ne$^{0}$, Ne$^{+}$, S$^{+}$, S$^{2+}$, S$^{3+}$. That is 39 real64 values,
+312 bytes for each cell, 312\,GiB at $\cube{1024}$. The hydrogen-only
+build (\code{HAVE\_HYDROGEN\_ONLY}) has 12 values, 96\,GiB.
+Vandenbroucke \& Camps (2020, Table~1) give 310 bytes for a cell in the
+full mode and 96 bytes in the hydrogen-only mode, and note in their
+introduction that every double-precision number stored in a cell of a
+$\cube{1024}$ grid ``corresponds to 8\,GB of memory space required''.
+
+\Source The physics behind this storage is narrower than that of \MoCHII\
+(Vandenbroucke \& Wood 2018, Section~2.1). Only hydrogen and helium are
+photoionized self-consistently, for radiation between 13.6 and 54.4\,eV;
+doubly ionized helium is not traced. The coolant ions are ``treated
+approximately'': the electrons they release are neglected against those of
+hydrogen and helium, which allows ``a simplified ionization balance
+equation''.
+
+\Source The storage is small for these reasons.
+\begin{itemize}[itemsep=2pt]
+\item One copy. All threads accumulate in the same cell objects; the
+memory does not depend on the number of threads.
+\item The estimator is the rate. The mean-intensity integral of an ion is
+both the accumulated path sum and, after normalization in place, the
+photoionization rate. There is no separate sum and no new-state copy.
+\item The diffuse field is produced by re-emitting an absorbed packet
+where it was absorbed, from five probabilities stored in the cell; there
+are no emission tables and no separate diffuse pass.
+\item Heating is accumulated for H and He only.
+\item A packet carries its own cross section for every ion
+(\src{PhotonPacket.hpp}{58}), computed once at emission for its
+continuous frequency; the grid has no frequency bins.
+\end{itemize}
+
+\subsection{Accumulation in shared memory}
+\label{sec:shared-cmac}
+\Source Two algorithms exist in the source.
+\begin{itemize}[itemsep=2pt]
+\item The older one (\CMac\ 1.0) keeps the whole grid in one
+\code{std::vector<IonizationVariables>} (\src{DensityGrid.hpp}{84}) and
+protects an update either with a lock for each cell
+(\src{DensityGrid.hpp}{102}) or, with \code{USE\_LOCKFREE}, with a
+compare-and-swap loop on each value (\path{LockFree.hpp}).
+\item The task-based one, selected on the command line with
+\code{-{}-task-based}, is described next. It runs on the shared memory of
+one node: there is no MPI call in its file,
+\path{TaskBasedIonizationSimulation.cpp}.
+\end{itemize}
+
+\Source Vandenbroucke \& Wood (2018) report on the older algorithm as
+follows.
+\begin{itemize}[itemsep=2pt]
+\item Locks against atomic operations (their Section~3.2.3): ``We also
+experimented with using atomic data operations, but found this to be
+slower than a locking mechanism in most cases, predominantly because of
+the lack of hardware support for floating point atomic operations, and
+because the large number of variables updated per cell access in the
+photon traversal algorithm reduces the impact of using an expensive
+locking mechanism.''
+\item Cost of the lock (their Section~4.4, Tables~5 and~7, one node with
+16 cores and 32 hardware threads). The hydrogen-only Str\"omgren test
+takes 158.5\,s with 1 thread, 107.1\,s with 2, 16.5\,s with 16, and
+12.6\,s with 32. The overhead derived for the run with 2 threads is
+27.0\,s (their column $t_{o}$), and the locking is named as ``the most
+likely cause'': a serial run sets no locks. The Lexington test, with more
+work for each cell, takes 384.0, 206.6, 28.3, and 18.5\,s, with an
+overhead of 13.6\,s for 2 threads.
+\item Distributed memory (their Sections~3.1.4 and~4.4): the grid is not
+divided among the processes, and the variables, stored for each cell
+together, are repacked for communication. The Str\"omgren test takes
+160.6\,s with 1 process and 44.7\,s with 32 (their Table~6). According to
+Vandenbroucke \& Camps (2020, Section~1) the entire grid is duplicated on
+all nodes in this version.
+\end{itemize}
+
+\subsection{The task-based algorithm}
+\label{sec:task}
+\Source The grid is divided into rectangular subgrids, and the unit of
+work is the advance of one batch of packets through one subgrid. The
+default in the source is $8\times8\times8$ subgrids
+(\src{DensitySubGridCreator.hpp}{113}). The purpose stated by Vandenbroucke \& Camps (2020, Section~1)
+is the memory-access pattern: a single grid in shared memory is accessed
+by the threads ``in an arbitrary fashion that places significant strains
+on the memory bandwidth'', so that the fast memory caches cannot be used
+efficiently.
+\begin{description}[leftmargin=2.1em,style=nextline,itemsep=2pt]
+\item[Objects]
+A subgrid owns its cells and one lock.
+A photon buffer holds 200 packets (\src{PhotonBuffer.hpp}{43}) and is
+labeled with the subgrid it enters and the direction of entry.
+Each subgrid has 27 output buffers (\src{TravelDirections.hpp}{51--103}):
+6 faces, 12 edges, 8 corners, and one internal buffer for packets
+absorbed inside it.
+A task joins one buffer to one subgrid; its kinds are source emission,
+traversal, re-emission, and the temperature and ionization update
+(\src{Task.hpp}{40--48}).
+Each thread has a queue, and there is one shared queue.
+\item[Traversal]
+A thread takes a traversal task, holds the lock of the subgrid, and moves
+the packets of the buffer one by one
+(\src{PhotonTraversalTaskContext.hpp}{100--140}). A packet stops when it
+reaches its target optical depth or leaves the subgrid. The intensity and
+heating integrals of the cells crossed are increased at once; because the
+lock is held, no atomic operation is needed
+(\src{DensitySubGrid.hpp}{586--613}).
+\item[Sorting]
+A stopped packet goes to the output buffer of its exit direction, to the
+internal buffer if absorbed, or is counted as escaped.
+\item[New tasks]
+When an output buffer reaches 200 packets it becomes a task
+(\src{PhotonTraversalTaskContext.hpp}{186--235}): a traversal task in the
+queue of the thread that last worked on the neighboring subgrid, or a
+re-emission task in the shared queue. A re-emission task touches no
+subgrid and needs no lock; packets it re-emits become a traversal task of
+the same subgrid.
+\item[Scheduling]
+A thread takes work from its own queue, then from the longest queue of
+another thread, then from the shared queue (\src{Scheduler.hpp}{68--96}).
+A subgrid stays with the thread that last worked on it, so its memory
+stays in that thread's cache.
+\item[Partly filled buffers]
+A thread with nothing to do launches buffers that are not full, the
+fullest first, with thresholds of 100, 50, 25, \ldots\ packets
+(\src{PrematureLaunchTaskContext.hpp}{75--112}). Without this the last
+packets would never finish.
+\item[End]
+The pass ends when all buffers are empty and the number of finished
+packets equals the number requested
+(\src{TaskBasedIonizationSimulation.cpp}{884--886}).
+\item[Copies of source subgrids]
+All packets start in the subgrids that hold sources, and one lock there
+would serialize the threads. A subgrid with a source is therefore copied
+$2^{4}=16$ times (\code{source copy level}, default 4), and its neighbors
+8, 4, \ldots\ times so that the levels of neighbors differ by at most one
+(\src{TaskBasedIonizationSimulation.cpp}{533--556}). Copies are linked to
+copies as neighbors (\src{DensitySubGridCreator.hpp}{437--520}). They read
+the same densities and fractions and accumulate separately; after the
+pass they are added into the original
+(\code{update\_original\_counters}).
+\end{description}
+
+\Source Two details of the published description (Vandenbroucke \& Camps
+2020) complete the picture. A thread that wants a task tries to lock
+every resource the task lists; if it cannot, it releases the locks it
+obtained and looks for another task (their Section~2.6). The data of a
+subgrid need no synchronization as long as at most one task operates on
+the subgrid. In the worst case a subgrid needs seven active buffers, one
+for each neighboring subgrid and one for the packets absorbed locally
+(their Section~4.5); the source read here distinguishes 27 directions.
+
+\Source Measurements published by Vandenbroucke \& Camps (2020,
+Section~4):
+\begin{itemize}[itemsep=2pt]
+\item Tests: a Str\"omgren volume (hydrogen only, $10^{6}$ packets, 10
+iterations) and the 40\,000\,K Lexington benchmark (full physics,
+$10^{7}$ packets, 20 iterations), both on a $\cube{128}$ grid, on nodes of
+24 cores (256\,KB of L2 cache for each core) and of 36 cores (1024\,KB).
+The times cover the propagation of the packets only, not the cell
+updates.
+\item Speed: ``an algorithmic speedup of about 2 for the Lexington test,
+and of about 4 for the Str\"omgren test'' over \CMac\ 1.0, with better
+parallel efficiency.
+\item Subgrid size: the best results were obtained with subgrids of
+$\cube{16}$ cells for the Str\"omgren test and $\cube{8}$ cells for the
+Lexington test (156\,KB for an $\cube{8}$ subgrid in the full mode); the
+explanation given is that such a subgrid fits in the L2 cache. With
+subgrids of $\cube{4}$ cells the overhead of the tasks raises the
+propagation time in the Str\"omgren test.
+\item Copies: without them there is ``a significant loss of parallel
+efficiency for high thread numbers''.
+\item Hardware threads: no additional speed from hyper-threading, because
+the algorithm ``is memory-bound''.
+\item Memory: a photon buffer occupies 17.2\,KB in the hydrogen-only mode
+and 37.52\,KB in the full mode (their Table~1). The number of buffers is
+estimated conservatively as
+$n_{\rm buf}=5\,n_{\rm subgrid}+2\,n_{\rm thread}$ (their Eq.~3 with
+$A=5$, $B=2$).
+\item Grid size (their Section~5.6): the algorithm ``is thus limited to
+the memory available on a single node. For a typical modern node, this
+means a memory size of $\sim$200\,GB or a grid resolution of
+approximately $512^{3}$ cells. Larger memory sizes (up to $\sim$10\,TB)
+are available, and we have successfully tested the algorithm using a
+$1024^{3}$ grid on a 1.5\,TB node.'' A version for distributed memory was
+tried and is not part of \CMac\ 2.0.
+\end{itemize}
+
+\Inferred At $\cube{1024}$ the buffers limit the choice of subgrid. With
+the published estimate and 37.52\,KB for a buffer, subgrids of $\cube{8}$
+cells ($2^{21}$ subgrids) need about 400\,GB of buffers, more than the
+grid itself; subgrids of $\cube{16}$ cells need about 49\,GB and of
+$\cube{32}$ cells about 6\,GB.
+
+\Inferred The costs of the algorithm are these. A packet must carry all of
+its state, so that it can stop at a subgrid boundary and continue later.
+The order in which packets are processed depends on the thread schedule.
+The implementation is confined to one node. Two techniques that \MoCHII\
+uses are named by Vandenbroucke \& Camps (2020, Section~5.2) as needing
+extra provisions: forced interaction requires the total optical depth
+along the path before the interaction point is chosen, which with
+subgrids means traversing the grid twice, and peeled packets must be
+carried to the box boundary by tasks and recorded in a structure that
+several threads can write.
+
+\subsection{The cell solve}
+\Source Three properties keep the cell solve cheap.
+\begin{itemize}[itemsep=2pt]
+\item The cooling uses five-level atoms for nine ions (N\,\textsc{ii},
+O\,\textsc{i}, O\,\textsc{ii}, O\,\textsc{iii}, Ne\,\textsc{iii},
+S\,\textsc{ii}, S\,\textsc{iii}, C\,\textsc{ii}, C\,\textsc{iii}) and
+two-level atoms for two (Ne\,\textsc{ii}, S\,\textsc{iv});
+\src{LineCoolingData.hpp}{38--74}.
+\item A cell whose hydrogen intensity integral is zero is set neutral at
+500\,K without a solve;\\
+\src{TemperatureCalculator.cpp}{580--582},
+\src{IonizationStateCalculator.cpp}{190--198}.
+\item The temperature calculation is off by default and, when on, starts
+after three iterations;\\ \src{TemperatureCalculator.cpp}{141--143}.
+\end{itemize}
+
+\subsection{The version kept by the first author}
+\label{sec:fork}
+\Source The public repository (\path{github.com/bwvdnbro/CMacIonize}) was
+last changed on January 23, 2024 (commit \code{c96688d}); its last release
+is v2.0 of July 2020. The local copy matches that commit: it has no Git
+history, and the four files compared byte for byte were identical. The
+first author of the reference paper keeps a fork
+(\path{github.com/LewisSMcCallum/CMacIonize}, cloned to
+\path{~/RT_Codes/CMacIonize/CMacIonize-LewisSMcCallum/}) that branches
+from the public code in September 2021 and was last changed on November
+24, 2026. Neither the paper nor the repository records which commit ran
+the reference calculation. The last commit before the paper was submitted
+(December 14, 2024) is \code{c0b87ed} of December 10, 2024; the
+references below are to that commit.
+\begin{itemize}[itemsep=2pt]
+\item Ions: five more than the public code (He$^{+}$, O$^{2+}$,
+O$^{3+}$, Ne$^{2+}$, Ne$^{3+}$), 19 in the default build. Mg$^{+}$ is a
+compile-time option (\code{HAS\_MAGNESIUM}), off by default.
+\item Values added to each cell: the ionic fractions of the previous
+iteration (one for each ion, stored whether or not the time-dependent
+option is on), a dust density, and a sixth re-emission probability that
+holds the dust albedo.
+\item Dust in the photoionization transport: its opacity is added to the
+optical depth (\src{DensitySubGrid.hpp}{563--567}). In
+\path{PhysicalDiffuseReemissionHandler}, an interaction is assigned to
+dust or to gas in proportion to their opacities (\code{.cpp}:83--118),
+and the albedo is set to zero (\code{.hpp}:120; the comment there says
+0.5), so dust only absorbs. The scattering of H$\alpha$ is the
+separate calculation of the paper.
+\item The subgrids, buffers, scheduler, and locks are unchanged, and the
+task-based drivers contain no MPI call. A branch of March 2026
+(\code{safe\_task\_based}) stops a run with an error when the
+fixed-size arrays of buffers, tasks, or queues are exhausted, instead of
+letting it wait without end.
+\item No parameter file of the reference calculation is in any branch.
+\end{itemize}
+
+\Direct Table~\ref{tab:cellsize} gives the size of
+\code{IonizationVariables} obtained by compiling the class with
+\code{g++} and printing \code{sizeof}. The 312 bytes of the public master
+agree with the count of Section~\ref{sec:cmac} above.
+
+\begin{table}[ht]
+\centering
+\caption{Bytes for each cell of \CMac, compiled.}
+\label{tab:cellsize}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Build & public master & fork \code{c0b87ed} & fork, Nov.\ 2026 \\
+\midrule
+default & 312 & 560 & 576 \\
+\code{DO\_OUTPUT\_COOLING} & 424 & 712 & 728 \\
+\code{HAVE\_HYDROGEN\_ONLY} & 96 & 120 & 136 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Inferred With the default build of the fork at the time of submission
+the cells alone take 560\,GiB (601\,GB) at $\cube{1024}$, and 712\,GiB if
+the cooling rates are kept for output; the photon buffers come in
+addition. Such a run does not fit a 503\,GB node. The fork changes the
+physics carried in each cell, not the way the memory is used.
+
+\subsection{Comparison}
+\Inferred Table~\ref{tab:compare} compares the storage at $\cube{1024}$.
+Part of the difference is structure (one copy, no duplicated arrays) and
+part is physics that \CMac\ does not carry (a narrow set of ions, no metal
+heating, small cooling atoms).
+
+\begin{table}[ht]
+\centering
+\caption{Storage at $\cube{1024}$. $R$ is the number of MPI ranks of
+\MoCHII.}
+\label{tab:compare}
+\small
+\begin{tabular}{P{.27\linewidth}P{.15\linewidth}P{.15\linewidth}P{.30\linewidth}}
+\toprule
+ & \CMac, public master & \CMac\ fork, \code{c0b87ed} & \MoCHII\ v1.20 \\
+\midrule
+H, He, and C, N, O, Ne, S: shared & 312\,GiB & 560\,GiB & 1616\,GiB \\
+H and He only: shared & 96\,GiB (H only) & 120\,GiB (H only) & 376\,GiB \\
+Added for each thread or rank & none & none & $80R$\,GiB; with the metals $560R$\,GiB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Methods considered for MoCHII}
+\label{sec:methods}
+
+\subsection{Accumulating in the node-shared arrays}
+\label{sec:shared}
+\Inferred The private path estimators are the term that multiplies with
+the number of ranks, and removing them is the necessary step. The ranks
+remain MPI processes and add their path sums directly to the shared
+window. The schemes considered are those of Table~\ref{tab:schemes}.
+
+\begin{table}[ht]
+\centering
+\caption{Accumulation schemes. ``Exact'' means that no update is lost;
+the order of the additions, and therefore the rounding, still differs
+from the reference.}
+\label{tab:schemes}
+\small
+\begin{tabular}{P{.25\linewidth}P{.52\linewidth}P{.12\linewidth}}
+\toprule
+Scheme & Update & Accuracy \\
+\midrule
+\code{private\_sum} & Private arrays of each rank, summed after the pass
+(the present code). & reference \\
+\code{atomic\_cas} & Compare-and-swap loop on each shared real64 value. & exact \\
+\code{cell\_lock} & One lock from a table of $2^{16}$ locks, each alone
+in a cache line, chosen by a hash of the cell index;
+test-and-test-and-set; nine ordinary additions while held. & exact \\
+\code{combining\_cas}, \code{combining\_lock} & Each rank adds into a
+small private direct-mapped table keyed by a hash of the cell index; a
+record is written to the shared arrays (by compare-and-swap or under the
+lock) only when another cell takes its slot, and at the end of the pass. & exact \\
+\code{unsynchronized} & Ordinary load, add, and store on the shared
+arrays; updates lost in races are accepted and measured. & reduced \\
+\code{atomic\_cas\_real32} & Shared sums stored as real32, 32-bit
+compare-and-swap; half the storage. Small increments to a large sum are
+lost to rounding. & reduced \\
+\code{combining\_cas\_real32} & Private table in real64, shared sums in
+real32. & reduced \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection*{How the two exact schemes work}
+\Source Both schemes let several ranks add to the same cell at the same
+time without losing an addition. They differ in what is made indivisible:
+\code{atomic\_cas} makes each of the nine additions indivisible on its own,
+and \code{cell\_lock} makes the group of nine indivisible by letting only
+one rank at a time touch the cell. Figure~\ref{fig:schemes-flow} shows the
+steps for one path segment, Figure~\ref{fig:schemes-time} what happens
+when two ranks reach the same cell together, and
+Table~\ref{tab:scheme-cost} the work of one segment. The code is
+\path{scratch_v1.20_claude/atomic_tally/mochii/src/shared_tally.c}
+(\code{atomic\_cas}: lines 63--77 and 138--144; \code{cell\_lock}: lines
+109--130 and 145--156).
+
+\begin{itemize}[itemsep=2pt]
+\item \code{atomic\_cas}. For each value $x_k[i]$ the rank reads the
+current value $o$, computes $n=o+d_k$, and asks the processor, in one
+instruction (\code{lock cmpxchg}), to write $n$ only if the memory still
+holds $o$. If another rank has written in between, nothing is written,
+the instruction returns the value now in memory, and the rank adds $d_k$
+to that value and tries again. A segment therefore costs at least nine
+locked instructions.
+\item \code{cell\_lock}. The cell index is mapped by a multiplicative hash
+to one of $2^{16}$ lock words, each in its own 64-byte cache line. The
+rank reads the lock word with ordinary loads until it is free, then
+claims it with one exchange instruction (\code{xchg}), which writes 1 and
+returns the previous value; the lock is obtained if that value was 0. The
+nine values are then added with ordinary instructions, and an ordinary
+store of 0 frees the lock. A segment costs one locked instruction and one
+extra cache line. Two cells with the same hash share a lock; the sums stay
+exact, and a rank may only wait without need.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=3.5mm,baseline=(ta.north)]
+\node[font=\small\bfseries] (ta) {(a) \code{atomic\_cas}};
+\node[step,fill=gray!12,below=2mm of ta] (a0) {one segment in cell $i$:\\
+  increments $d_1,\dots,d_9$};
+\node[step,below=of a0] (a1) {$o \leftarrow x_k[i]$\\(ordinary load)};
+\node[step,below=of a1] (a2) {$n \leftarrow o + d_k$};
+\node[step,fill=red!10,below=of a2] (a3) {compare-and-swap on $x_k[i]$:\\
+  write $n$ only if memory still holds $o$\\(one \code{lock cmpxchg})};
+\node[test,below=of a3] (a4) {written?};
+\node[step,below=of a4] (a5) {$k \leftarrow k+1$;\\done after $k=9$};
+\node[step=1.9cm,right=5mm of a2] (ar) {$o \leftarrow$ the value\\found in memory};
+\draw[flow] (a0) -- node[right,font=\scriptsize]{$k=1$} (a1);
+\draw[flow] (a1) -- (a2);
+\draw[flow] (a2) -- (a3);
+\draw[flow] (a3) -- (a4);
+\draw[flow] (a4) -- node[right,font=\scriptsize]{yes} (a5);
+\draw[flow] (a4.east) -| node[pos=0.75,right,font=\scriptsize,align=left]
+  {no: another\\rank wrote\\first} (ar.south);
+\draw[flow] (ar.west) -- (a2.east);
+\draw[flow] (a5.west) -- ++(-4mm,0) |- (a1.west);
+\end{tikzpicture}\hfill
+\begin{tikzpicture}[node distance=3.5mm,baseline=(tb.north)]
+\node[font=\small\bfseries] (tb) {(b) \code{cell\_lock}};
+\node[step,fill=gray!12,below=2mm of tb] (b0) {one segment in cell $i$:\\
+  increments $d_1,\dots,d_9$};
+\node[step,below=of b0] (b1) {lock $\ell$: top 16 bits of\\
+  $i \times \mathtt{0x9E3779B97F4A7C15}$};
+\node[step,below=of b1] (b2) {read lock $\ell$\\(ordinary load)};
+\node[test,below=of b2] (b3) {free (0)?};
+\node[step,fill=red!10,below=of b3] (b4) {exchange: write 1,\\get the old value
+  (one \code{xchg})};
+\node[test,below=of b4] (b5) {old $=0$?};
+\node[step,fill=green!10,below=of b5] (b6) {$x_k[i] \mathrel{+}= d_k$, $k=1,\dots,9$\\
+  (nine ordinary additions)};
+\node[step,below=of b6] (b7) {free: lock $\ell \leftarrow 0$\\(ordinary store)};
+\node[step=1.3cm,right=5mm of b3] (bp) {wait\\(\code{pause})};
+\draw[flow] (b0) -- (b1);
+\draw[flow] (b1) -- (b2);
+\draw[flow] (b2) -- (b3);
+\draw[flow] (b3) -- node[right,font=\scriptsize]{yes} (b4);
+\draw[flow] (b3) -- node[above,font=\scriptsize]{no} (bp);
+\draw[flow] (bp.north) |- (b2.east);
+\draw[flow] (b4) -- (b5);
+\draw[flow] (b5) -- node[right,font=\scriptsize]{yes} (b6);
+\draw[flow] (b5.west) -- node[above,font=\scriptsize]{no}
+  ([xshift=-4mm]b5.west -| b4.west) |- (b2.west);
+\draw[flow] (b6) -- (b7);
+\end{tikzpicture}
+\caption{Steps for one path segment. $x_1,\dots,x_9$ are the nine shared
+sums (band, the six H and He rates and heating terms, and the two
+He\,\textsc{i} $2^{3}$S terms); $d_k$ are the increments of the segment.
+Red: the locked instructions. In (a) the loop runs once for each of the
+nine values; in (b) the nine additions are ordinary instructions made
+while the lock is held.}
+\label{fig:schemes-flow}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[font=\small\bfseries,anchor=west] at (-1.6,0.75) {(a) \code{atomic\_cas}:
+  ranks A and B add $a$ and $b$ to the same value, which holds 5};
+\node[font=\footnotesize,anchor=east] at (-0.1,0) {rank A};
+\node[font=\footnotesize,anchor=east] at (-0.1,-0.9) {$x_k[i]$};
+\node[font=\footnotesize,anchor=east] at (-0.1,-1.8) {rank B};
+\node[bar,minimum width=1.5cm,anchor=west] at (0,0) {load: 5};
+\node[bar,minimum width=2.8cm,anchor=west,fill=green!12] at (1.5,0)
+  {CAS $5\to5{+}a$: written};
+\node[bar,minimum width=4.3cm,anchor=west,fill=gray!8] at (0,-0.9) {5};
+\node[bar,minimum width=6.1cm,anchor=west,fill=gray!8] at (4.3,-0.9) {$5{+}a$};
+\node[bar,minimum width=2.2cm,anchor=west,fill=gray!8] at (10.4,-0.9) {$5{+}a{+}b$};
+\node[bar,minimum width=1.5cm,anchor=west] at (0.4,-1.8) {load: 5};
+\node[bar,minimum width=3.3cm,anchor=west,fill=red!12] at (4.5,-1.8)
+  {CAS $5\to5{+}b$: refused,\\returns $5{+}a$};
+\node[bar,minimum width=2.6cm,anchor=west,fill=green!12] at (7.8,-1.8)
+  {CAS $5{+}a\to5{+}a{+}b$:\\written};
+\draw[flow] (4.3,-0.35) -- (4.3,-0.55);
+\draw[flow] (10.4,-1.45) -- (10.4,-1.25);
+\draw[-{Stealth[length=2mm]}] (0,-2.45) -- node[below,font=\scriptsize]{time} (12.8,-2.45);
+\end{tikzpicture}
+
+\vspace{4mm}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[font=\small\bfseries,anchor=west] at (-1.6,0.75) {(b) \code{cell\_lock}:
+  ranks A and B reach cells with the same lock $\ell$};
+\node[font=\footnotesize,anchor=east] at (-0.1,0) {rank A};
+\node[font=\footnotesize,anchor=east] at (-0.1,-0.9) {lock $\ell$};
+\node[font=\footnotesize,anchor=east] at (-0.1,-1.8) {rank B};
+\node[bar,minimum width=1.6cm,anchor=west,fill=red!12] at (0,0) {take (\code{xchg})};
+\node[bar,minimum width=3.9cm,anchor=west,fill=green!12] at (1.6,0) {nine ordinary additions};
+\node[bar,minimum width=1.1cm,anchor=west] at (5.5,0) {free};
+\node[bar,minimum width=1.6cm,anchor=west,fill=gray!8] at (0,-0.9) {0};
+\node[bar,minimum width=5.0cm,anchor=west,fill=gray!8] at (1.6,-0.9) {1: held by A};
+\node[bar,minimum width=1.6cm,anchor=west,fill=gray!8] at (6.6,-0.9) {0};
+\node[bar,minimum width=4.3cm,anchor=west,fill=gray!8] at (8.2,-0.9) {1: held by B};
+\node[bar,minimum width=5.8cm,anchor=west,fill=orange!15] at (0.8,-1.8)
+  {reads $\ell=1$ from its own cache, \code{pause}, reads again};
+\node[bar,minimum width=1.6cm,anchor=west,fill=red!12] at (6.6,-1.8) {take (\code{xchg})};
+\node[bar,minimum width=3.2cm,anchor=west,fill=green!12] at (8.2,-1.8) {nine ordinary additions};
+\node[bar,minimum width=1.1cm,anchor=west] at (11.4,-1.8) {free};
+\draw[-{Stealth[length=2mm]}] (0,-2.45) -- node[below,font=\scriptsize]{time} (12.8,-2.45);
+\end{tikzpicture}
+\caption{Two ranks at the same place in the shared arrays. (a) The
+compare-and-swap of B fails because A changed the value after B read it;
+B repeats the addition on the new value, and no addition is lost. (b) B
+finds the lock taken and waits by reading its own cached copy of the lock
+word, which costs no memory traffic until A frees the lock; B then takes
+the lock and makes its nine additions.}
+\label{fig:schemes-time}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Work of one path segment in the two exact schemes. The nine
+values of a cell lie in four arrays (band, the six rates stored together,
+and the two He\,\textsc{i} $2^{3}$S terms), that is, in four or five cache
+lines.}
+\label{tab:scheme-cost}
+\small
+\begin{tabular}{P{.30\linewidth}P{.30\linewidth}P{.30\linewidth}}
+\toprule
+ & \code{atomic\_cas} & \code{cell\_lock} \\
+\midrule
+Locked instructions & up to 9 (\code{lock cmpxchg}), more after a
+refusal; 4.9 on average in the $\cube{128}$ test, because zero increments
+are skipped & 1 (\code{xchg}) \\
+Cache lines touched & 4 or 5 & 4 or 5, and the line of the lock \\
+When two ranks meet & the refused value alone is computed again & the
+later rank waits for the whole group of nine \\
+If a rank is held up & no effect on the others & ranks that need the
+same lock wait \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection*{What MPI does and what the processor does}
+\label{sec:mpi}
+\Source In the shared schemes MPI provides the shared memory and the
+synchronization at the boundaries of a pass; the additions during a pass
+are made by processor instructions on that memory, with no MPI call
+(Figure~\ref{fig:mpi}, Table~\ref{tab:mpi}). This is possible because
+\code{MPI\_Win\_allocate\_shared} maps one block of memory into every rank
+of the node, so that the ranks can address it as ordinary memory, as
+threads would.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\footnotesize]
+\node[draw,rounded corners=2pt,minimum width=1.7cm,minimum height=7mm] (r0) at (0,0) {rank 0};
+\node[draw,rounded corners=2pt,minimum width=1.7cm,minimum height=7mm] (r1) at (2.3,0) {rank 1};
+\node (rd) at (4.2,0) {$\cdots$};
+\node[draw,rounded corners=2pt,minimum width=1.7cm,minimum height=7mm] (rR) at (6.1,0) {rank $R-1$};
+\node[draw,thick,fill=gray!8,minimum width=8.2cm,minimum height=1.5cm,
+  align=center] (win) at (3.05,-2.3) {shared window of the node (one copy)\\
+  band, six H/He rates, two He\,\textsc{i} $2^{3}$S sums, lock table};
+\node[anchor=north,align=center,font=\scriptsize] at (win.south)
+  {allocated once: \code{MPI\_Comm\_split\_type}, \code{MPI\_Win\_allocate\_shared},
+  \code{MPI\_Win\_shared\_query}};
+\foreach \r in {r0,r1,rR}
+  \draw[flow,red!70!black] (\r.south) -- (\r.south |- win.north);
+\node[align=center,font=\scriptsize,text=red!70!black,fill=white,inner sep=1pt]
+  at (3.05,-1.0) {during a pass: \code{lock cmpxchg}, \code{xchg},
+  ordinary loads and stores (no MPI call)};
+\draw[dashed,gray] (-1.2,-4.0) -- (7.3,-4.0);
+\node[anchor=west,align=left,font=\scriptsize] at (-1.2,-4.5)
+  {between passes: \code{MPI\_Win\_fence} on each window,
+  \code{MPI\_Barrier} on the node communicator, \code{MPI\_F\_sync\_reg};\\
+  all additions are then complete and visible to every rank.};
+\node[draw,rounded corners=2pt,dashed,minimum width=2.2cm,minimum height=1.5cm,
+  align=center] (other) at (11.4,-2.3) {another node\\(not used)};
+\draw[flow,dashed] (win.east) -- (other.west);
+\node[font=\scriptsize,align=center,above=1mm] at ($(win.east)!0.5!(other.west)$)
+  {MPI one-sided:\\ \code{MPI\_Accumulate},\\ \code{MPI\_Fetch\_and\_op}};
+\end{tikzpicture}
+\caption{Division of the work between MPI and the processor in the shared
+schemes. Within a node, every rank addresses the same window directly and
+makes its additions with processor instructions. Across nodes the
+processor instructions cannot reach the memory, and MPI one-sided calls
+would be needed.}
+\label{fig:mpi}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{MPI calls of the shared schemes (\code{memory\_mod\_mpi.f90} of
+v1.20, used unchanged by the test copy).}
+\label{tab:mpi}
+\small
+\begin{tabular}{P{.30\linewidth}P{.40\linewidth}P{.20\linewidth}}
+\toprule
+Step & Call & Lines \\
+\midrule
+Group the ranks of a node & \code{MPI\_Comm\_split\_type} with
+\code{MPI\_COMM\_TYPE\_SHARED} & 84 \\
+Allocate a shared array & \code{MPI\_Win\_allocate\_shared} (host rank 0
+holds the memory) & 194 \\
+Find its address in each rank & \code{MPI\_Win\_shared\_query} & 197 \\
+Close a pass (\code{publish\_shared}) & \code{MPI\_Win\_fence},
+\code{MPI\_Barrier}, \code{MPI\_F\_sync\_reg} & 216--230 \\
+Free & \code{MPI\_Win\_fence} with \code{MPI\_MODE\_NOSUCCEED},
+\code{MPI\_Win\_free} & 237--238 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Source \code{MPI\_F\_sync\_reg} sends no message: it keeps the Fortran
+compiler from holding values of the shared array in registers across the
+synchronization. The test copy adds one \code{MPI\_Barrier} before the
+reduction, so that no rank reads the sums while another is still adding.
+
+\Source MPI itself also offers locks and atomic operations, in its
+one-sided communication (MPI-3), which the test does not use:
+\begin{itemize}[itemsep=2pt]
+\item Locks: \code{MPI\_Win\_lock} and \code{MPI\_Win\_unlock} lock the
+window of one target rank as a whole, not a cell;
+\code{MPI\_Win\_lock\_all} opens access to all ranks, inside which
+\code{MPI\_Win\_flush} completes operations and \code{MPI\_Win\_sync}
+orders memory.
+\item Atomic updates: \code{MPI\_Accumulate} applies an operation such as
+\code{MPI\_SUM} to remote memory, atomically for each element of a
+predefined type; \code{MPI\_Get\_accumulate} also returns the old values;
+\code{MPI\_Fetch\_and\_op} and \code{MPI\_Compare\_and\_swap} act on one
+element.
+\end{itemize}
+\Inferred Each of these is a library call with its own processing, made
+for every segment; within one node they would cost more than one processor
+instruction, although this was not measured. They become necessary only
+if the grid were divided among nodes, where the memory of another node
+cannot be reached by processor instructions; the alternative there is to
+send the packets or the increments as messages.
+
+\Inferred A locked instruction on every one of nine values of every
+segment is expected to be slow, and cells near a source are written by
+all ranks, so that their cache lines move between cores continually; an
+earlier experience of the author with OpenMP \code{atomic} in another code
+showed a large loss of speed. The developers of \CMac\ report the same
+for their own code (Section~\ref{sec:shared-cmac}): with many values
+updated for each cell, a lock was faster than atomic operations, and the
+overhead they attribute to the lock is 27.0\,s of the 107.1\,s that their
+simplest test takes with two threads. For nine values on every segment the lock schemes were therefore
+expected to do better than \code{atomic\_cas} (the outcome is in
+Section~\ref{sec:time128}). The combining table is
+aimed at the cells where the ranks collide: the cells crossed most often
+are the ones that stay in the private table, so they reach the shared
+arrays rarely. The runs with 36 and 72 ranks on the 36 cores of the test
+host bear on the report that hyper-threading brings no speed to a
+memory-bound transport.
+
+\Source An independent review of the design (Codex, December 19, 2026)
+verified the following in the source, and the test follows it.
+\begin{itemize}[itemsep=2pt]
+\item No routine reads the four raw path sums during a transport pass in
+this configuration; their readers come after the reduction
+(\src{ion_score_mod.f90}{933--944,\allowbreak 1026--1031,\allowbreak
+1039--1042}; \src{hei_metastable_mod.f90}{447--454}). The diffuse emission
+does read the \emph{normalized} He\,\textsc{i} $2^{3}$S rate of the
+previous pass (\src{diffuse_mod.f90}{301};
+\src{hei_metastable_mod.f90}{353}), so only the raw sums may be cleared at
+the start of a pass.
+\item The routine \code{hei\_metastable\_path\_reduce} returns at once
+when the private array is not allocated
+(\src{hei_metastable_mod.f90}{443--455});
+with the private arrays removed and this test left in place, the
+He\,\textsc{i} rate would silently stop being updated.
+\item Host rank 0 initializes every shared window
+(\src{memory_mod_mpi.f90}{192--203}), so under first-touch placement the
+shared pages lie on its NUMA node, while the private arrays lie on the
+node of each rank. This can distort a timing comparison. (The test found
+that Intel MPI binds the shared windows to NUMA node 0 in any case;
+Section~\ref{sec:numa}.)
+\end{itemize}
+\Inferred Further points of the review adopted in the test: one call to
+the C routine for each segment in every shared scheme, so that the number
+of calls does not differ between schemes; a lock that polls with relaxed
+loads before it attempts the exchange; and a separate standalone
+measurement that distinguishes the cost of the locked instruction, false
+sharing of cache lines, contention on the same cells, and the effect of
+the working-set size, because a scan over the number of ranks changes all
+of these together.
+
+\Inferred Suggested by the review and deferred: one contiguous record of
+the nine values for each cell (two cache lines instead of four or five);
+one copy of the shared sums for each socket; private accumulation for a
+fixed set of the most-crossed cells. Considered and not planned:
+fixed-point accumulation with \code{lock xadd}, which needs one global
+scale although the sums span many decades between cells; conversion of
+the ranks to OpenMP threads.
+
+\FloatBarrier
+\subsection{Fewer stored values for each cell}
+\label{sec:lean}
+\Inferred With the estimators accumulated in shared memory, the 47 shared
+values of Table~\ref{tab:inventory} can be reduced as follows. These are
+candidates read from the allocations; the uses of each array were not
+examined in full.
+\begin{itemize}[itemsep=2pt]
+\item Keep the path sums and the normalized rates in one array, as \CMac\
+does: $-6$ (H and He rates) and $-2$ (He\,\textsc{i} $2^{3}$S).
+\item Update the gas state in place instead of in a second set of arrays:
+$-7$. The present code keeps the old state unchanged until every measure
+of the change has been formed.
+\item Compute the channel shares of the diffuse emission at launch from
+the state instead of storing \code{dif\_ch} and \code{dif\_hei}: $-12$.
+\item Store the dust opacity once: $-1$.
+\end{itemize}
+That leaves 19 values, 152\,GiB at $\cube{1024}$, which fits a 251\,GB
+node.
+
+\subsection{Grid construction}
+\label{sec:grid}
+\Direct The memory that every rank holds while the grid is built was
+traced on lart2 at $\cube{512}$ (Codex, December 21, 2026: the resident
+memory of each rank sampled every 0.2\,s and matched to the steps of the
+log, with the allocations read in the source; 1 and 2 ranks, both
+\code{private\_sum} and \code{atomic\_cas}). Every rank:
+\begin{itemize}[itemsep=2pt]
+\item allocates \code{xleaf}, \code{yleaf}, \code{zleaf} (real64),
+\code{lev} (int32), and \code{nH} (real64) for all cells
+(\src{grid_mod_amr.f90}{94--106}): 4.5 values;
+\item reads the density file with \code{read\_3D}
+(\src{grid_mod_amr.f90}{108--124}, \src{read_mod.f90}{55--105}): CFITSIO
+decompresses the whole gzip file into memory (one more image) and
+\code{read\_3D} reads it into its own array \code{arr} before copying it
+into \code{cube} and then into \code{nH}. While the file is read the rank
+holds 6.5 values (6.5\,GiB at $\cube{512}$, measured 6.45--6.51\,GiB),
+and 4.5 after; these stay until the end of grid construction.
+\end{itemize}
+The rank also decompresses the same file two more times to obtain the
+dimensions, and host rank 0 a fourth time to fill a second opacity cube of
+the observer box, which is zero here. For \code{car} the octree build
+arrays (\src{octree_mod.f90}{364--372}) are not allocated. The private
+memory is the same for \code{private\_sum} and the shared schemes; a value
+of 9.1\,GiB recorded earlier for \code{private\_sum} included the first
+pass, after its private sums had been allocated.
+
+\Inferred At $\cube{1024}$ this is 52\,GiB for each rank at the peak. The
+coordinate arrays and \code{lev} are not needed for \code{car}, since a
+cell position follows from its index ($-28$\,GiB for each rank); if host
+rank 0 alone reads the density into the shared \code{gas\_nH}, the other
+ranks need neither the read buffers nor \code{nH} ($-24$\,GiB for each);
+the repeated reading of the file costs time but not peak memory. With dust
+off, the two opacity cubes (one shared each) could also be omitted
+($-16$\,GiB for the node), which needs care where diagnostics read them.
+\Direct All three were implemented on December 21, 2026 in v1.00, v1.10,
+and v1.20 (\path{grid_mod_amr.f90}, \path{gas_state_mod.f90},
+\path{grid_mod_car.f90}, \path{octree_mod.f90}, \path{define.f90}):
+\begin{itemize}[itemsep=2pt]
+\item a \code{car} grid built from the namelist or a density file no
+longer holds coordinate arrays or \code{lev}; the spherical cut computes
+the cell center from its index;
+\item world rank 0 reads the dimensions of the file and broadcasts them,
+and on each node host rank 0 reads the density straight into the shared
+\code{gas\_nH}, viewed as a three-dimensional array;
+\item the two opacity arrays exist only when \code{ion\_add\_dust} is on
+(\code{define::dust\_opacity\_used}); every reader of them was found to
+lie under that flag, and the normalization to \code{taumax} or
+\code{tauhomo} is skipped without dust.
+\end{itemize}
+The rate files of 1 and 8 ranks agree bit for bit with the code before
+the change for density cubes with and without dust, a sphere cut with
+\code{nH\_const}, a refined grid from a file, and clump media (v1.20); an
+independent review found no reader left without the flag. At
+$\cube{512}$ with 4 ranks the largest private memory of a rank during
+construction fell from 6.4--6.5\,GiB to 1.96\,GiB on the reading rank and
+0.03\,GiB on the others, the node from 31.1 to 8.1\,GiB, and the time of
+construction from 59 to 27\,s. The 1.96\,GiB that remain on the reading
+rank are the decompressed file and the array of \code{read\_3D}.
+
+\Direct A further cleanup on December 22, 2026, in the three versions:
+the observer box grid (\code{grid\_type}, \path{grid_mod_car.f90}) was
+removed, since after the change above it held only face coordinates that
+one log line read; \code{heat\_dust} exists only with dust;
+\code{read\_3D} reads straight into the shared array when the cube is not
+reduced; the FITS image readers read straight into the destination
+whatever the BITPIX, without a second cube of the other precision (which
+also removes a rounding of integer images with BSCALE to real32); and the
+centering shift works one plane at a time. The output files of 1 and 8
+ranks agree with the code before each step, and a reader check against
+reference values passed for real64, real32, and scaled integer FITS with
+and without reduction and centering. At $\cube{512}$ the reading rank
+now holds 1.03\,GiB during construction with a gzip FITS file (the
+decompressed copy that CFITSIO keeps in memory), 0.03\,GiB with an
+uncompressed FITS file, and 0.05\,GiB with HDF5; after the transport each
+rank holds 0.04 instead of 1.04\,GiB. A run on two nodes (lart2 and
+lart1) confirmed that only host rank 0 of each node reads the file and
+agreed with one node to $6\times10^{-16}$; a \code{car} grid read from a
+file with its rows out of order agreed bit for bit with the same density
+given as a cube; and the code builds and runs with gfortran and Open MPI,
+agreeing with the Intel build to $2\times10^{-11}$ in $n_e$.
+
+\subsection{Single-precision storage}
+\label{sec:real32}
+\Inferred Fractions and rates carry Monte Carlo noise far above $10^{-7}$,
+so real32 storage of the state would halve it. For accumulated sums the
+matter is different: an increment smaller than about $2^{-24}$ of the
+running sum is lost to rounding, always downward, which is a bias in the
+cells crossed most often. Accumulating in real64 in the private combining
+table and storing real32 only in the shared array is the variant in
+Table~\ref{tab:schemes} that reduces this. \Direct The converged runs of
+Section~\ref{sec:real32test} confirm it: with $2^{26}$ packets the H\,\textsc{i}
+photoionization sum of the cells next to the source was off by 0.56
+percent after one pass when accumulated directly in real32. The
+accumulated sums therefore stay real64; real32 remains possible for the
+values that are not accumulated (fractions, $T_e$, $n_e$, normalized
+rates).
+
+\subsection{Metals}
+\label{sec:metals}
+\Source An element of $s$ stages keeps, for each cell, the
+photoionization rates and heating rates of its $s-1$ ionizable stages,
+its $s$ stage fractions (\src{species_mod.f90}{449--451}), and $2(s-1)$
+path sums (\src{species_mod.f90}{631--632}), which are private to each
+rank now and become shared with shared accumulation: $5s-4$ values, 31 for
+seven stages and 16 for stages I--IV. Merging the sums with the rates, as
+for hydrogen and helium in Section~\ref{sec:lean}, leaves $3s-2$.
+
+\Inferred With shared accumulation and merged sums and rates a
+seven-stage metal needs 19 values (12 rates, 7 stage fractions); limited
+to stages I--IV it needs 10. For five metals at $\cube{1024}$:
+\begin{itemize}[itemsep=2pt]
+\item seven stages: 95 values, 760\,GiB;
+\item stages I--IV: 50 values, 400\,GiB;
+\item stages I--IV with the twelve rate sums in real64 and the four
+fractions in real32 (Section~\ref{sec:real32}): 320\,GiB, or 432\,GiB
+together with the 19 values of Section~\ref{sec:lean} stored the same way
+(the nine accumulated sums in real64, the other ten in real32: 112\,GiB).
+\end{itemize}
+The last case fits a 503\,GB node and not a 251\,GB node. Without metals
+there is no line cooling and the electron temperature cannot be solved,
+so a $\cube{1024}$ run on a 251\,GB node is limited to hydrogen and helium
+at a fixed temperature. Limiting the stages is a choice of physics
+appropriate to the field of O stars, not a general property of the code.
+
+\subsection{Time of the gas update}
+\Inferred Two possibilities follow from Section~\ref{sec:time} and from
+the \CMac\ cell solve: passing over the cells that no packet crossed
+(about half of the volume in the reference calculation), and establishing
+by a profile where the 10\,ms for each cell is spent before changing
+anything.
+
+\subsection{The task-based algorithm}
+\Inferred Adopting the algorithm of Section~\ref{sec:task} would mean
+rewriting the walk and the peeling in \path{raytrace_amr.f90}, the launch
+of the diffuse field, and the MPI rank structure, and providing for the
+forced interactions and the peeling (Section~\ref{sec:task}). It
+addresses the cache behavior on a large grid, not the memory; its
+published gain is a factor of 2 to 4 in the propagation time on a
+$\cube{128}$ grid. It was set aside until the memory problem is solved
+and the cache behavior is measured to be the limiting cost.
+
+\subsection{The ways to reduce memory}
+\label{sec:ways}
+\Inferred Table~\ref{tab:ways} lists the ways to reduce the memory that
+were identified, with their size at $\cube{1024}$ for hydrogen and helium
+unless noted. They are of different kinds: ways 1 to 3 change only where
+and how the same quantities are stored, way 4 trades precision, way 5 is a
+choice of physics, and way 6 removes the limit of one node.
+
+\begin{table}[ht]
+\centering
+\caption{Ways to reduce memory at $\cube{1024}$. $R$ is the number of
+ranks on a node; one real64 value for each cell is 8\,GiB.}
+\label{tab:ways}
+\small
+\begin{tabular}{rP{.34\linewidth}P{.22\linewidth}P{.13\linewidth}P{.17\linewidth}}
+\toprule
+ & Way & Saving & Physics lost & State \\
+\midrule
+1 & One shared copy of the path sums instead of one in each rank
+(Sections~\ref{sec:shared} and~\ref{sec:time128}) & 72\,GiB for each rank;
+5.1\,TiB with 72 ranks & none & tested at $\cube{128}$; $\cube{512}$
+running \\
+2 & Remove the other arrays held by each rank: the transient arrays of
+grid construction (Section~\ref{sec:grid}) and \code{heat\_dust} when
+dust is off & 52 and 8\,GiB for each rank & none & implemented \\
+3 & Store fewer values for each cell: sums and rates in one array, the
+state updated in place, the shares of the diffuse emission computed at
+launch (Section~\ref{sec:lean}) & 376 to 152\,GiB & none; the order of
+some operations changes & not implemented \\
+4 & Store in real32 the values that are not accumulated
+(Section~\ref{sec:real32}) & half of those arrays & none for the state;
+accumulated sums lose up to 1 percent near a source, so they stay real64
+& tested (Section~\ref{sec:real32test}) \\
+5 & Fewer metal elements or stages (Section~\ref{sec:metals}) & 248\,GiB
+for a seven-stage element (152 merged); 128 for stages I--IV (80 merged)
+& yes: a choice of physics & input choice \\
+6 & Divide the grid among nodes & about $1/N$ of the grid arrays on each
+of $N$ nodes & none & not designed \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Inferred Ways 1 and 2 are a precondition: without them a
+$\cube{1024}$ run holds no more than one or two ranks on a 503\,GB node.
+Way 3 brings hydrogen and helium within a 251\,GB node. Ways 4 and 5 are
+what metals need. Only way 6 goes past the memory of one node; ways 1 to
+5 all fit the whole grid into one node.
+
+\Inferred Table~\ref{tab:metalroom} gives the room left for metals on a
+503\,GB node, taking 450\,GiB as usable (a margin of about 10 percent) and
+about 0.1\,GiB for each of 72 ranks, as measured at $\cube{128}$.
+\begin{table}[ht]
+\centering
+\caption{Room for metals at $\cube{1024}$ on a 503\,GB node, and examples
+that fit ($5s-4$ values for each element in the present layout, $3s-2$
+merged). Accumulated sums are real64 in every case; ``mixed'' stores the
+stage fractions in real32 (64\,GiB for an element of stages I--IV,
+merged).}
+\label{tab:metalroom}
+\small
+\begin{tabular}{P{.24\linewidth}rP{.22\linewidth}P{.30\linewidth}}
+\toprule
+Ways applied & H, He & Room for metals & Examples that fit \\
+\midrule
+1 only & $376+60R$\,GiB & none with 72 ranks & -- \\
+1 and 2 & 376\,GiB & about 70\,GiB & one element, stages I--IV,
+merged and mixed \\
+1, 2, and 3 & 152\,GiB & about 290\,GiB & real64: three elements I--IV
+(merged); mixed: four elements I--IV or two I--VII \\
+1, 2, 3, H and He state in real32 & 112\,GiB & about 330\,GiB & mixed:
+five elements I--IV \\
+\bottomrule
+\end{tabular}
+\end{table}
+On a 251\,GB node, with ways 1 to 3, about 70\,GiB remains, one element.
+Five elements C, N, O, Ne, and S in stages I--IV (432\,GiB in all with
+the state in real32, Section~\ref{sec:metals}) cover every coolant ion of
+\CMac\ and the additional O and Ne stages of the fork of
+Section~\ref{sec:fork}; they fit a 503\,GB node with a margin of about 15
+percent. Storing the accumulated sums in real32, which would leave more
+room, is excluded by Section~\ref{sec:real32test}.
+
+\Inferred The atomic levels and the processes cost almost no memory.
+Level populations are not stored for each cell: the line cooling is
+tabulated in $(T, n_e)$ at setup from the $n$-level atoms
+(\path{nlevel_cooling_mod.f90}), and recombination, collisional
+ionization, and charge transfer, including the state-specific form, are
+evaluated from the cell state. The number of levels and processes
+therefore costs setup and solve time, not memory. The exceptions are the
+secondary ionization by fast photoelectrons (18 path sums, 144\,GiB, of
+little effect for a spectrum with few photons above 100\,eV), the EUV dust
+heating (one sum), and the emission maps written for output (8\,GiB for
+each line). The limit for metals at $\cube{1024}$ is more likely the time:
+each stage adds two shared sums to the update of a segment, and the
+thermal solve was extrapolated to about 43\,h for one iteration with five
+metals (Section~\ref{sec:time}).
+
+\Inferred The task-based algorithm of \CMac\ (Section~\ref{sec:task}) is
+not a way to reduce memory. Its single copy of the cell data is way 1,
+which shared accumulation gives without it, and it adds photon buffers
+(about 49\,GB at $\cube{1024}$ with subgrids of $\cube{16}$ cells, about
+400\,GB with $\cube{8}$) and copies of the subgrids that hold sources. What
+it gives is speed: one thread at a time works on a subgrid that stays in
+its cache, which removes the cost of shared cache lines measured in
+Section~\ref{sec:time128}. It is also the natural basis of way 6, since the
+packets that cross a subgrid boundary are already gathered in buffers that
+could be sent to another node; \CMac\ 2.0 does not include that version.
+
+\section{The test of shared accumulation}
+\label{sec:test}
+\subsection{Setup}
+The schemes of Table~\ref{tab:schemes} were tested on December 19, 2026
+in \path{scratch_v1.20_claude/atomic_tally/}; the source trees of v1.00,
+v1.10, and v1.20 are not modified. Dust is ignored.
+\begin{itemize}[itemsep=2pt]
+\item \path{mochii/}: a copy of the v1.20 source with the eight schemes,
+selected by a key of the input file that exists only in this copy.
+Case: the $\cube{128}$ cube \path{fbm_M2_N128.fits.gz}, one central star,
+hydrogen and helium at fixed temperature, $2^{23}$ packets (about $1.9\times10^{9}$
+path segments in a pass); 1, 18, 36, and 72 ranks on lart2 (two sockets
+of 18 cores, 72 hardware threads); three repetitions of three passes for
+each case.
+\item \path{unmodified/}: an unchanged copy. With the reference scheme the
+modified copy reproduces it bit for bit (22 datasets of the rate file and
+the line file, 8 ranks).
+\item \path{microbench/}: a standalone C and MPI program with the same
+array layout and update schemes, without transport, for cell-index
+sequences that separate the causes.
+\end{itemize}
+An independent review (Codex, December 20, 2026) recomputed every table
+from the 114 timing logs and confirmed the nine increments, the order of
+synchronization, and the refusal of the configurations outside the test.
+Its corrections are applied below.
+
+\subsection{Time}
+\label{sec:time128}
+\Direct Table~\ref{tab:time128} gives the transport time for one path
+segment, the time of all ranks divided by the number of segments.
+\begin{table}[ht]
+\centering
+\caption{Transport time at $\cube{128}$ in rank-ns for one segment (median
+of three repetitions), and in parentheses the ratio to
+\code{private\_sum}. Last column: time of a pass with 72 ranks, mean of
+passes 2 and 3, as the sum over steps of the slowest rank (the first pass
+is left out because it contains the writing of a diagnostic file).}
+\label{tab:time128}
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+Scheme & 1 rank & 18 ranks & 36 ranks & 72 ranks & pass, 72 [s] \\
+\midrule
+\code{private\_sum} & 323 (1.00) & 311 (1.00) & 331 (1.00) & 498 (1.00) & 14.6 \\
+\code{atomic\_cas} & 384 (1.19) & 360 (1.16) & 391 (1.18) & 652 (1.31) & 18.9 \\
+\code{cell\_lock} & 318 (0.98) & 321 (1.03) & 372 (1.13) & 649 (1.30) & 18.3 \\
+\code{unsynchronized} & 308 (0.95) & 285 (0.92) & 329 (0.99) & 578 (1.16) & 16.3 \\
+\code{atomic\_cas\_real32} & 366 (1.13) & 358 (1.15) & 379 (1.15) & 598 (1.20) & 17.4 \\
+\code{combining\_cas} & 456 (1.41) & 452 (1.45) & 514 (1.55) & 896 (1.80) & 25.8 \\
+\code{combining\_lock} & 437 (1.35) & 443 (1.42) & 516 (1.56) & 895 (1.80) & 26.1 \\
+\code{combining\_cas\_real32} & 425 (1.31) & 448 (1.44) & 498 (1.51) & 841 (1.69) & 24.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Direct Contention is not the cause of the slowdown: with 72 ranks a
+compare-and-swap was refused $6.9\times10^{-5}$ times for each success,
+and a lock was found taken 0.025 times for each acquisition. Each segment
+made 4.9 compare-and-swap operations on average. Two contrasts locate the
+cost:
+\begin{itemize}[itemsep=2pt]
+\item With one rank there is no other rank to collide with, and
+\code{atomic\_cas} still costs 19 percent while \code{cell\_lock} costs
+nothing: this is the price of about five locked instructions against one.
+\item With 72 ranks even \code{unsynchronized}, with no locked instruction
+at all, costs 16 percent: this is the price of writing into memory that
+other cores also write. At this count the two exact schemes cost the same.
+\end{itemize}
+The combining table does not pay: the consecutive segments of a ray lie
+in different cells, so that 1 to 33 percent of the segments found their
+cell in the table (for tables of $2^{10}$ to $2^{18}$ entries), and the
+upkeep of the table outweighed the saving.
+
+\subsection{Memory}
+\Direct Table~\ref{tab:mem128} gives the proportional set size of all
+ranks of the node just before the reduction of the first pass.
+\begin{table}[ht]
+\centering
+\caption{Memory of the node at $\cube{128}$ [GiB], first pass.}
+\label{tab:mem128}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+Scheme & 1 rank & 18 ranks & 36 ranks & 72 ranks \\
+\midrule
+\code{private\_sum} & 0.737 & 4.381 & 8.245 & 15.98 \\
+\code{atomic\_cas} & 0.597 & 1.857 & 3.186 & 5.86 \\
+\code{cell\_lock} & 0.601 & 1.865 & 3.182 & 5.86 \\
+\code{atomic\_cas\_real32} & 0.667 & 1.919 & 3.247 & 5.91 \\
+\bottomrule
+\end{tabular}
+\end{table}
+The saving with 72 ranks, 10.1\,GiB, equals the private arrays,
+$72\times9\times\cube{128}\times8$\,bytes $=10.13$\,GiB. In passes 2 and 3
+every scheme uses 1.4\,GiB more than in the first, and the saving is
+unchanged. \Inferred At $\cube{1024}$ the same arrays are 72\,GiB for
+each rank, and the shared sums 72\,GiB in real64 or 36\,GiB in real32.
+
+\subsection{Accuracy}
+\Direct The nine sums of every cell after the first pass, 72 ranks,
+against \code{private\_sum}:
+\begin{itemize}[itemsep=2pt]
+\item The four exact schemes agree to $5.7\times10^{-14}$ in the worst
+cell and $5.3\times10^{-15}$ in the totals: the order of the additions
+only. Two runs of \code{private\_sum} are identical bit for bit; two runs
+of \code{atomic\_cas} differ by up to $1.4\times10^{-14}$.
+\item \code{unsynchronized} loses additions: the totals are low by
+$1.6\times10^{-4}$ to $8.1\times10^{-4}$, the loss is largest in the cells
+crossed most often, and some cells lost their only He\,\textsc{i}
+contribution. After 20 iterations the mean ionized fraction is low by
+$2.9\times10^{-5}$, 12 times the scatter over four seeds. The scheme is
+not usable.
+\item The real32 schemes keep the large sums to a relative
+$5\times10^{-5}$ or better. He\,\textsc{i} sums below about
+$10^{-38}$ become zero, about $10^{6}$ cells, including 114 and 104
+cells whose reference sums lie above the smallest normal real32 number,
+because each of their increments was too small to register; the
+corresponding rates are below $10^{-71}\,\mathrm{s^{-1}}$.
+\end{itemize}
+The comparison after 20 iterations is one at equal iteration count: none
+of the 11 runs met the stopping test, and the ionized fraction of single
+cells still changed by up to 0.6 between iterations through Monte Carlo
+noise. The verdict on real32 was therefore repeated with runs that meet
+the stopping test of the code (Section~\ref{sec:real32test}).
+
+\subsection{Standalone measurement}
+\Direct Table~\ref{tab:micro} collects the contrasts of the standalone
+program, in rank-ns for one update of the nine values (median of three).
+\begin{table}[ht]
+\centering
+\caption{Standalone measurement on lart2, rank-ns for one update of nine
+values. ``Exclusive'': each rank writes its own block of cells;
+``interleaved'': consecutive cells belong to different ranks;
+``rays'': straight rays from a central cell.}
+\label{tab:micro}
+\small
+\begin{tabular}{P{.42\linewidth}rrrr}
+\toprule
+Case & private & plain shared & \code{atomic\_cas} & \code{cell\_lock} \\
+\midrule
+$\cube{16}$, 1 rank, exclusive (cached) & 6.4 & 6.4 & 55.1 & 11.6 \\
+$\cube{512}$, 36 ranks, exclusive & 175 & 492 & 487 & 531 \\
+$\cube{512}$, 36 ranks, rays & 200 & 467 & 476 & 502 \\
+$\cube{128}$, 72 ranks, rays & 276 & 386 & 459 & 880 \\
+$\cube{128}$, 72 ranks, exclusive & -- & 251 & 315 & 350 \\
+$\cube{128}$, 72 ranks, interleaved & -- & 438 & 511 & 504 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{itemize}[itemsep=2pt]
+\item In cache, nine compare-and-swap operations cost about 49\,ns more
+than plain writes and one lock 5\,ns. On a grid much larger than the
+caches the difference disappears behind the memory latency.
+\item Writing into shared memory costs more than writing into private
+memory by a factor of 2.3 at $\cube{512}$ with 36 ranks, even without
+synchronization; this is the main cost.
+\item When neighboring cells belong to different ranks the time rises by
+31 to 43 percent with no cell in common (false sharing of cache lines);
+18 ranks split over two sockets cost 29 percent more than on one socket.
+\item Spreading the first touch of the shared pages over the ranks gained
+about 1 percent; the shared pages could not move, because Intel MPI binds
+them to NUMA node 0 (Section~\ref{sec:numa}). Tests with a small set of cells common to all ranks
+could not isolate contention, because the regular spacing of those cells
+also changed the memory locality.
+\item The time depends on the length of a run by up to about 10 percent
+(a shorter run of the same case took 526 instead of 476\,ns).
+\end{itemize}
+
+\subsection{Results at \texorpdfstring{$\cube{512}$}{512\^{}3}}
+\label{sec:res512}
+\Direct Case: a $\cube{512}$ fBm cube made with the script of the example
+(\path{inputs/make_fbm_cube.py 512}: $\mathcal{M}=2$, the same seed and
+centering, mean $n_{\rm H}=100\,\mathrm{cm^{-3}}$, the same $\pm4$\,pc
+box). It is a different realization, not a subdivision of the
+$\cube{128}$ cube; the script reproduces the $\cube{128}$ cube bit for bit
+with $N=128$. $2^{23}$ packets, $7.6\times10^{9}$ path segments in a
+pass, the same counts in all 27 timed runs.
+
+\Direct Memory (free memory of the node sampled every second,
+Table~\ref{tab:mem512}). The shared windows take 46\,GiB whatever the
+number of ranks, which confirms the 47 values of
+Table~\ref{tab:totals}. During grid construction every rank holds about
+6.3\,GiB of its own; the arrays were identified afterward
+(Section~\ref{sec:grid}: coordinates, density, and two read buffers, 6.5\,GiB
+at the peak, the same for every scheme). During the passes \code{private\_sum} holds 10.1\,GiB in each
+rank and the shared schemes 1.1\,GiB, of which 1.0\,GiB is \code{heat\_dust}.
+\begin{table}[ht]
+\centering
+\caption{Largest memory used on the node at $\cube{512}$ [GiB]. Values for
+72 ranks are linear extrapolations from 9 and 18 ranks; 72 ranks were not
+run because both exceed 85 percent of the 503\,GiB node.}
+\label{tab:mem512}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+Scheme & 9 ranks & 18 ranks & 36 ranks & 72 ranks (extrapolated) \\
+\midrule
+\code{private\_sum} & 138.4 & 229.8 & 414.7 & 778 \\
+\code{atomic\_cas} & 67.1 & 114.8 & 225.2 & 453 (during grid construction) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Direct Time and accuracy (Table~\ref{tab:time512}; three repetitions of
+four passes). The first-pass sums of \code{atomic\_cas} and
+\code{cell\_lock} agree with \code{private\_sum} to $5.3\times10^{-14}$ in
+the worst cell and $4.4\times10^{-16}$ in the totals (18 ranks).
+\begin{table}[ht]
+\centering
+\caption{Time at $\cube{512}$, median of three repetitions, and in
+parentheses the ratio to \code{private\_sum}. ``Pass'' is the wall-clock
+time of a whole pass measured directly on rank 0.}
+\label{tab:time512}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+ & \multicolumn{2}{c}{18 ranks} & \multicolumn{2}{c}{36 ranks} \\
+Scheme & rank-ns/segment & pass [s] & rank-ns/segment & pass [s] \\
+\midrule
+\code{private\_sum} & 487 (1.00) & 258.8 (1.00) & 518 (1.00) & 161.8 (1.00) \\
+\code{atomic\_cas} & 498 (1.02) & 261.1 (1.01) & 600 (1.16) & 163.8 (1.01) \\
+\code{cell\_lock} & 457 (0.94) & 241.1 (0.93) & 592 (1.14) & 160.6 (0.99) \\
+\bottomrule
+\end{tabular}
+\end{table}
+The transport of a segment costs 14--16 percent more with 36 ranks, as at
+$\cube{128}$, but the pass does not: \code{private\_sum} spends about
+15\,s of each pass in clearing and reducing its private arrays (6.2 and
+9.0\,s), the shared schemes 0.5\,s. The cost of the reduction grows with
+the grid and the number of ranks, so that at $\cube{512}$ the two balance.
+Why \code{cell\_lock} is faster than \code{private\_sum} with 18 ranks was
+not examined.
+
+\subsection{NUMA placement}
+\label{sec:numa}
+\Direct Every rank was started under \code{numactl --interleave=all} and
+compared with the default placement (Table~\ref{tab:numa}). The page maps
+of the processes show that the policy did not reach the shared windows:
+Intel MPI places them, in both placements, with a binding to NUMA node 0
+(\code{bind:0} in \path{/proc/<pid>/numa_maps}; at $\cube{512}$, 4\,980\,809
+pages on node 0 and 13 on node 1), and \MoCHII\ makes no binding call.
+Only the private memory of the ranks was interleaved.
+\begin{table}[ht]
+\centering
+\caption{Interleaved placement against the default: ratio of the medians.}
+\label{tab:numa}
+\small
+\begin{tabular}{llrr}
+\toprule
+Case & Scheme & rank-ns/segment & pass \\
+\midrule
+$\cube{128}$, 72 ranks & \code{private\_sum} & 1.16 & 1.22 \\
+ & \code{atomic\_cas} & 1.00 & 1.01 \\
+ & \code{cell\_lock} & 1.00 & 1.00 \\
+ & \code{unsynchronized} & 1.00 & 1.02 \\
+$\cube{512}$, 36 ranks & \code{private\_sum} & 1.20 & 1.36 \\
+ & \code{atomic\_cas} & 1.02 & 1.06 \\
+ & \code{cell\_lock} & 1.00 & 1.01 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\Direct The converged runs of Section~\ref{sec:real32test}, made on
+lart1 with 72 ranks, give one more observation (one run each, the whole
+iteration including the gas solve, not a controlled timing): an iteration
+of \code{atomic\_cas} took 0.53\,min against 0.27\,min for
+\code{private\_sum} at $2^{23}$ packets, and 4.11 against 2.01\,min at
+$2^{26}$, about twice, where lart2 showed 28 percent. lart1 has four NUMA
+nodes; the placement of its shared pages was not inspected.
+
+\Inferred With the default placement the private arrays of
+\code{private\_sum} lie in the memory of the socket of each rank, while the
+shared sums of every scheme lie on node 0, remote for the ranks of the
+second socket. Moving the private arrays away from their ranks slowed
+\code{private\_sum} by 16--20 percent, after which the shared schemes cost
+13 percent more instead of 32 (rank-ns at $\cube{128}$, 72 ranks). Part of
+the cost attributed to sharing is therefore the remote socket. Spreading
+the shared windows over both nodes would need a setting of Intel MPI or an
+explicit binding call; neither was tried.
+
+\subsection{Verdict at this stage}
+\Inferred \code{atomic\_cas} and \code{cell\_lock} in real64 are exact and
+cost about the same with many ranks. At $\cube{128}$ with 72 ranks they add
+25 to 30 percent to the transport; at $\cube{512}$ with 36 ranks they add
+14--16 percent to the transport and nothing to the pass, because the
+reduction of the private arrays disappears. With few ranks
+\code{cell\_lock} is the cheaper. The remaining cost comes from shared
+cache lines and from the placement of all shared pages on one NUMA node; a
+layout that keeps the nine values of a cell together
+(Section~\ref{sec:shared}, deferred) and a spread placement of the windows
+address these. \code{unsynchronized} is excluded; the combining table is
+not worth its cost; the sums stay real64 (Section~\ref{sec:real32test}). At $\cube{512}$ a
+run with 72 ranks is limited by the memory of grid construction, not by
+the tallies (Table~\ref{tab:mem512}).
+
+\subsection{real32 in converged runs}
+\label{sec:real32test}
+\Direct The $\cube{128}$ case of Section~\ref{sec:time128} was run to the
+stopping test of the code on lart1 with 72 ranks (Codex, December 20--21,
+2026): \code{conv\_crit = 'vol'} with the drift test and
+\code{require\_convergence}; \code{gas\_tol} 0.01 at $2^{23}$ packets
+(0.005 was not met within 100 iterations) and 0.005 at $2^{26}$. All 14
+runs were accepted, after 69 to 81 iterations: four seeds of
+\code{private\_sum}, \code{atomic\_cas}, \code{atomic\_cas\_real32}, and
+\code{combining\_cas\_real32} at each packet number.
+\begin{table}[ht]
+\centering
+\caption{Relative difference of the H\,\textsc{i} photoionization sum of
+the eight cells next to the source (within 0.0625\,pc) from
+\code{private\_sum}, seed 12345 [percent]. ``First pass'': the same state
+and seed, so only the arithmetic differs; ``converged'': the final state.
+First-pass values recomputed for this memo from the raw sums.}
+\label{tab:real32}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+ & \multicolumn{2}{c}{first pass} & \multicolumn{2}{c}{converged} \\
+Scheme & $2^{23}$ & $2^{26}$ & $2^{23}$ & $2^{26}$ \\
+\midrule
+\code{atomic\_cas} (real64) & 0.0000 & 0.0000 & -- & -- \\
+\code{private\_sum}, seed 4242 & $+0.0002$ & $+0.0004$ & $-0.0002$ & $-0.0001$ \\
+\code{combining\_cas\_real32} & $-0.0004$ & $-0.0045$ & $+0.0007$ & $-0.0067$ \\
+\code{atomic\_cas\_real32} & $+0.0084$ & $-0.5630$ & $+0.0021$ & $-0.8606$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{itemize}[itemsep=2pt]
+\item With direct real32 accumulation the error near the source grows
+from $10^{-4}$ to $10^{-2}$ when the packets increase eightfold, and the
+H\,\textsc{i} heating sum of the same cells was off by $+1.0$ percent in
+the first pass at $2^{26}$; the sign differs between quantities. The
+combining table, which adds in real64 and writes real32 rarely, keeps the
+error below $10^{-4}$, at 70 to 80 percent more transport time
+(Table~\ref{tab:time128}).
+\item \code{atomic\_cas} in real64 reproduces \code{private\_sum} to
+$4\times10^{-12}$ in every ion fraction of every cell.
+\item Volume means of the ion fractions with either real32 scheme differ
+from the reference by 0.02 to 3.3 times the scatter over four seeds,
+without a common sign; with four seeds this is not a significant
+difference.
+\item He\,\textsc{i} sums that became zero: 0.85 to 1.36 million cells;
+their reference values add to at most $4.5\times10^{-19}$ of the total.
+\end{itemize}
+\Inferred Next to a source a cell receives an increment from nearly every
+packet of that source. Beyond about $2^{24}$ increments each increment is
+smaller than the rounding step of the real32 sum and is rounded, so the
+loss depends on the number of packets that cross a cell, not on the grid:
+$2^{26}=6.7\times10^{7}$ packets passed that point here, and a
+$\cube{1024}$ run with $10^{9}$ packets from 88 sources would pass it at
+the brightest sources. The accumulated sums therefore stay real64; real32
+storage is acceptable for the values that are not accumulated. Not
+checked: the solved temperature, metals, dust, and $\cube{1024}$.
+
+\section{Summary}
+\label{sec:summary}
+\Inferred Table~\ref{tab:feasible} collects the memory of a hydrogen and
+helium run at $\cube{1024}$ under the changes considered.
+
+\begin{table}[ht]
+\centering
+\caption{Hydrogen and helium at $\cube{1024}$: memory on one node and
+whether it fits.}
+\label{tab:feasible}
+\small
+\begin{tabular}{P{.40\linewidth}rcc}
+\toprule
+State of the code & Memory & 251\,GB & 503\,GB \\
+\midrule
+v1.20 & $376+80R$\,GiB & no & one rank \\
+Shared accumulation, grid construction changed (the latter done) & $376+8R$\,GiB & no & up to 10 ranks \\
+In addition, \code{heat\_dust} only when dust is on (done) & 376\,GiB & no & yes \\
+In addition, the reductions of Section~\ref{sec:lean} & 152\,GiB & yes & yes \\
+In addition, five metals, stages I--IV; sums in real64, the rest in real32 & 432\,GiB & no & yes \\
+\bottomrule
+\end{tabular}
+\end{table}
+Shared accumulation removes nine of the ten private values of
+Table~\ref{tab:inventory}. The tenth, \code{heat\_dust}, is not a path sum:
+every rank allocates it and sets it to zero even when dust is off
+(\src{gas_rates_mod.f90}{117--118}), 8\,GiB for each rank at
+$\cube{1024}$, so it must also be removed or shared.
+
+Not determined: the cost of the shared schemes with 72 ranks
+at $\cube{512}$ and with the shared windows spread over both NUMA nodes;
+which arrays make the memory of grid construction; whether every array of
+Section~\ref{sec:lean} can in fact be removed; the cost of transport on a
+working set of this size; where the time of the gas update is spent; the
+output and input paths for $2^{30}$ cells; and the configuration with
+which McCallum et al.\ ran \CMac: the commit, the build options, and the
+computer (the developers' own $\cube{1024}$ test used a 1.5\,TB node, and
+the default build of the first author's fork needs 560\,GiB for the
+cells).
+
+A practical first step that needs no change of the storage is a
+$\cube{512}$ hydrogen and helium run, which the present code can hold with
+about 19 ranks on a 251\,GB node, to exercise the two missing
+capabilities (88 sources and the all-sky interior observer) at a
+resolution that the reference paper found to agree with $\cube{1024}$
+within 2 percent of the photon budget.
+
+\section*{References}
+\begin{description}[leftmargin=1.5em,itemsep=1pt,font=\normalfont]
+\item McCallum, L., Wood, K., Benjamin, R. A., Krishnarao, D., Zucker, C.,
+Edenhofer, G., \& Haffner, L. M. 2025, MNRAS, 540, L21
+\item Vandenbroucke, B., \& Camps, P. 2020, A\&A, 641, A66
+\item Vandenbroucke, B., \& Wood, K. 2018, Astron.\ Comput., 23, 40
+\end{description}
+\end{document}

@@ -17,12 +17,13 @@ module amr_refine_mod
 !     path estimator of a merged leaf would score.  They were zeroed until
 !     2026-10-12, so the first pass after an event started with every
 !     metal in its lowest stages and Phi_3 = 0;
-!   - the gas state (and rhokap) are remapped by OVERLAP VOLUME, so the
-!     box integrals of H nuclei, each ion stage, electrons, thermal energy
-!     and the dust extinction survive the rebuild.  Where a leaf is only
-!     subdivided the sum collapses to the parent's values; the weighting
-!     matters when heterogeneous leaves are coarsened back together, which
-!     is what refine_lbase does away from the front.  Every event prints
+!   - the gas state (and rhokap, in a run with dust) are remapped by
+!     OVERLAP VOLUME, so the box integrals of H nuclei, each ion stage,
+!     electrons, thermal energy and the dust extinction survive the
+!     rebuild.  Where a leaf is only subdivided the sum collapses to the
+!     parent's values; the weighting matters when heterogeneous leaves are
+!     coarsened back together, which is what refine_lbase does away from
+!     the front.  Every event prints
 !     the before/after integrals and aborts if one of them moved.
 ! All ranks build identical trees from the shared state; the shared-memory
 ! windows of the OLD tree and gas state are freed before the rebuild
@@ -186,7 +187,7 @@ contains
                         -half, half)
     call amr_build_neighbors
     call amr_alloc_phys()
-    if (mpar%h_rank == 0) amr_grid%rhokap(1:nnew) = s_rk
+    if (dust_opacity_used() .and. mpar%h_rank == 0) amr_grid%rhokap(1:nnew) = s_rk
     call amr_opacity_sync()
 
     !--- 6. recreate the gas state and dependent arrays
@@ -292,7 +293,7 @@ contains
           sv   = sv  + ov
           snh  = snh + gas_nH(jl)*ov
           sne  = sne + gas_ne(jl)*ov
-          srk  = srk + amr_grid%rhokap(jl)*ov
+          if (dust_opacity_used()) srk = srk + amr_grid%rhokap(jl)*ov
           wm   = gas_nH(jl)*ov
           sm   = sm   + wm
           smx1 = smx1 + wm*gas_xHI(jl)
@@ -444,7 +445,7 @@ contains
        a(3) = a(3) + gas_nH(il)*par%abund_He*gas_xHeI(il)*vol
        a(4) = a(4) + gas_nH(il)*par%abund_He*gas_xHeII(il)*vol
        a(5) = a(5) + gas_ne(il)*vol
-       a(6) = a(6) + amr_grid%rhokap(il)*vol
+       if (dust_opacity_used()) a(6) = a(6) + amr_grid%rhokap(il)*vol
        a(7) = a(7) + (gas_nH(il)*(1.0_wp + par%abund_He) + gas_ne(il)) &
                      *gas_Te(il)*vol
        a(8) = a(8) + gas_nH(il)*gas_xHII(il)*vol
@@ -471,7 +472,9 @@ contains
        dev = 0.0_wp
        if (abs(a(il)) > 0.0_wp) dev = abs(b(il) - a(il))/abs(a(il))
        worst = max(worst, dev)
-       if (mpar%p_rank == 0) write(*,'(3a,es14.6,a,es14.6,a,es9.2)') &
+       !--- without dust there is no extinction to conserve (both sums are 0)
+       if (mpar%p_rank == 0 .and. (il /= 6 .or. dust_opacity_used())) &
+          write(*,'(3a,es14.6,a,es14.6,a,es9.2)') &
           ' AMR: conserved ', qname(il), ': ', a(il), ' -> ', b(il), &
           '   rel ', dev
     end do

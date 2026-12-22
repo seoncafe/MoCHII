@@ -240,7 +240,6 @@ contains
                               gas_xHeIII, gas_ne, gas_Te, gas_nleaf, &
                               gas_leaf_owner_first, gas_leaf_owner_stride
     use photo_xsec,    only : sigma_HI, sigma_HeI, sigma_HeII
-    use utility,       only : get_base_name
     use recomb_continuum_mod, only : gamma_tab_pair, gamma_tab_spectrum
     use hei_recombination_photons_mod, only : hei_twophoton_decays
     use hydrogenic_recombination_mod,  only : lyman_line_case
@@ -345,7 +344,7 @@ contains
                        MPI_SUM, MPI_COMM_WORLD, ierr)
     if (mpar%p_rank /= 0) return
 
-    outname = trim(get_base_name(par%out_file))//'_nebcont.txt'
+    outname = trim(par%base_name)//'_nebcont.txt'
     open(newunit=unit, file=trim(outname), status='replace')
     write(unit,'(a)') '# MoCHII nebular continuum (grid-integrated), '// &
        'fb_ff port (see nebcont_mod.f90 header for provenance)'

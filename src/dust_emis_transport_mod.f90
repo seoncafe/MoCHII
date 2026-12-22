@@ -603,7 +603,6 @@ contains
   !=========================================================================
   subroutine dust_ir_write_escaped()
     use dust_ir_band_mod, only : dust_ir_escaped_spectrum, dust_ir_energy_budget
-    use utility,          only : get_base_name
     implicit none
     real(kind=wp), allocatable :: lam(:), Llam(:), dlam(:)
     real(kind=wp) :: emitted, absorbed, escaped, lost, esum
@@ -616,7 +615,7 @@ contains
     call dust_ir_energy_budget(emitted, absorbed, escaped, lost, nlost)
     esum = sum(Llam*dlam)
 
-    outname = trim(get_base_name(par%out_file))//'_dustesc.txt'
+    outname = trim(par%base_name)//'_dustesc.txt'
     open(newunit=unit, file=trim(outname), status='replace')
     write(unit,'(a)') '# MoCHII escaping dust thermal emission '// &
        '(transported infrared packets that left the grid)'

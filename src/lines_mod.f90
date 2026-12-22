@@ -13,7 +13,7 @@ module lines_mod
   use nlevel_mod
   use sh95_mod
   use hydrogenic_recombination_mod, only : lyman_line_case
-  use utility, only : get_base_name, abort_run
+  use utility, only : abort_run
   use iofile_mod
   use, intrinsic :: ieee_arithmetic, only : ieee_value, ieee_quiet_nan
   use, intrinsic :: iso_fortran_env, only : iostat_end
@@ -239,11 +239,11 @@ contains
     unit = 0
     if (mpar%p_rank == 0) then
        call sh95_setup()
-       outname = trim(get_base_name(par%out_file))//'_lines.txt'
+       outname = trim(par%base_name)//'_lines.txt'
        open(newunit=unit, file=trim(outname), status='replace', iostat=status)
        if (status /= 0) call abort_run('cannot open '//trim(outname))
        if (par%emis_output) then
-          emisname = trim(get_base_name(par%out_file))//'_emis'//trim(io_file_extension(par%file_format))
+          emisname = trim(par%base_name)//'_emis'//trim(io_file_extension(par%file_format))
           call io_open_new(efile, emisname, status)
           call emis_write_state(efile, status)
        end if

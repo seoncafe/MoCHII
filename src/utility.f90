@@ -7,7 +7,7 @@ module utility
    public :: strupcase, strlowcase
    public :: array_2D_indices, array_3D_indices
    public :: loop_divide
-   public :: get_base_name, get_base_input_name, get_extension
+   public :: output_stem, directory_exists, get_base_input_name, get_extension
    public :: is_finite, finite
    public :: copy_file
    public :: time_stamp
@@ -219,44 +219,66 @@ contains
    endif
    end subroutine loop_divide_int32
    !------------------------------------------------
-   function get_base_name(filename) result(base_name)
-   !--- Strip the directory prefix and the recognized output extension
-   !--- ('.fits.gz', '.fits', '.h5', '.hdf5') to return the base name.
+   function output_stem(filename) result(stem)
+   !--- The stem every output file name is built on (<stem>_rates,
+   !--- <stem>_lines.txt, ...): filename with a recognized output extension
+   !--- ('.fits.gz', '.fits', '.hdf5', '.h5') stripped.  The directory part
+   !--- is kept, so the outputs are written where filename points; a relative
+   !--- directory is relative to the working directory, as for any OPEN.
    implicit none
    character(len=*), intent(in) :: filename
-   character(len(filename))     :: base_name
-   integer :: i1, i2, n
-   i1 = index(filename,'/', back=.true.) + 1
-   n  = len_trim(filename)
-   i2 = n   ! default: keep everything after the slash
-   if (n >= 8) then
-      if (filename(n-7:n) == '.fits.gz') then; i2 = n - 8; goto 100; endif
-   endif
-   if (n >= 5) then
-      if (filename(n-4:n) == '.hdf5')    then; i2 = n - 5; goto 100; endif
-   endif
-   if (n >= 5) then
-      if (filename(n-4:n) == '.fits')    then; i2 = n - 5; goto 100; endif
-   endif
-   if (n >= 3) then
-      if (filename(n-2:n) == '.h5')      then; i2 = n - 3; goto 100; endif
-   endif
-100 continue
-   if (i2 < i1) then
-      base_name = ''
-   else
-      base_name = filename(i1:i2)
-   endif
-   end function get_base_name
+   character(len(filename))     :: stem
+   character(len=8), parameter  :: extensions(4) = &
+      [character(len=8) :: '.fits.gz', '.fits', '.hdf5', '.h5']
+   integer :: n, k, m
+   n    = len_trim(filename)
+   stem = filename(1:n)
+   do k = 1, size(extensions)
+      m = len_trim(extensions(k))
+      if (n >= m) then
+         if (filename(n-m+1:n) == extensions(k)(1:m)) then
+            stem = filename(1:n-m)
+            exit
+         endif
+      endif
+   enddo
+   end function output_stem
+   !------------------------------------------------
+   function directory_exists(path) result(exists)
+   !--- .true. when path names an existing directory.  POSIX access() on
+   !--- path//'/.' through ISO_C_BINDING: the '/.' component resolves only
+   !--- through a directory (ENOTDIR otherwise), and the call behaves the same
+   !--- under every Fortran compiler, whereas INQUIRE has no standard form
+   !--- for a directory (DIRECTORY= is an Intel extension).
+   use, intrinsic :: iso_c_binding, only : c_char, c_int, c_null_char
+   implicit none
+   character(len=*), intent(in) :: path
+   logical :: exists
+   integer(c_int), parameter :: F_OK = 0_c_int
+   interface
+      function c_access(name, mode) bind(C, name='access') result(status)
+         import :: c_char, c_int
+         character(kind=c_char), intent(in) :: name(*)
+         integer(c_int), value              :: mode
+         integer(c_int)                     :: status
+      end function c_access
+   end interface
+   exists = c_access(trim(path)//'/.'//c_null_char, F_OK) == 0_c_int
+   end function directory_exists
    !------------------------------------------------
    function get_base_input_name(filename) result(base_name)
+   !--- The input file's name without its directory and without everything
+   !--- from its last '.in' on (the whole name when it has none).
    character(len=*), intent(in) :: filename
    character(len=PATH_LEN) :: base_name
    integer :: i1,i2
    i1        = index(filename,'/', back=.true.)+1
-   i2        = index(filename,'.in')-1
-   base_name = trim(filename(i1:i2))
-   return
+   i2        = index(filename(i1:),'.in', back=.true.)
+   if (i2 == 0) then
+      base_name = trim(filename(i1:))
+   else
+      base_name = filename(i1:i1+i2-2)
+   endif
    end function get_base_input_name
    !------------------------------------------------
    subroutine copy_file(infile, outfile, ierr)

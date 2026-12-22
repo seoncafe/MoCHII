@@ -6,7 +6,9 @@ module memory_mod
   use iso_c_binding, only : c_ptr, c_null_ptr, c_f_pointer, c_loc, c_associated, c_int8_t
   use iso_fortran_env, only : real64, int32, int64
   use mpi
-  use mpi_f08, only : MPI_F_SYNC_REG
+  !--- renamed on import: 'use mpi' may already provide MPI_F_SYNC_REG, and
+  !--- two imports of one name are ambiguous (gfortran with Open MPI).
+  use mpi_f08, only : sync_registers => MPI_F_SYNC_REG
   implicit none
   private
 
@@ -210,7 +212,7 @@ contains
     call c_f_pointer(owner%base, memory, [owner%bytes])
     ! A contiguous nonpointer section avoids pointer association on the
     ! Fortran buffer argument. Synchronize the full allocation, without packing.
-    call MPI_F_SYNC_REG(memory(:))
+    call sync_registers(memory(:))
   end subroutine shared_register_sync
 
   subroutine publish_shared(owners)

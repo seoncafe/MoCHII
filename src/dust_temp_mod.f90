@@ -162,7 +162,6 @@ contains
   subroutine dust_ir_write(heat_dust)
     use octree_mod,      only : amr_grid
     use cellinfo_mod,    only : leaf_volume
-    use utility,         only : get_base_name
     use physics_amr_mod, only : dust_leaf_grain_mix
     implicit none
     real(kind=wp), intent(in) :: heat_dust(:)
@@ -191,7 +190,7 @@ contains
        Lir = Lir + 0.5_wp*(Lnu(k) + Lnu(k+1))*dnu
     end do
 
-    outname = trim(get_base_name(par%out_file))//'_dustir.txt'
+    outname = trim(par%base_name)//'_dustir.txt'
     open(newunit=unit, file=trim(outname), status='replace')
     write(unit,'(a)') '# MoCHII equilibrium-mixture dust IR spectrum '// &
        '(single T_d per leaf; the SEDust stochastic/PAH emission is <base>_dustsed.txt)'

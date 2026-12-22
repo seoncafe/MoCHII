@@ -593,7 +593,7 @@ contains
   !=========================================================================
   subroutine hei_metastable_write(n2s3, phi3, a3, heat3, nleaf)
     use iofile_mod
-    use utility,       only : get_base_name, abort_run
+    use utility,       only : abort_run
     use gas_state_mod, only : gas_nH, gas_ne, gas_Te
     implicit none
     integer,       intent(in) :: nleaf
@@ -605,7 +605,7 @@ contains
 
     if (mpar%p_rank /= 0) return
     status = 0
-    filename = trim(get_base_name(par%out_file))//'_heimeta'// &
+    filename = trim(par%base_name)//'_heimeta'// &
                trim(io_file_extension(par%file_format))
     call io_open_new(file, trim(filename), status)
 

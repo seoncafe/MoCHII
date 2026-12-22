@@ -333,7 +333,7 @@ contains
     use memory_mod, only : sum_to_root
     use octree_mod, only : amr_grid
     use cellinfo_mod, only : leaf_volume
-    use utility,         only : get_base_name, is_finite
+    use utility,         only : is_finite
     implicit none
     real(kind=wp), intent(in) :: heat_dust(:)
     real(kind=wp), allocatable :: Ltot(:), pdf(:)
@@ -396,7 +396,7 @@ contains
        do k = 1, nl_sed-1
           esum = esum + 0.5_wp*(Ltot(k) + Ltot(k+1))*(lam_sed(k+1) - lam_sed(k))
        end do
-       outname = trim(get_base_name(par%out_file))//'_dustsed.txt'
+       outname = trim(par%base_name)//'_dustsed.txt'
        open(newunit=unit, file=trim(outname), status='replace')
        write(unit,'(a)') '# MoCHII stochastic dust emission (SEDust '// &
           'shape x locally absorbed power; optically thin in the IR)'
@@ -448,7 +448,7 @@ contains
     use octree_mod, only : amr_grid, leaf_cx, leaf_cy, leaf_cz
     use cellinfo_mod, only : write_leaf_size, write_medium_keywords
     use iofile_mod
-    use utility,    only : get_base_name, abort_run
+    use utility,    only : abort_run
     implicit none
     real(kind=wp), intent(in) :: em_band(:,:), band_wl(:)
     integer,       intent(in) :: nband
@@ -460,7 +460,7 @@ contains
 
     if (mpar%p_rank /= 0) return
     status = 0
-    outname = trim(get_base_name(par%out_file))//'_dustemis'// &
+    outname = trim(par%base_name)//'_dustemis'// &
               trim(io_file_extension(par%file_format))
     call io_open_new(file, trim(outname), status)
 

@@ -19,6 +19,7 @@ contains
   character(len=PATH_LEN) :: model_infile, arg
   character(len=PATH_LEN) :: exepath
   integer :: ierr, islash
+  logical :: out_dir_exists
 
   namelist /parameters/ par
 
@@ -865,11 +866,22 @@ contains
            ''') — use ''kpc'', ''pc'', ''au'', or '''' (cm).')
   end select
 
+  !--- par%base_name is the stem of every output file name.  A blank out_file
+  !--- takes the input file's name, written in the working directory;
+  !--- otherwise out_file's directory is kept and must exist.
   if (len_trim(par%out_file) == 0) then
      par%base_name = trim(get_base_input_name(model_infile))
      par%out_file  = trim(par%base_name)//trim(io_file_extension(par%file_format))
   else
-     par%base_name = trim(get_base_name(trim(par%out_file)))
+     par%base_name = trim(output_stem(trim(par%out_file)))
+     islash = index(par%out_file, '/', back=.true.)
+     if (islash > 0) then
+        if (mpar%p_rank == 0) out_dir_exists = directory_exists(par%out_file(1:max(islash-1,1)))
+        call MPI_BCAST(out_dir_exists, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
+        if (.not. out_dir_exists) call refuse_input( &
+           'the directory of par%out_file ('''//par%out_file(1:max(islash-1,1))// &
+           ''') does not exist; create it, or name an existing one.')
+     endif
   endif
 
   if (mpar%p_rank == 0) then
@@ -1365,15 +1377,14 @@ contains
   ! so a MoCafe input still parses, but an item set in the input would do
   ! nothing and say nothing; this refuses every one that differs from its
   ! declared default, by name.  The list is checked by grep over src/:
-  !   referenced nowhere outside define.f90 (33): the first block below;
-  !   referenced only where it has no effect (19):
-  !     grid_mod_car::grid_create builds a box grid that grid_create_amr
-  !       zeroes and whose taumax/tauhomo it overwrites -- geometry,
-  !       density_zscale, density_rscale, density_powerlaw_index,
-  !       density_zprofile, spiral_m, spiral_pitch, spiral_amp, and use_sed
-  !       (whose distance-unit change grid_create_amr undoes);
-  !     grid_create_amr sets xyz_symmetry and z_symmetry .false. before any
-  !       transport;
+  !   referenced nowhere outside define.f90 (42): the first block below,
+  !     and geometry, density_zscale, density_rscale,
+  !     density_powerlaw_index, density_zprofile, spiral_m, spiral_pitch,
+  !     spiral_amp and use_sed in the second (no density model of
+  !     MoCHII reads them);
+  !   referenced only where it has no effect (10):
+  !     grid_create_amr sets xyz_symmetry and z_symmetry .false., and
+  !       nothing reads them;
   !     sed_mod::setup_sed, which nothing calls, is the only reader of
   !       nlambda, lambda_min, lambda_max, lambda0, kext_file,
   !       source_spectrum, hgg and albedo.
@@ -1433,7 +1444,7 @@ contains
          'output_normalization')
     call item(par%radiation_angular_PDF_file /= d%radiation_angular_PDF_file, &
          'radiation_angular_PDF_file')
-    !--- referenced only where it has no effect (see the header)
+    !--- referenced nowhere else, or only where it has no effect (see the header)
     call item(par%geometry /= d%geometry, 'geometry', &
          'the density is par%amr_file, par%density_file or par%nH_const with '// &
          'par%rmin/rmax')
@@ -1504,14 +1515,10 @@ contains
   use define
   use random, only : init_random_seed
   use qmc_mod, only : qmc_setup
-  use raytrace_amr_mod
   implicit none
   !--- Initialize Random Number Generator
   call init_random_seed(par%iseed)
   !--- Quasi-random launch generator (used only when launch_sequence='sobol').
   call qmc_setup(par%qmc_seed)
-  !--- AMR raytrace bindings (the ionizing edge walk is called directly).
-  raytrace_to_tau  => raytrace_to_tau_amr
-  raytrace_to_edge => raytrace_to_edge_amr
   end subroutine setup_procedure
 end module setup_mod

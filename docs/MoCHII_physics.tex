@@ -5732,8 +5732,9 @@ holder 0, and the inward shift of $10^{-6}$ of the box that the cube media
 apply is not made, because it could carry the packet past a small clump
 tangent to the boundary and changes the impact parameter of an oblique ray.
 The entering ionizing-band power is $\pi J\,4\pi r_{\max}^2$ (code length
-in cm).  The Cartesian box $[-r_{\max}, r_{\max}]^3$ remains the frame of
-the observer and the image, with zero opacity.
+in cm).  The half extents \code{par\%xmax}, \code{ymax} and \code{zmax}
+are set to $r_{\max}$, so the cube $[-r_{\max}, r_{\max}]^3$ sets the
+default observer distance and image scale.
 
 \paragraph{Accuracy of the sphere intersection.}  Every intersection of a
 flight is computed on the ray from its fixed start point (the distance

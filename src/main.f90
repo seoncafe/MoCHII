@@ -51,7 +51,6 @@ program main
   use mpi
   implicit none
 
-  type(grid_type)     :: grid
   real(kind=wp)       :: dtime, max_dx, max_dte, dx_vol, dte_vol, dhe_vol(2)
   real(kind=wp)       :: drift_vol(3), dte_signed
   type(iteration_history) :: hist_te
@@ -87,7 +86,7 @@ program main
   !--- reference extinction of those very grains (gas_opacity_mod).  Loading
   !--- the table needs nothing but par% and the files it names.
   call dust_reference_extinction()
-  call grid_create_amr(grid)
+  call grid_create_amr()
   !--- species BEFORE ion_setup: with par%ion_align_edges the band setup
   !--- queries the active metal photoionization thresholds.  species_setup
   !--- does not depend on the band (that use is inside the loops over leaves).
@@ -497,13 +496,10 @@ program main
   if (slab_tally_on) then
      call slab_walk_report()
      call slab_tally_reduce()
-     block
-       use utility, only : get_base_name
-       if (mpar%p_rank == 0) &
-          call slab_write_Imu(trim(get_base_name(par%out_file))//'_slab_Imu.txt')
-     end block
+     if (mpar%p_rank == 0) &
+        call slab_write_Imu(trim(par%base_name)//'_slab_Imu.txt')
      if (mpar%p_rank == 0) write(*,'(2a)') ' ION: slab emergent I(mu) written to: ', &
-        trim(get_base_name(par%out_file))//'_slab_Imu.txt'
+        trim(par%base_name)//'_slab_Imu.txt'
   end if
   if (par%ion_add_dust) then
      block
@@ -566,7 +562,7 @@ program main
   call species_release()
   call gas_rates_release()
   call gas_state_release()
-  call grid_destroy_amr(grid)
+  call grid_destroy_amr()
   call shared_memory_finish()
   call MPI_FINALIZE(ierr)
   stop
