@@ -32,7 +32,7 @@ module memory_mod
   public :: allocate_shared, free_shared, publish_shared, shared_is_live, shared_shape, shared_extent
   public :: shared_memory_finish
   public :: shared_host_rank, shared_host_size, shared_host_comm
-  public :: sum_to_all_ranks, sum_to_root, sum_into_shared, sum_shared_hosts
+  public :: sum_to_all_ranks, sum_to_root, sum_into_shared, share_rank_cyclic_elements
 
   ! Allocation and release are collective over the host, in identical order.
   ! Never overwrite a live owner or an associated canonical pointer.
@@ -487,56 +487,82 @@ contains
     call shared_sum_real64(scores, size(scores, kind = int64), owner)
   end subroutine sum_into_shared_3d_real64
 
-  ! Combine disjoint writes in whole shared allocations across hosts.
-  ! Collective over all ranks. Foreign-host contributions must be zero.
-  ! No within-host reduction: all host ranks see the same allocation.
-  subroutine sum_shared_hosts(owners)
+  ! Make every host's copy of whole shared allocations complete, in place,
+  ! when each element was written on one host only.  Element i of every
+  ! allocation belongs to world rank mod(i - 1, nprocs) (the cyclic leaf
+  ! division of gas_state_mod), and the host of that rank holds its current
+  ! value.  Host leaders sum a buffer that carries their own host's elements
+  ! and zero elsewhere, SUM_CHUNK elements at a time, and store the sums
+  ! back: an element is the sum of its own value and zeros, so it arrives
+  ! unchanged.  Collective over all ranks; with one host only the
+  ! publication remains.
+  subroutine share_rank_cyclic_elements(owners)
     type(shared_owner), intent(in) :: owners(:)
     real(real64), pointer, contiguous :: values(:)
-    integer(int64) :: n
-    integer :: k
+    real(real64), allocatable :: chunk(:)
+    integer, allocatable :: host_ranks(:)
+    integer(int64) :: n, i0, i, m
+    integer :: k, j, host_size, ierr
     call publish_shared(owners)
-    do k = 1, size(owners)
-       if (owners(k)%slot == 0) cycle
-       call require_shared_owner(owners(k))
-       if (owners(k)%value_kind /= 1) call abort_run('sum_shared_hosts: result must be real64')
-       n = product(owners(k)%shape(1:owners(k)%rank))
-       if (n == 0_int64) cycle
-       call c_f_pointer(owners(k)%base, values, [n])
-       call sum_real64(values, n, SUM_SHARED_RESULT, host_shared = .true.)
-    end do
+    call MPI_COMM_SIZE(hostcomm, host_size, ierr)
+    allocate(host_ranks(host_size))
+    call MPI_GATHER(p_rank, 1, MPI_INTEGER, host_ranks, 1, MPI_INTEGER, 0, hostcomm, ierr)
+    !--- num_hosts counts the hosts that have this h_rank: every host only
+    !--- for the leaders, fewer for the high ranks when hosts run unequal
+    !--- numbers of ranks, so no collective of the host may depend on it
+    if (h_rank == 0 .and. num_hosts > 1) then
+       do k = 1, size(owners)
+          if (owners(k)%slot == 0) cycle
+          call require_shared_owner(owners(k))
+          if (owners(k)%value_kind /= 1) call abort_run('share_rank_cyclic_elements: values must be real64')
+          n = product(owners(k)%shape(1:owners(k)%rank))
+          if (n == 0_int64) cycle
+          call c_f_pointer(owners(k)%base, values, [n])
+          allocate(chunk(min(SUM_CHUNK, n)))
+          i0 = 1_int64
+          do while (i0 <= n)
+             m = min(SUM_CHUNK, n - i0 + 1_int64)
+             chunk(1:m) = 0.0_real64
+             do j = 1, host_size
+                !--- the first element of rank host_ranks(j) at or after i0
+                i = i0 + modulo(int(host_ranks(j), int64) - (i0 - 1_int64), int(nprocs, int64))
+                do while (i <= i0 + m - 1_int64)
+                   chunk(i - i0 + 1_int64) = values(i)
+                   i = i + int(nprocs, int64)
+                end do
+             end do
+             call MPI_ALLREDUCE(MPI_IN_PLACE, chunk, int(m), MPI_REAL8, MPI_SUM, same_hrank_comm, ierr)
+             values(i0:i0 + m - 1_int64) = chunk(1:m)
+             i0 = i0 + m
+          end do
+          deallocate(chunk)
+       end do
+    end if
     call publish_shared(owners)
-  end subroutine sum_shared_hosts
+  end subroutine share_rank_cyclic_elements
 
-  ! Sum private contributions within hosts, then between host leaders, or
-  ! combine an already shared host contribution without a local reduction.
+  ! Sum private contributions within hosts, then between host leaders.
   ! Only sum_to_all_ranks broadcasts the result back within each host.
   ! MPI ignores the receive argument on nonroot ranks of MPI_REDUCE.
-  subroutine sum_real64(buf, n, destination, contribution, host_shared)
+  subroutine sum_real64(buf, n, destination, contribution)
     integer(kind = int64), intent(in) :: n
     integer, intent(in) :: destination
     real(kind = real64), intent(inout) :: buf(n)
     real(kind = real64), intent(in), optional :: contribution(n)
-    logical, intent(in), optional :: host_shared
-    logical :: shared_host_values
     real(kind = real64) :: unused(1)
     integer(kind = int64) :: i0
     integer :: m, ierr
 
     if (n < 0_int64) call abort_run('negative element count in sum_real64')
     if (.not. mpi_parameters_defined) call init_mpi_parameters()
-    shared_host_values = .false.
-    if (present(host_shared)) shared_host_values = host_shared
     i0 = 1_int64
     do while (i0 <= n)
        m = int(min(SUM_CHUNK, n - i0 + 1_int64))
        if (h_rank == 0) then
-          if (.not. shared_host_values) then
-             if (present(contribution)) then
-                call MPI_REDUCE(contribution(i0), buf(i0), m, MPI_REAL8, MPI_SUM, 0, hostcomm, ierr)
-             else
-                call MPI_REDUCE(MPI_IN_PLACE, buf(i0), m, MPI_REAL8, MPI_SUM, 0, hostcomm, ierr)
-             end if
+          if (present(contribution)) then
+             call MPI_REDUCE(contribution(i0), buf(i0), m, MPI_REAL8, MPI_SUM, 0, hostcomm, ierr)
+          else
+             call MPI_REDUCE(MPI_IN_PLACE, buf(i0), m, MPI_REAL8, MPI_SUM, 0, hostcomm, ierr)
           end if
           if (num_hosts > 1) then
              select case (destination)
@@ -550,7 +576,7 @@ contains
                 call MPI_ALLREDUCE(MPI_IN_PLACE, buf(i0), m, MPI_REAL8, MPI_SUM, same_hrank_comm, ierr)
              end select
           end if
-       else if (.not. shared_host_values) then
+       else
           if (present(contribution)) then
              call MPI_REDUCE(contribution(i0), unused, m, MPI_REAL8, MPI_SUM, 0, hostcomm, ierr)
           else

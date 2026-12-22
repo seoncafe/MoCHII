@@ -2336,9 +2336,10 @@ read grid $\rightarrow$ persist gas leaf state $\rightarrow$ refresh the leaf
 \textbf{do} iter = 1, \code{gas\_niter}\\
 \> zero the path estimators (and the $J_E$ tally, when it is kept)\\
 \> sample and transport stellar packets (analytic edge walk, Eq.~\ref{eq:edgewalk})\\
-\> [transported continuum] rebuild the diffuse emission table from the\\
-\> \> current state; sample and transport
+\> [transported continuum] rebuild the leaf distribution of the diffuse emission from\\
+\> \> the current state; sample and transport
    $N$ diffuse packets of $L_{\rm dif}/N$ each\\
+\> \> (\code{'absorption\_reemission'}: the distribution is built before the stellar packets)\\
 \> reduce the path estimators; rates (Eq.~\ref{eq:rates}); metal $\Gamma$'s\\
 \> solve each leaf: ionization only or coupled $(x, T_e)$\\
 \> refresh the dust density and the metal stage cache from the new state\\
@@ -2354,8 +2355,9 @@ outputs: rates + state maps; line luminosities; nebular continuum
 The cell solves are divided cyclically over all ranks of
 \code{MPI\_COMM\_WORLD} (\code{gas\_leaf\_owner\_\allowbreak first},
 \code{gas\_leaf\_owner\_\allowbreak stride}); each rank solves its own leaves from the
-reduced estimators, and \code{gas\_state\_publish} sums the ranks' results,
-one nonzero contribution for each leaf, into every node's shared state, so
+reduced estimators and stores each leaf's new state over the old one once the
+change measures of the leaf are formed (a leaf's solve reads no other leaf);
+\code{gas\_state\_update\_end} then exchanges the leaves between nodes, so
 all ranks hold the same state and agree on convergence (until 2026-09-26
 every node repeated all leaves of the thermal solve, and the fixed-$T_e$
 solve ran on one rank of each node).  Under-relaxation on $x$

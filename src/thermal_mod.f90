@@ -22,11 +22,8 @@ module thermal_mod
   use define
   use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, &
                             gas_xHeIII, gas_ne, gas_Te, gas_nleaf, &
-                            gas_state_sync, &
-                            gas_state_publish, gas_state_new_reset, &
-                            xHI_new, xHII_new, xHeI_new, xHeII_new, &
-                            xHeIII_new, ne_new, te_new, gas_leaf_owner_first, &
-                            gas_leaf_owner_stride
+                            gas_state_update_begin, gas_state_update_end, &
+                            gas_leaf_owner_first, gas_leaf_owner_stride
   use gas_rates_mod, only : gamma_HI, gamma_HeI, gamma_HeII, &
                             heat_HI, heat_HeI, heat_HeII, secondary_ionization
   use photoelectron_degradation_mod, only : ionized_fraction_svs
@@ -232,7 +229,8 @@ contains
   ! counts a leaf's rise to a warmer, more ionized state more than its fall
   ! and gives a positive mean on a stationary floor (single-zone clumps that
   ! jump between te_min and the warm root); the change of sum V ne T mixes
-  ! in the ionization change.  It is taken before current-state publication.
+  ! in the ionization change.  It is formed leaf by leaf before the leaf is
+  ! updated in place.
   !
   ! Two validity counts are printed when not empty: the leaves whose thermal
   ! balance has no root below par%te_max (heating wins there, T is held at
@@ -263,6 +261,8 @@ contains
     real(kind=wp), intent(out), optional :: signed_at_max(2)
 
     real(kind=wp) :: nH, ne, xHI, xHeI, xHeII, xHeIII, w, vol, xHII
+    !--- the new state of the leaf, stored over the old one after its measures
+    real(kind=wp) :: xHI_new, xHII_new, xHeI_new, xHeII_new, xHeIII_new, ne_new, te_new
     real(kind=wp) :: max_local(2), max_host(2), signed_local(2), signed_host(2)
     real(kind=wp) :: maxloc_local(2, 2), maxloc_host(2, 2), dcell
     real(kind=wp) :: sum_local(12), sum_host(12), metrics(9)
@@ -283,8 +283,10 @@ contains
 
     caseA = trim(par%recombination_continuum) /= 'on_the_spot'
     w     = par%ion_relax
-    !--- Separate host-shared new state; old gas state remains read-only.
-    call gas_state_new_reset(.true.)
+    !--- In-place update: each leaf's new state is stored once its change
+    !--- measures are formed; a cell solve reads the state of its own leaf
+    !--- only (gas_state_mod, "Where the cell solves run").
+    call gas_state_update_begin()
 
     max_local = 0.0_wp
     signed_local = 0.0_wp
@@ -312,10 +314,7 @@ contains
     do il = gas_leaf_owner_first(), gas_nleaf, gas_leaf_owner_stride()
        nH = gas_nH(il)
        if (nH <= 0.0_wp) then
-          xHI_new(il) = gas_xHI(il);  xHII_new(il) = gas_xHII(il)
-          xHeI_new(il) = gas_xHeI(il);  xHeII_new(il) = gas_xHeII(il)
-          xHeIII_new(il) = gas_xHeIII(il)
-          ne_new(il) = 0.0_wp;  te_new(il) = gas_Te(il)
+          gas_ne(il) = 0.0_wp
           cycle
        end if
 
@@ -450,13 +449,12 @@ contains
 
        !--- under-relaxation on x (both hydrogen fractions, each to its own
        !--- precision); te taken directly.
-       xHI_new(il)   = (1.0_wp - w)*gas_xHI(il)   + w*xHI
-       xHII_new(il)  = (1.0_wp - w)*gas_xHII(il)  + w*xHII
-       xHeI_new(il)  = (1.0_wp - w)*gas_xHeI(il)  + w*xHeI
-       xHeII_new(il) = (1.0_wp - w)*gas_xHeII(il) + w*xHeII
-       xHeIII_new(il) = (1.0_wp - w)*gas_xHeIII(il) + w*xHeIII
-       ne_new(il) = nH * (xHII_new(il) &
-                    + par%abund_He*(xHeII_new(il) + 2.0_wp*xHeIII_new(il)))
+       xHI_new   = (1.0_wp - w)*gas_xHI(il)   + w*xHI
+       xHII_new  = (1.0_wp - w)*gas_xHII(il)  + w*xHII
+       xHeI_new  = (1.0_wp - w)*gas_xHeI(il)  + w*xHeI
+       xHeII_new = (1.0_wp - w)*gas_xHeII(il) + w*xHeII
+       xHeIII_new = (1.0_wp - w)*gas_xHeIII(il) + w*xHeIII
+       ne_new = nH * (xHII_new + par%abund_He*(xHeII_new + 2.0_wp*xHeIII_new))
        !--- metal electrons in the WRITTEN state too (the solve already
        !--- had them in its closure; the state n_e drives the n-level
        !--- excitation and the outputs — in the PDR zone it IS the
@@ -467,40 +465,43 @@ contains
        if (par%metal_ne .and. par%use_metals) then
           block
             use species_mod, only : n_elements
-            if (n_elements > 0) ne_new(il) = &
-               charge_neutrality_ne(il, te, nH, ne_new(il), xHI_new(il), &
-                                    xHII_new(il), ne)
+            if (n_elements > 0) ne_new = &
+               charge_neutrality_ne(il, te, nH, ne_new, xHI_new, xHII_new, ne)
           end block
        end if
-       te_new(il) = te
-       call neutral_hydrogen_convergence_count(gas_xHI(il), xHI_new(il), &
+       te_new = te
+       call neutral_hydrogen_convergence_count(gas_xHI(il), xHI_new, &
                                                band_path_luminosity(il) > 0.0_wp, &
                                                xhi_counts)
        !--- the cell maxima and the signed change of the cell that holds
        !--- each of them (signed_at_max)
-       dcell = xHII_new(il) - gas_xHII(il)
+       dcell = xHII_new - gas_xHII(il)
        if (abs(dcell) > max_local(1)) then
           max_local(1) = abs(dcell);  signed_local(1) = dcell
        end if
-       dcell = (te_new(il) - gas_Te(il))/max(te_new(il), gas_Te(il))
+       dcell = (te_new - gas_Te(il))/max(te_new, gas_Te(il))
        if (abs(dcell) > max_local(2)) then
           max_local(2) = abs(dcell);  signed_local(2) = dcell
        end if
-       sum_local(1) = sum_local(1) + vol*abs(xHII_new(il) - gas_xHII(il))
-       sum_local(2) = sum_local(2) + vol*xHII_new(il)
+       sum_local(1) = sum_local(1) + vol*abs(xHII_new - gas_xHII(il))
+       sum_local(2) = sum_local(2) + vol*xHII_new
        sum_local(3) = sum_local(3) &
-                    + vol*ne_new(il)*abs(te_new(il) - gas_Te(il))
-       sum_local(4) = sum_local(4) + vol*ne_new(il)*te_new(il)
-       sum_local(5) = sum_local(5) + vol*abs(xHeI_new(il) - gas_xHeI(il))
-       sum_local(6) = sum_local(6) + vol*(xHeII_new(il) + xHeIII_new(il))
-       sum_local(7) = sum_local(7) + vol*abs(xHeIII_new(il) - gas_xHeIII(il))
-       sum_local(8) = sum_local(8) + vol*xHeIII_new(il)
-       sum_local(9)  = sum_local(9)  + vol*(xHII_new(il) - gas_xHII(il))
-       sum_local(10) = sum_local(10) + vol*(gas_xHeI(il) - xHeI_new(il))
-       sum_local(11) = sum_local(11) + vol*(xHeIII_new(il) - gas_xHeIII(il))
+                    + vol*ne_new*abs(te_new - gas_Te(il))
+       sum_local(4) = sum_local(4) + vol*ne_new*te_new
+       sum_local(5) = sum_local(5) + vol*abs(xHeI_new - gas_xHeI(il))
+       sum_local(6) = sum_local(6) + vol*(xHeII_new + xHeIII_new)
+       sum_local(7) = sum_local(7) + vol*abs(xHeIII_new - gas_xHeIII(il))
+       sum_local(8) = sum_local(8) + vol*xHeIII_new
+       sum_local(9)  = sum_local(9)  + vol*(xHII_new - gas_xHII(il))
+       sum_local(10) = sum_local(10) + vol*(gas_xHeI(il) - xHeI_new)
+       sum_local(11) = sum_local(11) + vol*(xHeIII_new - gas_xHeIII(il))
        sum_local(12) = sum_local(12) + vol*gas_ne(il)*gas_Te(il)
-       mass_te_local(1) = mass_te_local(1) + vol*nH*(te_new(il) - gas_Te(il))
-       mass_te_local(2) = mass_te_local(2) + vol*nH*max(te_new(il), gas_Te(il))
+       mass_te_local(1) = mass_te_local(1) + vol*nH*(te_new - gas_Te(il))
+       mass_te_local(2) = mass_te_local(2) + vol*nH*max(te_new, gas_Te(il))
+       !--- the measures of this leaf are formed: its new state replaces the old
+       gas_xHI(il) = xHI_new;  gas_xHII(il) = xHII_new
+       gas_xHeI(il) = xHeI_new;  gas_xHeII(il) = xHeII_new;  gas_xHeIII(il) = xHeIII_new
+       gas_ne(il) = ne_new;  gas_Te(il) = te_new
     end do
 
     !--- the maxima with the rank that holds each (lowest rank on a tie), and
@@ -578,8 +579,8 @@ contains
     dhe_vol = helium_change_measures(sum_host(5:8), sum_host(10:11))
     drift_vol = signed_change_measures(sum_host([9, 2, 10, 6, 11, 8]), dhe_vol)
 
-    !--- All old-state measures are finished before the current state changes.
-    call gas_state_publish()
+    !--- every host's copy completed and the update published
+    call gas_state_update_end(.true.)
 
     !--- The metrics are reduced over MPI_COMM_WORLD; global rank 0's copy is
     !--- broadcast so that every rank makes the same loop-exit decision

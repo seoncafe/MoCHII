@@ -1162,7 +1162,7 @@ private :: c_expm1, c_log1p
      !--- how the transported diffuse field (recombination_continuum =
      !--- 'transported') is emitted:
      !---   'leaf_emissivity' (default)  every pass launches the whole state
-     !---       emission L_c,i = dif_ch(c,i) of every leaf as separate
+     !---       emission L_c,i of every leaf as separate
      !---       packets, uniform in the leaf (diffuse_mod);
      !---   'absorption_reemission'  a packet of energy E absorbed by H0,
      !---       He0 or He+ (s) in leaf i continues at the absorption point as
