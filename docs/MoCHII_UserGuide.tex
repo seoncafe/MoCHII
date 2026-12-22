@@ -103,8 +103,10 @@ MPI-3 shared memory, one copy on each node, and so (since 2026-10-12) do
 the arrays computed from the reduced transport tallies that every rank
 would otherwise hold identically: the H, He and metal photoionization and
 heating rates, the metal stage fractions behind the opacity, the He\,\textsc{i}
-$2^3S$ rate $\Phi_3$, and the diffuse-field leaf tables; the ranks of a
-node fill disjoint leaves of each.  A \code{density\_file} cube is
+$2^3S$ rate $\Phi_3$, the local 584~\AA\ absorption of each leaf, and the
+cumulative distribution over the leaves that launches the diffuse packets; the ranks of a node fill disjoint leaves of each.
+The channel of a diffuse packet is drawn from the emission of its leaf,
+computed from the gas state at the launch.  A \code{density\_file} cube is
 read by the first rank of each node straight into the node's shared
 density (rank 0 alone reads its dimensions), so the other ranks hold no
 copy of it; the dust opacity of the leaves, and the grain heating that
@@ -121,9 +123,9 @@ through shared memory, among the first ranks of the nodes across the
 network, and back to every rank of the node by a broadcast in shared
 memory, so each tally crosses the network once for each node.  The ionization and thermal solves of the leaves are then
 divided over \emph{all} ranks of the job, cyclically by rank as the SEDust
-solve is, and the solved leaves are summed back into every node's shared
-copy by the same three-step sum (each leaf has one contributor, so the
-sum is exact), so adding nodes
+solve is, and each
+rank stores its solved leaves in its node's shared copy, after which the first
+ranks of the nodes exchange them across the network, so adding nodes
 divides the cell work too (since 2026-09-26; before, every node repeated
 all leaves and the fixed-$T_e$ solve ran on one rank per node).  On several
 nodes with Intel MPI, for example

@@ -29,25 +29,27 @@ module gas_state_mod
 ! the ionization/thermal solves of the leaves are divided over ALL ranks of
 ! MPI_COMM_WORLD, rank p taking the leaves gas_leaf_owner_first() +
 ! k gas_leaf_owner_stride() (cyclic, as the SEDust solve and the dust
-! emission launch divide theirs), so adding nodes divides the work.  Each
-! rank writes its leaves into separate node-shared new-state buffers.
-! Leaves owned by another host remain zero. After all old-state readers
-! and change measures finish, gas_state_publish combines the host buffers
-! among their leaders, copies into the unchanged canonical current-state
-! allocations, and publishes the entire update. Packet scoring stays private.
+! emission launch divide theirs), so adding nodes divides the work.  The
+! update is in place: gas_state_update_begin finishes every reader of the
+! present state, and each rank stores the new state of a leaf over the old
+! one once it has formed that leaf's change measures (a cell solve reads
+! the state of its own leaf only).  gas_state_update_end then completes
+! every host's copy, which holds the new state of its own ranks' leaves
+! only (memory_mod::share_rank_cyclic_elements), and publishes the update.
+! Packet scoring stays private.
 !---------------------------------------------------------------------------
   use define
   use utility, only : abort_run
   use memory_mod, only : shared_owner, allocate_shared, free_shared, publish_shared, shared_is_live, &
-                        sum_shared_hosts
+                        share_rank_cyclic_elements
   implicit none
   private
 
-  public :: gas_state_release, gas_state_new_reset
-  public :: xHI_new, xHII_new, xHeI_new, xHeII_new, xHeIII_new, ne_new, te_new
+  public :: gas_state_release
 
   public :: gas_density_allocate, gas_state_setup, gas_state_recreate, gas_state_sync
-  public :: gas_state_publish, gas_leaf_owner_first, gas_leaf_owner_stride
+  public :: gas_state_update_begin, gas_state_update_end
+  public :: gas_leaf_owner_first, gas_leaf_owner_stride
   public :: gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, gas_xHeIII
   public :: gas_ne, gas_Te
   public :: gas_nleaf
@@ -67,13 +69,6 @@ module gas_state_mod
   !--- input, so gas_state_setup starts helium as hydrogen in each leaf
   logical :: helium_starts_as_hydrogen = .false.
   type(shared_owner) :: state_owner(8)
-  ! Separate canonical allocations preserve the old state during every solve.
-  real(kind=wp), pointer, contiguous :: xHI_new(:) => null(), xHII_new(:) => null()
-  real(kind=wp), pointer, contiguous :: xHeI_new(:) => null(), xHeII_new(:) => null()
-  real(kind=wp), pointer, contiguous :: xHeIII_new(:) => null(), ne_new(:) => null()
-  real(kind=wp), pointer, contiguous :: te_new(:) => null()
-  type(shared_owner) :: new_state_owner(7)
-  logical :: new_state_ready = .false.
 
 contains
 
@@ -214,7 +209,9 @@ contains
     call gas_state_sync()
   end subroutine gas_state_recreate
 
-  !--- the first leaf this rank solves, and the step to its next one
+  !--- the first leaf this rank solves, and the step to its next one: leaf
+  !--- il belongs to world rank mod(il - 1, nproc), the division
+  !--- share_rank_cyclic_elements assumes
   integer function gas_leaf_owner_first() result(i)
     i = mpar%p_rank + 1
   end function gas_leaf_owner_first
@@ -224,78 +221,29 @@ contains
   end function gas_leaf_owner_stride
 
   !=========================================================================
-  ! Finish previous buffer readers, then clear the whole host contribution.
-  ! World-rank ownership is unchanged: each writer stores only its own leaves.
-  ! Foreign-host leaves stay zero until sum_shared_hosts exchanges the sums.
-  ! Current state is read-only throughout this reset and the following solve.
+  ! Before the cell solves store any leaf: every reader of the present state
+  ! on the node has finished.
   !=========================================================================
-  subroutine gas_state_new_reset(solve_temperature)
-    logical, intent(in) :: solve_temperature
-    if (.not. shared_is_live(new_state_owner(1))) then
-       call allocate_shared(new_state_owner(1), xHI_new, [gas_nleaf])
-       call allocate_shared(new_state_owner(2), xHII_new, [gas_nleaf])
-       call allocate_shared(new_state_owner(3), xHeI_new, [gas_nleaf])
-       call allocate_shared(new_state_owner(4), xHeII_new, [gas_nleaf])
-       call allocate_shared(new_state_owner(5), xHeIII_new, [gas_nleaf])
-       call allocate_shared(new_state_owner(6), ne_new, [gas_nleaf])
-    end if
-    if (solve_temperature) then
-       if (.not. shared_is_live(new_state_owner(7))) &
-          call allocate_shared(new_state_owner(7), te_new, [gas_nleaf])
+  subroutine gas_state_update_begin()
+    call gas_state_sync()
+  end subroutine gas_state_update_begin
+
+  !=========================================================================
+  ! After the cell solves: each host's copy holds the new state of the
+  ! leaves its ranks solved and the old state of the others.  With several
+  ! hosts their leaders exchange the leaves (share_rank_cyclic_elements);
+  ! then the update is published.  T_e is exchanged only when the update
+  ! solved it (a fixed-temperature solve leaves it untouched).
+  !=========================================================================
+  subroutine gas_state_update_end(temperature_solved)
+    logical, intent(in) :: temperature_solved
+    if (temperature_solved) then
+       call share_rank_cyclic_elements(state_owner(2:8))
     else
-       if (shared_is_live(new_state_owner(7))) call free_shared(new_state_owner(7), te_new)
-    end if
-    call publish_shared(new_state_owner)
-    if (mpar%h_rank == 0) then
-       xHI_new = 0.0_wp
-       xHII_new = 0.0_wp
-       xHeI_new = 0.0_wp
-       xHeII_new = 0.0_wp
-       xHeIII_new = 0.0_wp
-       ne_new = 0.0_wp
-       if (associated(te_new)) te_new = 0.0_wp
-    end if
-    call publish_shared(new_state_owner)
-    new_state_ready = .true.
-  end subroutine gas_state_new_reset
-
-  !=========================================================================
-  ! Called only after solves and all old-state change measures have finished.
-  ! Publish disjoint writers, combine the zero-padded host contributions,
-  ! then copy into stable current-state allocations and publish that update.
-  ! No temperature buffer in a fixed-temperature solve: T_e stays untouched.
-  !=========================================================================
-  subroutine gas_state_publish()
-    integer :: il
-    if (.not. new_state_ready) call abort_run('gas_state_publish: new state was not reset')
-    call sum_shared_hosts(new_state_owner)
-    call gas_state_sync()
-    if (mpar%h_rank == 0) then
-       ! Scalar stores need no array overlap temporary.
-       do il = 1, gas_nleaf
-          gas_xHI(il) = xHI_new(il)
-          gas_xHII(il) = xHII_new(il)
-          gas_xHeI(il) = xHeI_new(il)
-          gas_xHeII(il) = xHeII_new(il)
-          gas_xHeIII(il) = xHeIII_new(il)
-          gas_ne(il) = ne_new(il)
-          if (associated(te_new)) gas_Te(il) = te_new(il)
-       end do
+       call share_rank_cyclic_elements(state_owner(2:7))
     end if
     call gas_state_sync()
-    new_state_ready = .false.
-  end subroutine gas_state_publish
-
-  subroutine gas_state_new_release()
-    if (shared_is_live(new_state_owner(1))) call free_shared(new_state_owner(1), xHI_new)
-    if (shared_is_live(new_state_owner(2))) call free_shared(new_state_owner(2), xHII_new)
-    if (shared_is_live(new_state_owner(3))) call free_shared(new_state_owner(3), xHeI_new)
-    if (shared_is_live(new_state_owner(4))) call free_shared(new_state_owner(4), xHeII_new)
-    if (shared_is_live(new_state_owner(5))) call free_shared(new_state_owner(5), xHeIII_new)
-    if (shared_is_live(new_state_owner(6))) call free_shared(new_state_owner(6), ne_new)
-    if (shared_is_live(new_state_owner(7))) call free_shared(new_state_owner(7), te_new)
-    new_state_ready = .false.
-  end subroutine gas_state_new_release
+  end subroutine gas_state_update_end
 
   !=========================================================================
   ! Publish one complete gas-state update and order its readers.
@@ -307,7 +255,6 @@ contains
   subroutine gas_state_release()
     ! Complete old-state reads before releasing the canonical pointers.
     call gas_state_sync()
-    call gas_state_new_release()
     if (shared_is_live(state_owner(1))) call free_shared(state_owner(1), gas_nH)
     if (shared_is_live(state_owner(2))) call free_shared(state_owner(2), gas_xHI)
     if (shared_is_live(state_owner(3))) call free_shared(state_owner(3), gas_xHII)

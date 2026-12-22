@@ -27,6 +27,7 @@ module gas_rates_mod
   use octree_mod,   only : amr_grid, leaf_half, leaf_cx, leaf_cy, leaf_cz
   use jtally_mod,   only : jt_ion_sum
   use ion_band_mod, only : ion_e, ion_de, ion_dnu, nnu_band, source_luminosity
+  use ion_score_mod, only : gamma_HI, gamma_HeI, gamma_HeII, heat_HI, heat_HeI, heat_HeII
   implicit none
   private
 
@@ -39,14 +40,9 @@ module gas_rates_mod
   public :: run_state_solved_in_field
   public :: secondary_ionization
 
-  !--- H/He photoionization rates and photoheating per leaf: the same on
-  !--- every rank, so one node-shared copy (2026-10-12); the node's ranks
-  !--- fill disjoint leaves from the reduced path estimators
-  real(kind=wp), pointer, contiguous :: gamma_HI(:) => null(), &
-       gamma_HeI(:) => null(), gamma_HeII(:) => null()
-  real(kind=wp), pointer, contiguous :: heat_HI(:) => null(), &
-       heat_HeI(:) => null(), heat_HeII(:) => null()
-  type(shared_owner) :: rate_owner(6)
+  !--- H/He photoionization and photoheating rates per leaf (gamma_HI ..
+  !--- heat_HeII): formed in place in the node-shared path sums and owned by
+  !--- ion_score_mod; public here with the other rates.
 
   !--- secondary ionization by fast photoelectrons (par%use_sec_ion;
   !--- photoelectron_degradation_mod): the photoelectron energy deposition
@@ -88,25 +84,8 @@ contains
     implicit none
     integer  :: nleaf
 
-    call publish_shared(rate_owner)
     call publish_shared(sec_owner)
     nleaf = amr_grid%nleaf
-    if (associated(gamma_HI)) then
-       if (size(gamma_HI) /= nleaf) then                     ! re-refinement
-          call free_shared(rate_owner(1), gamma_HI);  call free_shared(rate_owner(2), gamma_HeI)
-          call free_shared(rate_owner(3), gamma_HeII)
-          call free_shared(rate_owner(4), heat_HI);   call free_shared(rate_owner(5), heat_HeI)
-          call free_shared(rate_owner(6), heat_HeII)
-       end if
-    end if
-    if (.not. associated(gamma_HI)) then
-       call allocate_shared(rate_owner(1), gamma_HI, [nleaf])
-       call allocate_shared(rate_owner(2), gamma_HeI, [nleaf])
-       call allocate_shared(rate_owner(3), gamma_HeII, [nleaf])
-       call allocate_shared(rate_owner(4), heat_HI, [nleaf])
-       call allocate_shared(rate_owner(5), heat_HeI, [nleaf])
-       call allocate_shared(rate_owner(6), heat_HeII, [nleaf])
-    end if
     !--- heat_dust stays private: the dust emission transport adds the
     !--- reabsorbed infrared to it on every rank.  It exists only in a run
     !--- with dust (define::dust_opacity_used); every reader and writer is
@@ -123,12 +102,11 @@ contains
     !--- jt_ion_sum supplies spectral diagnostics and dust physics; H/He gas
     !--- photoionization and photoheating use the continuous estimators.
     block
-      use ion_score_mod, only : ion_score_apply_hhe
-      call ion_score_apply_hhe(gamma_HI, gamma_HeI, gamma_HeII, &
-                               heat_HI, heat_HeI, heat_HeII)
+      use ion_score_mod, only : ion_score_apply_hhe, ion_score_rates_publish
+      call ion_score_apply_hhe()
+      call diffuse_apply_hei_584(gamma_HI, heat_HI)
+      call ion_score_rates_publish()
     end block
-    call diffuse_apply_hei_584(gamma_HI, heat_HI)
-    call publish_shared(rate_owner)
     if (par%ion_add_dust) then
        block
          use ion_score_mod, only : ion_score_apply_dust_heat
@@ -232,7 +210,7 @@ contains
     end if
     call io_open_new(file, trim(partname), status)
 
-    call io_append_image(file, gamma_HI, status, bitpix=-64)
+    call append_leaf_rate(file, gamma_HI, status)
     call io_put_keyword(file,'EXTNAME','Gamma_HI','H I photoionization rate [s^-1]',status)
     call io_put_keyword(file,'NNU_ION', par%nnu_ion, 'ionizing energy-bin count', status)
     call io_put_keyword(file,'NNU_BAND', nnu_band, 'total band bins (ionizing+FUV)', status)
@@ -286,15 +264,15 @@ contains
        'lost in walks (step cap, slab re-entry)',status)
     if (trim(par%launch_sequence) == 'sobol') &
        call io_put_keyword(file,'QMCSEED',par%qmc_seed,'Sobol scramble seed',status)
-    call io_append_image(file, gamma_HeI, status, bitpix=-64)
+    call append_leaf_rate(file, gamma_HeI, status)
     call io_put_keyword(file,'EXTNAME','Gamma_HeI','He I photoionization rate [s^-1]',status)
-    call io_append_image(file, gamma_HeII, status, bitpix=-64)
+    call append_leaf_rate(file, gamma_HeII, status)
     call io_put_keyword(file,'EXTNAME','Gamma_HeII','He II photoionization rate [s^-1]',status)
-    call io_append_image(file, heat_HI, status, bitpix=-64)
+    call append_leaf_rate(file, heat_HI, status)
     call io_put_keyword(file,'EXTNAME','Heat_HI','H I photoheating [erg/s per HI]',status)
-    call io_append_image(file, heat_HeI, status, bitpix=-64)
+    call append_leaf_rate(file, heat_HeI, status)
     call io_put_keyword(file,'EXTNAME','Heat_HeI','He I photoheating [erg/s per HeI]',status)
-    call io_append_image(file, heat_HeII, status, bitpix=-64)
+    call append_leaf_rate(file, heat_HeII, status)
     call io_put_keyword(file,'EXTNAME','Heat_HeII','He II photoheating [erg/s per HeII]',status)
     if (par%ion_add_dust) then
        call io_append_image(file, heat_dust, status, bitpix=-64)
@@ -487,15 +465,29 @@ contains
 
   end subroutine gas_rates_write
 
+  !=========================================================================
+  ! Append one rate of the leaves as an image.  The rates formed in place are
+  ! rows of ion_score_mod::hhe_rate_sum, not contiguous in memory; the image
+  ! writer takes contiguous values, and the copy the compiler would make for
+  ! it lies on the stack.  It is made here on the heap, one rate at a time.
+  !=========================================================================
+  subroutine append_leaf_rate(file, rate, status)
+    use iofile_mod
+    implicit none
+    type(io_file_type), intent(inout) :: file
+    real(kind=wp),      intent(in)    :: rate(:)
+    integer,            intent(inout) :: status
+    real(kind=wp), allocatable :: contiguous_rate(:)
+    integer :: il
+    allocate(contiguous_rate(size(rate)))
+    do il = 1, size(rate)
+       contiguous_rate(il) = rate(il)
+    end do
+    call io_append_image(file, contiguous_rate, status, bitpix=-64)
+  end subroutine append_leaf_rate
+
   subroutine gas_rates_release()
-    call publish_shared(rate_owner)
     call publish_shared(sec_owner)
-    if (shared_is_live(rate_owner(1))) call free_shared(rate_owner(1), gamma_HI)
-    if (shared_is_live(rate_owner(2))) call free_shared(rate_owner(2), gamma_HeI)
-    if (shared_is_live(rate_owner(3))) call free_shared(rate_owner(3), gamma_HeII)
-    if (shared_is_live(rate_owner(4))) call free_shared(rate_owner(4), heat_HI)
-    if (shared_is_live(rate_owner(5))) call free_shared(rate_owner(5), heat_HeI)
-    if (shared_is_live(rate_owner(6))) call free_shared(rate_owner(6), heat_HeII)
     if (shared_is_live(sec_owner(1))) call free_shared(sec_owner(1), sec_edep)
   end subroutine gas_rates_release
 

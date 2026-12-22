@@ -324,7 +324,7 @@ contains
 
   !=========================================================================
   ! The three H-ionizing branch luminosities per (n_e n_HeIII) [erg cm^3/s].
-  ! One routine for the emission table and for both launchers, so the branch
+  ! One routine for the leaf emission and for both launchers, so the branch
   ! CDF and the emitted luminosity cannot disagree.
   !=========================================================================
   subroutine heii_branch_luminosity(T, l_fb, l_lyman, l_2q)

@@ -51,18 +51,21 @@ module diffuse_mod
 ! transport cross sections (milne_recomb_spectrum_mod); 'exponential' draws
 ! E = E_th + kT_e x, x ~ Exp(1); 'threshold' puts every photon at E_th.
 !
-! Each iteration the emission table is rebuilt from the current state:
+! Each iteration the leaf CDF is rebuilt from the current state:
 ! L_ch(leaf) = n_e n_recomb alpha_1(T) <E_ch> V_cm3, with <E_ch> the mean
 ! of the same energy distribution (ground_mean_energy).
 ! The diffuse packet count equals the ionizing source packet count,
 ! n_diff = par%nphotons, and every diffuse packet carries L_diffuse / n_diff,
 ! so they carry exactly L_diffuse (diffuse_build gives the reason for the
 ! count); sampling: leaf CDF over total leaf luminosity, then a channel CDF
-! within the leaf.
+! within the leaf.  Stored are the leaf CDF and the local 584 A absorption;
+! leaf_channel_emission computes the L_ch of a leaf where they are needed
+! (the CDF, the launchers), always from the state and the Phi_3 the pass
+! started with, neither of which changes before the pass has used them.
 !---------------------------------------------------------------------------
   use define
   use memory_mod,    only : shared_owner, allocate_shared, free_shared, publish_shared, shared_is_live, &
-                           shared_host_rank, shared_host_size
+                           shared_host_rank, shared_host_size, shared_host_comm
   use octree_mod,    only : amr_grid, leaf_half, leaf_cx, leaf_cy, leaf_cz
   use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, &
                             gas_xHeIII, gas_ne, gas_Te, gas_nleaf
@@ -104,17 +107,17 @@ module diffuse_mod
   !--- channel-8 luminosity below eion_min and at or above eion_max in the
   !--- last diffuse_build [erg/s], world rank 0 only (not launched)
   real(kind=wp) :: metal_valence_luminosity_outside(2) = 0.0_wp
-  !--- the leaf tables are the same on every rank: node-shared (2026-10-12),
+  !--- the leaf arrays are the same on every rank: node-shared (2026-10-12),
   !--- the node's ranks filling disjoint leaves
   real(kind=wp), pointer, contiguous :: dif_cdf(:) => null()    ! leaf CDF (total energy)
-  real(kind=wp), pointer, contiguous :: dif_ch(:,:) => null()   ! (NCH, nleaf) channel luminosities
-  !--- channel-4 branch weights (2^3S, 2^1P, 2^1S) of each leaf when the
-  !--- 2^3S population is coupled (par%hei_metastable_coupling): they depend
-  !--- on n_3 and Phi_3, so the launchers read what diffuse_build computed
-  !--- instead of recomputing them.
-  real(kind=wp), pointer, contiguous :: dif_hei(:,:) => null()  ! (4, nleaf), last row is local 584 A absorption [cm^-3 s^-1]
+  !--- 584 A photons absorbed locally by H in the last diffuse_build
+  !--- [cm^-3 s^-1], allocated with hei_channel_on (diffuse_apply_hei_584)
+  real(kind=wp), pointer, contiguous :: leaf_584_absorption(:) => null()
   real(kind=wp) :: hei_584_absorptions = 0.0_wp  ! [s^-1] over the volume
-  type(shared_owner) :: diffuse_owner(3)     ! dif_cdf, dif_ch, dif_hei
+  !--- the pass has He I excited decays (channel 4), and with them the local
+  !--- 584 A absorption (set by diffuse_build)
+  logical :: hei_channel_on = .false.
+  type(shared_owner) :: diffuse_owner(2)     ! dif_cdf, leaf_584_absorption
   real(kind=wp) :: diffuse_lum = 0.0_wp         ! total [erg/s]
   !--- luminosity carried by one diffuse packet [erg/s]: the diffuse
   !--- luminosity over the packet count diffuse_nphot = par%nphotons, so the
@@ -138,13 +141,11 @@ contains
 
   !=========================================================================
   subroutine diffuse_build(lpacket)
+    use mpi
     implicit none
     real(kind=wp), intent(in) :: lpacket
-    real(kind=wp) :: T, ne, nH, vol, kT_eV, a1
-    real(kind=wp) :: r3s, r1p, r2q, escape584
-    real(kind=wp) :: lfb, llyman, l2q
-    real(kind=wp) :: nHII, nHeII_n, nHeIII, xHeIII
-    integer :: il, ic
+    real(kind=wp) :: vol, lum(NCH), hei(4), channel_sum(NCH+1)
+    integer :: il, ierr
     logical :: all_channels
     integer, parameter :: LUMINOSITY_SUM_KIND = selected_real_kind(18, 300)
     real(kind=LUMINOSITY_SUM_KIND) :: absorbed584
@@ -152,96 +153,54 @@ contains
     call diffuse_shared_sync()
     if (associated(dif_cdf)) then
        if (size(dif_cdf) /= gas_nleaf) then
-          call free_shared(diffuse_owner(1), dif_cdf);  call free_shared(diffuse_owner(2), dif_ch)
+          call free_shared(diffuse_owner(1), dif_cdf)
        end if
     end if
-    if (.not. associated(dif_cdf)) then
-       call allocate_shared(diffuse_owner(1), dif_cdf, [gas_nleaf])
-       call allocate_shared(diffuse_owner(2), dif_ch, [NCH, gas_nleaf])
-    end if
-    if (par%hei_diffuse) then
-       if (associated(dif_hei)) then
-          if (size(dif_hei, 2) /= gas_nleaf) call free_shared(diffuse_owner(3), dif_hei)
-       end if
-       if (.not. associated(dif_hei)) then
-          call allocate_shared(diffuse_owner(3), dif_hei, [4, gas_nleaf])
-       end if
-    end if
+    if (.not. associated(dif_cdf)) call allocate_shared(diffuse_owner(1), dif_cdf, [gas_nleaf])
 
-    !--- the ground continua and the He I cascade are transported only with
-    !--- the transported continuum; with the on-the-spot one channel 5 may be
-    !--- transported alone (heii_cascade_transported)
     all_channels = trim(par%recombination_continuum) == 'transported'
+    hei_channel_on = all_channels .and. par%hei_diffuse
+    if (associated(leaf_584_absorption)) then
+       if (size(leaf_584_absorption) /= gas_nleaf) &
+          call free_shared(diffuse_owner(2), leaf_584_absorption)
+    end if
+    if (hei_channel_on .and. .not. associated(leaf_584_absorption)) &
+       call allocate_shared(diffuse_owner(2), leaf_584_absorption, [gas_nleaf])
+    !--- the node's ranks take disjoint leaves; dif_cdf holds the launched
+    !--- luminosity of each leaf until the running sum below replaces it
+    channel_sum = 0.0_wp
+    absorbed584 = 0.0_LUMINOSITY_SUM_KIND
     do il = shared_host_rank() + 1, gas_nleaf, shared_host_size()
-       nH = gas_nH(il)
-       dif_ch(:,il) = 0.0_wp
-       if (associated(dif_hei)) dif_hei(:,il) = 0.0_wp
-       if (nH <= 0.0_wp) cycle
-       T  = gas_Te(il)
-       ne = gas_ne(il)
-       vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
-       kT_eV  = kboltz_cgs*T/ev2erg
-       xHeIII = gas_xHeIII(il)
-       nHII    = nH*gas_xHII(il)
-       nHeII_n = nH*par%abund_He*gas_xHeII(il)
-       nHeIII  = nH*par%abund_He*xHeIII
-       !--- channel energy luminosities [erg/s]
-       if (all_channels) then
-          a1 = alphaA_HII(T)   - alphaB_HII(T)
-          dif_ch(1,il) = ne*nHII   *a1*ground_mean_energy(1, eth_HI, kT_eV, T)*ev2erg*vol
-          a1 = alphaA_HeII(T)  - alphaB_HeII(T)
-          dif_ch(2,il) = ne*nHeII_n*a1*ground_mean_energy(2, eth_HeI, kT_eV, T)*ev2erg*vol
-          a1 = alphaA_HeIII(T) - alphaB_HeIII(T)
-          dif_ch(3,il) = ne*nHeIII *a1*ground_mean_energy(3, eth_HeII, kT_eV, T)*ev2erg*vol
-          ! Channel 4 transports the triplet, the singlet two-photon
-          ! continuum, and 584 A photons escaping a thin resonance.
-          ! Trapped photons destroyed by H are stored as a local rate.
-          if (par%hei_diffuse) then
-             call hei_leaf_excited_decays(il, T, nH, ne, gas_xHI(il), gas_xHeI(il), &
-                  gas_xHeII(il), alphaB_HeII(T), r3s, r1p, r2q, escape584)
-             dif_hei(:,il) = [r3s*HEI_E3S, escape584*HEI_E1P, &
-                              r2q*hei_2ph_energy_per_decay(), r1p]
-             dif_ch(4,il) = vol*ev2erg*sum(dif_hei(1:3,il))
-          end if
+       call leaf_channel_emission(il, lum, hei)
+       channel_sum(1:NCH) = channel_sum(1:NCH) + lum
+       if (hei_channel_on) then
+          vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+          leaf_584_absorption(il) = hei(4)
+          absorbed584 = absorbed584 + real(hei(4)*vol, LUMINOSITY_SUM_KIND)
        end if
-       !--- channels 6 and 7: the metal ground continua and the free-free
-       !--- emission inside the band
-       if (all_channels) then
-          dif_ch(CH_METAL_GROUND,il) = ne*vol*sum(metal_ground_weights(il, T))
-          dif_ch(CH_FREEFREE,il)     = ne*vol*sum(freefree_weights(il, T))
-          if (trim(par%metal_recombination_photons) == 'valence_fractions') &
-             dif_ch(CH_METAL_VALENCE,il) = ne*vol*sum(metal_valence_weights(il, T))
-       end if
-       !--- channel 5: He III cascade through He II (par%heii_diffuse), in
-       !--- the case of the Lyman lines.  The free-bound term already carries
-       !--- its own coefficient [erg cm^3/s]; the Lyman-line and 2^2S exits
-       !--- are branches of alphaB_HeIII, which heii_branch_luminosity applies.
-       if (heii_cascade_transported()) then
-          call heii_branch_luminosity(T, lfb, llyman, l2q)
-          dif_ch(5,il) = ne*nHeIII*vol*(lfb + llyman + l2q)
-       end if
+       dif_cdf(il) = sum(lum)
     end do
 
     call diffuse_shared_sync()
 
-    !--- leaf CDF over total energy; every rank forms the same sums from the
-    !--- shared table, the node's rank 0 stores the CDF
-    absorbed584 = 0.0_LUMINOSITY_SUM_KIND
-    if (associated(dif_hei)) then
-       do il = 1, gas_nleaf
-          vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
-          absorbed584 = absorbed584 + real(dif_hei(4,il)*vol, LUMINOSITY_SUM_KIND)
-       end do
-    end if
-    hei_584_absorptions = real(absorbed584, wp)
+    !--- leaf CDF over total energy: the node's rank 0 turns the leaf
+    !--- luminosities into their running sum in leaf order and passes the
+    !--- total on, the same on every node
     diffuse_lum = 0.0_wp
-    diffuse_channel_luminosity = 0.0_wp
-    do il = 1, gas_nleaf
-       diffuse_lum = diffuse_lum + sum(dif_ch(:,il))
-       if (shared_host_rank() == 0) dif_cdf(il) = diffuse_lum
-       diffuse_channel_luminosity = diffuse_channel_luminosity + dif_ch(:,il)
-    end do
-    if (diffuse_lum > 0.0_wp .and. shared_host_rank() == 0) dif_cdf = dif_cdf/diffuse_lum
+    if (shared_host_rank() == 0) then
+       do il = 1, gas_nleaf
+          diffuse_lum = diffuse_lum + dif_cdf(il)
+          dif_cdf(il) = diffuse_lum
+       end do
+       if (diffuse_lum > 0.0_wp) dif_cdf = dif_cdf/diffuse_lum
+    end if
+    call MPI_BCAST(diffuse_lum, 1, MPI_DOUBLE_PRECISION, 0, shared_host_comm(), ierr)
+    !--- the printed totals, over the node's ranks (every node has all leaves)
+    channel_sum(NCH+1) = real(absorbed584, wp)
+    call MPI_ALLREDUCE(MPI_IN_PLACE, channel_sum, NCH+1, MPI_DOUBLE_PRECISION, MPI_SUM, &
+                       shared_host_comm(), ierr)
+    diffuse_channel_luminosity = channel_sum(1:NCH)
+    hei_584_absorptions = channel_sum(NCH+1)
     call diffuse_shared_sync()
     metal_valence_luminosity_outside = 0.0_wp
     if (all_channels .and. mpar%p_rank == 0 .and. &
@@ -280,6 +239,91 @@ contains
 
   end subroutine diffuse_build
 
+  !=========================================================================
+  ! The emission of leaf il from the current state: lum(c) = L_c [erg/s], the
+  ! channel luminosities, and of channel 4 the branch emissivities
+  ! hei(1:3) (2^3S, 2^1P, 2^1S) [eV cm^-3 s^-1] and the 584 A photons
+  ! absorbed locally by H, hei(4) [cm^-3 s^-1].  The one routine for the
+  ! leaf CDF, the launchers and the 584 A absorption, so they cannot
+  ! disagree.
+  !=========================================================================
+  subroutine leaf_channel_emission(il, lum, hei)
+    integer,       intent(in)  :: il
+    real(kind=wp), intent(out) :: lum(NCH), hei(4)
+    real(kind=wp) :: T, ne, nH, vol, kT_eV, a1
+    real(kind=wp) :: r3s, r1p, r2q, escape584
+    real(kind=wp) :: lfb, llyman, l2q
+    real(kind=wp) :: nHII, nHeII_n, nHeIII, xHeIII
+    logical :: all_channels
+
+    !--- the ground continua and the He I cascade are transported only with
+    !--- the transported continuum; with the on-the-spot one channel 5 may be
+    !--- transported alone (heii_cascade_transported)
+    all_channels = trim(par%recombination_continuum) == 'transported'
+    nH = gas_nH(il)
+    lum = 0.0_wp
+    hei = 0.0_wp
+    if (nH <= 0.0_wp) return
+    T  = gas_Te(il)
+    ne = gas_ne(il)
+    vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3
+    kT_eV  = kboltz_cgs*T/ev2erg
+    xHeIII = gas_xHeIII(il)
+    nHII    = nH*gas_xHII(il)
+    nHeII_n = nH*par%abund_He*gas_xHeII(il)
+    nHeIII  = nH*par%abund_He*xHeIII
+    !--- channel energy luminosities [erg/s]
+    if (all_channels) then
+       a1 = alphaA_HII(T)   - alphaB_HII(T)
+       lum(1) = ne*nHII   *a1*ground_mean_energy(1, eth_HI, kT_eV, T)*ev2erg*vol
+       a1 = alphaA_HeII(T)  - alphaB_HeII(T)
+       lum(2) = ne*nHeII_n*a1*ground_mean_energy(2, eth_HeI, kT_eV, T)*ev2erg*vol
+       a1 = alphaA_HeIII(T) - alphaB_HeIII(T)
+       lum(3) = ne*nHeIII *a1*ground_mean_energy(3, eth_HeII, kT_eV, T)*ev2erg*vol
+       ! Channel 4 transports the triplet, the singlet two-photon
+       ! continuum, and 584 A photons escaping a thin resonance.
+       ! Trapped photons destroyed by H are the local rate hei(4).
+       if (par%hei_diffuse) then
+          call hei_leaf_excited_decays(il, T, nH, ne, gas_xHI(il), gas_xHeI(il), &
+               gas_xHeII(il), alphaB_HeII(T), r3s, r1p, r2q, escape584)
+          hei = [r3s*HEI_E3S, escape584*HEI_E1P, &
+                 r2q*hei_2ph_energy_per_decay(), r1p]
+          lum(4) = vol*ev2erg*sum(hei(1:3))
+       end if
+    end if
+    !--- channels 6 and 7: the metal ground continua and the free-free
+    !--- emission inside the band
+    if (all_channels) then
+       lum(CH_METAL_GROUND) = ne*vol*sum(metal_ground_weights(il, T))
+       lum(CH_FREEFREE) = ne*vol*sum(freefree_weights(il, T))
+       if (trim(par%metal_recombination_photons) == 'valence_fractions') &
+          lum(CH_METAL_VALENCE) = ne*vol*sum(metal_valence_weights(il, T))
+    end if
+    !--- channel 5: He III cascade through He II (par%heii_diffuse), in
+    !--- the case of the Lyman lines.  The free-bound term already carries
+    !--- its own coefficient [erg cm^3/s]; the Lyman-line and 2^2S exits
+    !--- are branches of alphaB_HeIII, which heii_branch_luminosity applies.
+    if (heii_cascade_transported()) then
+       call heii_branch_luminosity(T, lfb, llyman, l2q)
+       lum(5) = ne*nHeIII*vol*(lfb + llyman + l2q)
+    end if
+  end subroutine leaf_channel_emission
+
+  !=========================================================================
+  ! Emission channel ch of a packet launched from leaf il, from the uniform
+  ! u, over the L_c of the leaf (leaf_channel_emission); hei is
+  ! set where ch = 4 needs it, for the He I decay branch.
+  !=========================================================================
+  subroutine pick_launch_channel(il, u, ch, hei)
+    integer,       intent(in)  :: il
+    real(kind=wp), intent(in)  :: u
+    integer,       intent(out) :: ch
+    real(kind=wp), intent(out) :: hei(4)
+    real(kind=wp) :: lum(NCH)
+    call leaf_channel_emission(il, lum, hei)
+    ch = pick_channel(lum, u)
+  end subroutine pick_launch_channel
+
   ! Apply the frozen emission of the pass to the already reduced H rates.
   ! Ownership matches ion_score_apply_hhe, and gas_rates_compute publishes
   ! the combined coefficients. The local absorption has no radiation path.
@@ -288,9 +332,10 @@ contains
     real(kind=wp) :: gamma584, heat584
     integer :: il
 
-    if (.not. associated(dif_hei)) return
+    if (.not. hei_channel_on) return
     do il = shared_host_rank() + 1, gas_nleaf, shared_host_size()
-       call hei_584_hydrogen_rates(gas_nH(il)*gas_xHI(il), dif_hei(4,il), gamma584, heat584)
+       call hei_584_hydrogen_rates(gas_nH(il)*gas_xHI(il), leaf_584_absorption(il), &
+                                   gamma584, heat584)
        gamma_HI(il) = gamma_HI(il) + gamma584
        heat_HI(il) = heat_HI(il) + heat584
     end do
@@ -315,7 +360,7 @@ contains
     use ion_band_mod, only : ion_bin_of
     implicit none
     type(photon_type), intent(inout) :: photon
-    real(kind=wp) :: u, cost, sint, phi, half, eph, kT_eV, w(NCH), ub
+    real(kind=wp) :: u, cost, sint, phi, half, eph, kT_eV, hei(4), ub
     real(kind=wp) :: be3s, be1p, be1s
     integer :: lo, hi, mid, il, ic, ch
 
@@ -351,8 +396,7 @@ contains
     !--- energies, or the Drake et al. 1969 two-photon shape), channel 5 the
     !--- He III cascade path (free-bound CDF, the 40.813 eV line, or the
     !--- Nussbaumer & Schmutz two-photon shape).
-    w  = dif_ch(:,il)
-    ch = pick_channel(w, rand_number())
+    call pick_launch_channel(il, rand_number(), ch, hei)
     if (ch == 1) then
        eph = eth_HI
     else if (ch == 2) then
@@ -364,9 +408,9 @@ contains
        kT_eV = kboltz_cgs*gas_Te(il)/ev2erg
        eph = ground_photon_energy(ch, eph, kT_eV, gas_Te(il), rand_number())
     else if (ch == 4) then
-       be3s = dif_hei(1,il)
-       be1p = dif_hei(2,il)
-       be1s = dif_hei(3,il)
+       be3s = hei(1)
+       be1p = hei(2)
+       be1s = hei(3)
        ub = rand_number()*(be3s + be1p + be1s)
        if (ub <= be3s) then
           eph = HEI_E3S
@@ -417,7 +461,7 @@ contains
   !   u(1)   emitting leaf (dif_cdf inverse);
   !   u(2-4) uniform position within the leaf;
   !   u(5)   mu = 2u-1;                 u(6) phi = 2 pi u;
-  !   u(7)   emission channel (dif_ch inverse over the NCH channels);
+  !   u(7)   emission channel (pick_launch_channel, inverse over the NCH channels);
   !   u(8)   first energy variate: channels 1-3 the ground-continuum energy
   !          (ground_photon_energy: the Milne CDF inverse by default);
   !          channel 4 the He I decay-branch pick; channel 5 the He II
@@ -439,7 +483,7 @@ contains
     implicit none
     type(photon_type), intent(inout) :: photon
     real(kind=wp),     intent(in)    :: u(:)
-    real(kind=wp) :: uu, cost, sint, phi, half, eph, kT_eV, w(NCH), ub
+    real(kind=wp) :: uu, cost, sint, phi, half, eph, kT_eV, hei(4), ub
     real(kind=wp) :: be3s, be1p, be1s
     integer :: lo, hi, mid, il, ch
 
@@ -473,8 +517,7 @@ contains
     !--- (ground_photon_energy); the He I excited channel (4) samples its decay branch by energy
     !--- luminosity (fixed line energies; the two-photon branch from the
     !--- tabulated Drake shape).
-    w  = dif_ch(:,il)
-    ch = pick_channel(w, u(7))
+    call pick_launch_channel(il, u(7), ch, hei)
     if (ch == 1) then
        eph = eth_HI
     else if (ch == 2) then
@@ -486,9 +529,9 @@ contains
        kT_eV = kboltz_cgs*gas_Te(il)/ev2erg
        eph = ground_photon_energy(ch, eph, kT_eV, gas_Te(il), u(8))
     else if (ch == 4) then
-       be3s = dif_hei(1,il)
-       be1p = dif_hei(2,il)
-       be1s = dif_hei(3,il)
+       be3s = hei(1)
+       be1p = hei(2)
+       be1s = hei(3)
        ub = u(8)*(be3s + be1p + be1s)
        if (ub <= be3s) then
           eph = HEI_E3S
@@ -526,9 +569,10 @@ contains
   !--- n_e n_ion alpha_1 V.
   !--- Energy radiated per He II recombination in each H-ionizing branch of
   !--- the He I cascade [eV], from the tabulated alpha_eff (hei_cascade_mod)
-  !--- rather than the statistical 3/4 : 1/4 x 2/3 : 1/3 weights.  One routine
-  !--- for the luminosity table and for both launchers, so the branch CDF and
-  !--- the emitted luminosity cannot disagree.
+  !--- rather than the statistical 3/4 : 1/4 x 2/3 : 1/3 weights.  The
+  !--- transport takes the same exits through leaf_channel_emission
+  !--- (hei_leaf_excited_decays); this form is used by the gate
+  !--- tests/hei_metastable_coupling of v1.00.
   subroutine hei_branch_energies(T_K, xHI, xHeI, e3s, e1p, e1s)
     real(kind=wp), intent(in)  :: T_K, xHI, xHeI
     real(kind=wp), intent(out) :: e3s, e1p, e1s
@@ -582,7 +626,7 @@ contains
 
   !--- In-band luminosity of each metal ground continuum of leaf il per n_e
   !--- per unit volume [erg cm^-3 s^-1 per cm^-3]: n(X^(i+1)) times the
-  !--- band coefficient of transition k.  One routine for the emission table
+  !--- band coefficient of transition k.  One routine for the leaf emission
   !--- and both launchers, so the channel luminosity and the transition pick
   !--- cannot disagree; the stage fractions are the ones the packet opacity
   !--- uses (species_stage_cache_refresh, current gas state).
@@ -673,7 +717,7 @@ contains
   !--- total (RR + DR) coefficient times the energy of the two photons, each
   !--- counted where it falls in [eion_min, eion_max).  X^i with fewer than
   !--- 3 electrons is left out, as in Cloudy (its iso-sequence ions).  One
-  !--- routine for the emission table and both launchers.
+  !--- routine for the leaf emission and both launchers.
   function metal_valence_weights(il, T) result(w)
     integer,       intent(in) :: il
     real(kind=wp), intent(in) :: T
@@ -759,7 +803,7 @@ contains
 
   !--- Photon energy [eV] of one He III cascade packet (channel 5).  The path
   !--- is picked by ENERGY luminosity from the same three terms
-  !--- heii_branch_luminosity puts in the emission table, so the branch CDF
+  !--- heii_branch_luminosity gives the leaf emission, so the branch CDF
   !--- and the channel luminosity cannot disagree.  One routine for both
   !--- launchers, for the same reason.
   real(kind=wp) function heii_cascade_energy(T_K, u_path, u_energy) result(eph)
@@ -809,8 +853,7 @@ contains
   subroutine diffuse_release()
     call publish_shared(diffuse_owner)
     if (shared_is_live(diffuse_owner(1))) call free_shared(diffuse_owner(1), dif_cdf)
-    if (shared_is_live(diffuse_owner(2))) call free_shared(diffuse_owner(2), dif_ch)
-    if (shared_is_live(diffuse_owner(3))) call free_shared(diffuse_owner(3), dif_hei)
+    if (shared_is_live(diffuse_owner(2))) call free_shared(diffuse_owner(2), leaf_584_absorption)
   end subroutine diffuse_release
 
 end module diffuse_mod

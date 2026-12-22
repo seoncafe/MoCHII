@@ -20,17 +20,16 @@ module ion_balance_mod
 ! I-fronts, a known failure mode).
 ! The leaves are divided over all ranks of MPI_COMM_WORLD (gas_state_mod,
 ! gas_leaf_owner_first/stride); each rank solves its own from the reduced
-! tallies into separate shared buffers. After old-state measures finish,
-! gas_state_publish exchanges the host buffers and copies the current state.
+! tallies and stores each leaf's new state over the old one once that
+! leaf's change measures are formed; gas_state_update_end then completes
+! every host's copy and publishes it.
 ! The change measures are reduced over all ranks and broadcast
 ! from rank 0 so that every rank takes the same exit decision.
 !---------------------------------------------------------------------------
   use define
   use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, &
                             gas_xHeIII, gas_ne, gas_Te, gas_nleaf, &
-                            gas_state_publish, gas_state_new_reset, &
-                            xHI_new, xHII_new, xHeI_new, xHeII_new, &
-                            xHeIII_new, ne_new, &
+                            gas_state_update_begin, gas_state_update_end, &
                             gas_leaf_owner_first, gas_leaf_owner_stride
   use gas_rates_mod, only : gamma_HI, gamma_HeI, gamma_HeII, &
                             secondary_ionization
@@ -1183,6 +1182,8 @@ contains
 
     real(kind=wp) :: T, yHe, w, vol, sums(9)
     real(kind=wp) :: nH, ne, xHI, xHeI, xHeII, xHeIII, xHII
+    !--- the new state of the leaf, stored over the old one after its measures
+    real(kind=wp) :: xHI_new, xHII_new, xHeI_new, xHeII_new, xHeIII_new, ne_new
     logical :: caseA
     integer :: il, ierr
 
@@ -1193,10 +1194,9 @@ contains
 
     !--- every rank solves its own leaves (gas_state_mod, "Where the cell
     !--- solves run"; until 2026-09-26 each node's rank 0 solved all of them
-    !--- alone). Separate host-shared buffers hold the new state until all
-    !--- old-state measures finish; host leaders exchange foreign leaves.
-    !--- Separate host-shared new state; old gas state remains read-only.
-    call gas_state_new_reset(.false.)
+    !--- alone) and stores each one in place once its change measures are
+    !--- formed; a cell solve reads the state of its own leaf only.
+    call gas_state_update_begin()
 
     dx_signed = 0.0_wp
     max_dx  = 0.0_wp
@@ -1205,9 +1205,7 @@ contains
     do il = gas_leaf_owner_first(), gas_nleaf, gas_leaf_owner_stride()
        nH = gas_nH(il)
        if (nH <= 0.0_wp) then
-          xHI_new(il) = gas_xHI(il);  xHII_new(il) = gas_xHII(il)
-          xHeI_new(il) = gas_xHeI(il);  xHeII_new(il) = gas_xHeII(il)
-          xHeIII_new(il) = gas_xHeIII(il);  ne_new(il) = 0.0_wp
+          gas_ne(il) = 0.0_wp
           cycle
        end if
 
@@ -1219,12 +1217,12 @@ contains
 
        !--- under-relaxation toward the solved state (every fraction, each to
        !--- its own precision).
-       xHI_new(il)    = (1.0_wp - w)*gas_xHI(il)    + w*xHI
-       xHII_new(il)   = (1.0_wp - w)*gas_xHII(il)   + w*xHII
-       xHeI_new(il)   = (1.0_wp - w)*gas_xHeI(il)   + w*xHeI
-       xHeII_new(il)  = (1.0_wp - w)*gas_xHeII(il)  + w*xHeII
-       xHeIII_new(il) = (1.0_wp - w)*gas_xHeIII(il) + w*xHeIII
-       ne_new(il) = nH * (xHII_new(il) + yHe*(xHeII_new(il) + 2.0_wp*xHeIII_new(il)))
+       xHI_new    = (1.0_wp - w)*gas_xHI(il)    + w*xHI
+       xHII_new   = (1.0_wp - w)*gas_xHII(il)   + w*xHII
+       xHeI_new   = (1.0_wp - w)*gas_xHeI(il)   + w*xHeI
+       xHeII_new  = (1.0_wp - w)*gas_xHeII(il)  + w*xHeII
+       xHeIII_new = (1.0_wp - w)*gas_xHeIII(il) + w*xHeIII
+       ne_new = nH * (xHII_new + yHe*(xHeII_new + 2.0_wp*xHeIII_new))
        !--- metal electrons in the written state (par%metal_ne), solved
        !--- self-consistently: the stage fractions depend on n_e, so the
        !--- closure has to be iterated at the under-relaxed H/He state, not
@@ -1232,31 +1230,32 @@ contains
        if (par%metal_ne .and. par%use_metals) then
           block
             use species_mod, only : n_elements
-            if (n_elements > 0) ne_new(il) = &
-               charge_neutrality_ne(il, T, nH, ne_new(il), xHI_new(il), &
-                                    xHII_new(il), ne)
+            if (n_elements > 0) ne_new = &
+               charge_neutrality_ne(il, T, nH, ne_new, xHI_new, xHII_new, ne)
           end block
        end if
-       call neutral_hydrogen_convergence_count(gas_xHI(il), xHI_new(il), &
+       call neutral_hydrogen_convergence_count(gas_xHI(il), xHI_new, &
                                                band_path_luminosity(il) > 0.0_wp, &
                                                xhi_counts)
-       dcell = xHII_new(il) - gas_xHII(il)
+       dcell = xHII_new - gas_xHII(il)
        if (abs(dcell) > max_dx) then
           max_dx = abs(dcell);  dx_signed = dcell
        end if
        vol = (2.0_wp*leaf_half(il))**3
-       sums(1) = sums(1) + vol*abs(xHII_new(il) - gas_xHII(il))
-       sums(2) = sums(2) + vol*xHII_new(il)
-       sums(3) = sums(3) + vol*abs(xHeI_new(il) - gas_xHeI(il))
-       sums(4) = sums(4) + vol*(xHeII_new(il) + xHeIII_new(il))
-       sums(5) = sums(5) + vol*abs(xHeIII_new(il) - gas_xHeIII(il))
-       sums(6) = sums(6) + vol*xHeIII_new(il)
-       sums(7) = sums(7) + vol*(xHII_new(il) - gas_xHII(il))
-       sums(8) = sums(8) + vol*(gas_xHeI(il) - xHeI_new(il))
-       sums(9) = sums(9) + vol*(xHeIII_new(il) - gas_xHeIII(il))
+       sums(1) = sums(1) + vol*abs(xHII_new - gas_xHII(il))
+       sums(2) = sums(2) + vol*xHII_new
+       sums(3) = sums(3) + vol*abs(xHeI_new - gas_xHeI(il))
+       sums(4) = sums(4) + vol*(xHeII_new + xHeIII_new)
+       sums(5) = sums(5) + vol*abs(xHeIII_new - gas_xHeIII(il))
+       sums(6) = sums(6) + vol*xHeIII_new
+       sums(7) = sums(7) + vol*(xHII_new - gas_xHII(il))
+       sums(8) = sums(8) + vol*(gas_xHeI(il) - xHeI_new)
+       sums(9) = sums(9) + vol*(xHeIII_new - gas_xHeIII(il))
+       !--- the measures of this leaf are formed: its new state replaces the old
+       gas_xHI(il) = xHI_new;  gas_xHII(il) = xHII_new
+       gas_xHeI(il) = xHeI_new;  gas_xHeII(il) = xHeII_new;  gas_xHeIII(il) = xHeIII_new
+       gas_ne(il) = ne_new
     end do
-    !--- the metrics compare with the state before this update, so they are
-    !--- reduced before the new state replaces the current state
     !--- the maximum with the rank that holds it (lowest rank on a tie), and
     !--- the signed change there from that rank
     maxloc_pair = [max_dx, real(mpar%p_rank, wp)]
@@ -1272,7 +1271,7 @@ contains
     !--- reduction order, so the counts need no broadcast from rank 0
     call MPI_ALLREDUCE(MPI_IN_PLACE, xhi_counts, 3, MPI_INTEGER, MPI_SUM, &
                        MPI_COMM_WORLD, ierr)
-    call gas_state_publish()
+    call gas_state_update_end(.false.)
     dx_vol  = sums(1) / max(larger_state_sum(sums(2), sums(7)), tinest)
     dhe_vol = helium_change_measures(sums(3:6), sums(8:9))
     drift_vol = signed_change_measures(sums([7, 2, 8, 4, 9, 6]), dhe_vol)
