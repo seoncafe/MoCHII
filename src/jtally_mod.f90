@@ -159,13 +159,13 @@ contains
   if (.not. jtally_ion_needed()) then
      call jtally_ion_release()
      jt_ion_on = .false.
-     if (mpar%p_rank == 0) write(*,'(a,f8.3,a)') &
+     if (mpar%p_rank == 0) write(*,'(a,f0.3,a)') &
         ' ION: J tally off (neither jnu_output, the SEDust emission nor'// &
-        ' grain_pe reads it; ', mem_gb, ' GB per MPI rank saved)'
+        ' grain_pe reads it; ', mem_gb, ' GiB per MPI rank saved)'
      return
   end if
-  if (mpar%p_rank == 0) write(*,'(a,i0,a,f8.3,a)') &
-     ' ION: J tally: ', nleaf, ' leaves, ', mem_gb, ' GB per MPI rank'
+  if (mpar%p_rank == 0) write(*,'(a,i0,a,f0.3,a)') &
+     ' ION: J tally: ', nleaf, ' leaves, ', mem_gb, ' GiB per MPI rank'
   if (shared_is_live(ion_result_owner)) then
      if (any(shape(jt_ion_sum) /= [nnu_band, nleaf])) call free_shared(ion_result_owner, jt_ion_sum)
   end if

@@ -104,12 +104,12 @@ module grain_photoelectric_mod
   type :: photo_cache_type
      integer :: zmin = 0, zmax = 0, stride = 1, nnode = 0
      integer :: zmode_last = 0      ! the last mode found: the search starts there
-     integer,       allocatable :: stamp(:)
+     integer(kind=int64), allocatable :: stamp(:)
      real(kind=wp), allocatable :: jpe(:), gpe(:)
   end type photo_cache_type
   type(photo_cache_type), allocatable :: cache(:)
   real(kind=wp), allocatable :: nphot_loaded(:)
-  integer :: field_stamp = 0
+  integer(kind=int64) :: field_stamp = 0       ! one more for each leaf solved
   integer :: leaf_loaded = -1
   logical :: ready = .false.
 

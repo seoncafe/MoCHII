@@ -226,7 +226,7 @@ contains
        ndone  = min(ndone + nsend, sched_ntotal)
        if (sched_report > 0_int64 .and. ndone >= next_report) then
           call time_stamp(dtime)
-          write(6,'(es14.3,a,f8.3,a)') real(ndone,wp), ' photons  @ ', &
+          write(6,'(es14.3,a,f12.3,a)') real(ndone,wp), ' photons  @ ', &
              dtime/60.0_wp, ' mins'
           do while (next_report <= ndone)
              next_report = next_report + sched_report

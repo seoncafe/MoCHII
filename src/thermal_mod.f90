@@ -27,7 +27,7 @@ module thermal_mod
   use gas_rates_mod, only : gamma_HI, gamma_HeI, gamma_HeII, &
                             heat_HI, heat_HeI, heat_HeII, secondary_ionization
   use photoelectron_degradation_mod, only : ionized_fraction_svs
-  use ion_balance_mod, only : solve_ion_cell, charge_neutrality_ne, NE_FLOOR_PER_H, &
+  use ion_balance_mod, only : solve_ion_cell, charge_neutrality_ne, NE_FLOOR_PER_H, under_relaxed, &
                               helium_change_measures, signed_change_measures, &
                               larger_state_sum, &
                               helium_charge_exchange_heating, &
@@ -449,11 +449,11 @@ contains
 
        !--- under-relaxation on x (both hydrogen fractions, each to its own
        !--- precision); te taken directly.
-       xHI_new   = (1.0_wp - w)*gas_xHI(il)   + w*xHI
-       xHII_new  = (1.0_wp - w)*gas_xHII(il)  + w*xHII
-       xHeI_new  = (1.0_wp - w)*gas_xHeI(il)  + w*xHeI
-       xHeII_new = (1.0_wp - w)*gas_xHeII(il) + w*xHeII
-       xHeIII_new = (1.0_wp - w)*gas_xHeIII(il) + w*xHeIII
+       xHI_new   = under_relaxed(gas_xHI(il), xHI, w)
+       xHII_new  = under_relaxed(gas_xHII(il), xHII, w)
+       xHeI_new  = under_relaxed(gas_xHeI(il), xHeI, w)
+       xHeII_new = under_relaxed(gas_xHeII(il), xHeII, w)
+       xHeIII_new = under_relaxed(gas_xHeIII(il), xHeIII, w)
        ne_new = nH * (xHII_new + par%abund_He*(xHeII_new + 2.0_wp*xHeIII_new))
        !--- metal electrons in the WRITTEN state too (the solve already
        !--- had them in its closure; the state n_e drives the n-level
@@ -542,7 +542,7 @@ contains
           '                  WARNING: trial temperatures of the root search'// &
           ' whose ionization fixed point did not meet its tests in 200'// &
           ' iterations (their H - C sign comes from the last iterate): ', &
-          nint(flag_host(8))
+          nint(flag_host(8), kind=int64)
        if (flag_host(7) > 0.0_wp) write(*,'(a,i0)') &
           '                  WARNING: leaves where the ionization fixed point'// &
           ' at the solved temperature did not meet its tests in 200'// &

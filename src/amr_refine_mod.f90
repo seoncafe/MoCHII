@@ -46,7 +46,8 @@ module amr_refine_mod
   logical,       allocatable :: front(:)
 
   !--- new leaf list (grown dynamically)
-  integer :: nnew = 0, nmax = 0
+  integer :: nnew = 0
+  integer(int64) :: nmax = 0_int64   ! capacity, including space for new leaves
   real(kind=wp), allocatable :: nx_(:), ny_(:), nz_(:)
   integer,       allocatable :: nlev_(:)
 
@@ -122,7 +123,7 @@ contains
     old_ileaf    = amr_grid%ileaf(1:amr_grid%ncells)
 
     !--- 3. build the new leaf list
-    nnew = 0;  nmax = max(2*nold, 1024)
+    nnew = 0;  nmax = max(2_int64*nold, 1024_int64)
     allocate(nx_(nmax), ny_(nmax), nz_(nmax), nlev_(nmax))
     call rec_build(0.0_wp, 0.0_wp, 0.0_wp, half, 0)
 
@@ -556,10 +557,10 @@ contains
     integer,       allocatable :: tl(:)
     call move_alloc(nx_, tx);  call move_alloc(ny_, ty)
     call move_alloc(nz_, tz);  call move_alloc(nlev_, tl)
-    nmax = 2*nmax
+    nmax = 2_int64*nmax
     allocate(nx_(nmax), ny_(nmax), nz_(nmax), nlev_(nmax))
-    nx_(1:size(tx)) = tx;  ny_(1:size(ty)) = ty
-    nz_(1:size(tz)) = tz;  nlev_(1:size(tl)) = tl
+    nx_(1:size(tx, kind=int64)) = tx;  ny_(1:size(ty, kind=int64)) = ty
+    nz_(1:size(tz, kind=int64)) = tz;  nlev_(1:size(tl, kind=int64)) = tl
     deallocate(tx, ty, tz, tl)
   end subroutine grow_new
 
