@@ -205,7 +205,7 @@ private :: c_expm1, c_log1p
 ! input parameters
   type params_type
      integer(kind=int64) :: nphotons   = 1e5
-     integer             :: nprint     = 1e7
+     integer(kind=int64) :: nprint     = 10000000_int64
      real(kind=wp)       :: no_photons = 1e5
      !--- FUV packets launched per transport pass when par%add_fuv and
      !--- par%fuv_sampling = 'separate' (below); nphotons_fuv is its 64-bit
@@ -1514,7 +1514,7 @@ contains
   ! (gas_rates_mod) are allocated only then.  Every reader of the leaf
   ! opacity is under par%ion_add_dust: the packet opacity and the dust
   ! scattering (ion_packet_mod, raytrace_amr), the absorption ledger and the
-  ! EUV grain heating (ion_score_mod, gas_rates_mod), the dust temperature,
+  ! EUV/FUV grain heating (ion_score_mod, gas_rates_mod), the dust temperature,
   ! the infrared transport and the SED (dust_temp_mod, dust_ir_band_mod,
   ! dust_emis_transport_mod, sedust_mod), and the grain terms of the thermal
   ! balance (par%grain_pe, par%gas_grain_energy_exchange, which setup refuses

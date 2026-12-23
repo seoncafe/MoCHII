@@ -76,7 +76,7 @@ module ion_score_mod
                                                    ! the leaf in the pass.
   real(kind=wp), allocatable :: dust_abs_path(:)   ! (nleaf), private transport scores;
                                                    ! Sum(path_lum * sigma_abs,dust(E))
-                                                   ! per leaf, the EUV grain-heating
+                                                   ! per leaf, the EUV/FUV grain-heating
                                                    ! integral.
   real(kind=wp), allocatable :: sec_ion_path(:,:)  ! (NSEC,nleaf), private transport scores;
                                                    ! shared sums are stored separately; the photoelectron
@@ -186,7 +186,7 @@ contains
     band_path = 0.0_wp
     call allocate_shared(score_result_owner(2), band_path_sum, [nleaf])
 
-    !--- EUV grain-heating integral: allocated only when dust is on.  Left
+    !--- EUV/FUV grain-heating integral: allocated only when dust is on.  Left
     !--- unallocated otherwise, so score_ion_path, the reduction, and the reset
     !--- are no-ops on the dust-off path.
     if (par%ion_add_dust) then
@@ -299,7 +299,7 @@ contains
     inu = photon%inu
     if (jt_ion_on) jt_ion_path(inu,il) = jt_ion_path(inu,il) + path_lum
     band_path(il) = band_path(il) + path_lum
-    !--- EUV grain-heating integral: accumulate the packet's dust absorption
+    !--- EUV/FUV grain-heating integral: accumulate the packet's dust absorption
     !--- cross section, evaluated at its exact energy for the grains of leaf il.
     if (allocated(dust_abs_path)) then
        call ion_packet_dust_optics(photon, il, sabs)
@@ -628,7 +628,7 @@ contains
   end function band_path_luminosity
 
   subroutine ion_score_apply_dust_heat(heat_dust)
-    !--- EUV grain heating [erg/s/cm^3] per leaf.  dust_abs_path
+    !--- EUV/FUV grain heating [erg/s/cm^3] per leaf.  dust_abs_path
     !--- = Sum(path_lum * sigma_abs,dust(E)) with the factor below is the
     !--- transport form of
     !---   heat_dust = 4 pi J_abs rhokap / distance2cm,

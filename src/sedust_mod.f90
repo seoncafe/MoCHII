@@ -366,7 +366,7 @@ contains
        ndone = ndone + 1
        if (mpar%p_rank == 0 .and. (mod(ndone, nstep) == 0 .or. ndone == nmine)) &
           write(*,'(a,i0,a,i0,a,i3,a,f10.1,a)') ' SEDU: rank0 leaves ', ndone, &
-             '/', nmine, ' (', (100*ndone)/nmine, '%), ', &
+             '/', nmine, ' (', (100_int64*ndone)/nmine, '%), ', &
              MPI_Wtime() - t_start, ' s'
        if (heat_dust(il) <= 0.0_wp) cycle
        vol = (2.0_wp*leaf_half(il)*par%distance2cm)**3

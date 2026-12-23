@@ -249,12 +249,14 @@ contains
   end function hei_twophoton_decays
 
   !--- Leaf rates [cm^-3 s^-1]. A trapped 584 A photon that H destroys
-  !--- contributes to r1p. With an optically thin He I resonance it can
-  !--- leave the leaf as a line photon instead. The explicit continuum
-  !--- transports this line after resonance escape. The case-B local
-  !--- treatment omits that escaping power, as it omits other nonlocal
-  !--- photons. Direct 2^1P -> 2^1S without trapping is neglected here
-  !--- (branching about 1/915); the trapped conversion remains in r2q.
+  !--- contributes to r1p. With the transported continuum it leaves a leaf
+  !--- whose He I resonance is optically thin as a line photon instead,
+  !--- which the transport follows; direct 2^1P -> 2^1S without trapping is
+  !--- neglected there (branching about 1/915). On the spot every photon is
+  !--- absorbed where it is made, so the trapped branches hold in every
+  !--- leaf. Until 2026-12-23 the photons of a thin leaf were dropped there:
+  !--- a leaf near the thin limit then had no solution, because the state of
+  !--- either side of the limit led to the other side.
   subroutine hei_leaf_excited_decays(il, T, nH, ne, xHI, xHeI, xHeII, aB, r3s, r1p, r2q, escape584)
     use hei_cascade_mod, only : hei_584_line_is_thin
     use octree_mod, only : leaf_half
@@ -266,7 +268,9 @@ contains
     logical :: thin
 
     nHe = par%abund_He*nH
-    thin = hei_584_line_is_thin(T, nHe*xHeI, 2.0_wp*leaf_half(il)*par%distance2cm)
+    thin = .false.
+    if (trim(par%recombination_continuum) == 'transported') &
+       thin = hei_584_line_is_thin(T, nHe*xHeI, 2.0_wp*leaf_half(il)*par%distance2cm)
     if (par%hei_metastable_coupling) then
        call hei_excited_decays_coupled(il, T, ne, nH*xHI, nHe*xHeI, &
             nHe*xHeII, xHI, xHeI, r3s, r1p, r2q, thin)

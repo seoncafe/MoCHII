@@ -54,7 +54,7 @@ module gas_rates_mod
   !--- all heat.
   real(kind=wp), pointer, contiguous :: sec_edep(:,:,:) => null()   ! node-shared
   type(shared_owner) :: sec_owner(1)
-  !--- EUV grain heating [erg s^-1 cm^-3]: the ionizing-band part of the
+  !--- EUV/FUV grain heating [erg s^-1 cm^-3]: the ionizing-band part of the
   !--- grain heating integral that the dust SED band misses;
   !--- consumed by the SEDust stage later.
   real(kind=wp), allocatable :: heat_dust(:)
