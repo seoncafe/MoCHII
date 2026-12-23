@@ -285,7 +285,7 @@ contains
           ndone = ndone + 1
           if (mpar%p_rank == 0 .and. (mod(ndone, nstep) == 0 .or. ndone == nmine)) &
              write(*,'(a,i0,a,i0,a,i0,a,i3,a,f10.1,a)') ' DUSTRT: pass ', iter, &
-                ', rank0 leaves ', ndone, '/', nmine, ' (', (100*ndone)/nmine, &
+                ', rank0 leaves ', ndone, '/', nmine, ' (', (100_int64*ndone)/nmine, &
                 '%), ', MPI_Wtime() - t_start, ' s'
           !--- packets k whose stratified position (k-1+xi)/N falls in this
           !--- leaf's share [C(il-1), C(il)]/L_tot of the cumulative emission.

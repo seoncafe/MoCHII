@@ -250,7 +250,7 @@ program main
            write(6,'(a,3es12.4)') &
               '                  signed vol delta (x_HII, He0-He+, He+-He2+) =', &
               drift_vol
-           write(6,'(a,f10.3,a,i0,a)') &
+           write(6,'(a,f12.3,a,i0,a)') &
               '                  thermal solve = ', thermal_dt, &
               ' s (', mpar%nproc, ' MPI ranks, all nodes)'
         end if
@@ -543,7 +543,7 @@ program main
   call time_stamp(dtime)
   if (mpar%p_rank == 0) then
      par%exetime = dtime/60.0_wp
-     write(6,'(a,f8.3,a)') 'Total Execution Time         : ', par%exetime, ' mins'
+     write(6,'(a,f12.3,a)') 'Total Execution Time         : ', par%exetime, ' mins'
      write(6,'(2a)')       ' >>> STOP  @ ', get_date_time()
   endif
 

@@ -3,8 +3,9 @@ module ionizing_field_mod
 ! MoCHII: one pass of the ionizing band.
 !
 ! Transport every stellar and diffuse packet through the CURRENT opacity,
-! reduce the path-length tally into 4 pi J_nu dnu, and turn that into the
-! photoionization and heating rate integrals.  The nonlinear iteration, the
+! reduce the path sums that each packet adds at its own energy, and turn them
+! into the photoionization and heating rates (the binned 4 pi J_nu dnu serves
+! the spectra and the dust).  The nonlinear iteration, the
 ! final pass (before the final gas solve) and the peel-off imaging pass all
 ! come through here, so the radiation field the written rates carry is built exactly as the
 ! field that drove the iteration -- same launch set, same diffuse rebuild,
@@ -87,7 +88,7 @@ contains
   !=========================================================================
   subroutine ionizing_field_setup()
 
-    n_step = max(1_int64, int(par%nprint,int64)/mpar%nproc)
+    n_step = max(1_int64, par%nprint/mpar%nproc)
     !--- quasi-random launch (single point source): the scrambled Sobol point is
     !--- indexed by the GLOBAL photon number ip-1 (0-based), so the launch set is
     !--- independent of the MPI task count and fixed across iterations.
@@ -136,10 +137,10 @@ contains
     call time_stamp(dtime)
     if (mpar%p_rank == 0) then
        if (peel) then
-          write(6,'(3a,f8.3,a)') &
+          write(6,'(3a,f12.3,a)') &
              '---> ', trim(label), '...  @ ', dtime/60.0_wp, ' mins'
        else
-          write(6,'(3a,f8.3,a)') &
+          write(6,'(3a,f12.3,a)') &
              '---> ', trim(label), ': ionizing-band transport...  @ ', &
              dtime/60.0_wp, ' mins'
        end if
@@ -458,7 +459,7 @@ contains
             n_done = n_done + 1
             if (mpar%p_rank == 0 .and. mod(n_done, n_step) == 0) then
                call time_stamp(dtime)
-               write(6,'(es14.3,a,f8.3,a)') real(n_done,wp)*mpar%nproc, &
+               write(6,'(es14.3,a,f12.3,a)') real(n_done,wp)*mpar%nproc, &
                   ' photons  @ ', dtime/60.0_wp, ' mins'
             endif
          end if

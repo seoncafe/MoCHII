@@ -357,10 +357,12 @@ contains
     integer,  allocatable :: t_parent(:), t_children(:,:), t_level(:), t_ileaf(:)
     real(wp), allocatable :: t_cx(:), t_cy(:), t_cz(:), t_ch(:)
     integer,  allocatable :: t_icell_of_leaf(:)
-    integer  :: ncells_max, ncells
+    integer  :: ncells
+    ! A doubled capacity can exceed the largest cell index.
+    integer(int64) :: ncells_max
     integer  :: il, icell, lev, ioct, nc, ix, iy, iz, ierr
 
-    ncells_max = max(nleaf * 2, 16)
+    ncells_max = max(2_int64*nleaf, 16_int64)
     allocate(t_parent(ncells_max),     source=0)
     allocate(t_children(8,ncells_max), source=0)
     allocate(t_level(ncells_max),      source=0)
@@ -396,9 +398,9 @@ contains
         if (t_children(ioct, icell) == 0) then
           ncells = ncells + 1
           if (ncells > ncells_max) then
-            call grow_local_arrays(ncells_max*2, ncells_max, &
+            call grow_local_arrays(2_int64*ncells_max, ncells_max, &
                 t_parent, t_children, t_level, t_ileaf, t_cx, t_cy, t_cz, t_ch)
-            ncells_max = size(t_parent)
+            ncells_max = size(t_parent, kind=int64)
           end if
           nc = ncells
           t_parent(nc)      = icell
@@ -703,7 +705,7 @@ contains
 
   subroutine grow_local_arrays(new_max, old_max, &
       t_par, t_chi, t_lev, t_ile, t_cx, t_cy, t_cz, t_ch)
-    integer,  intent(in) :: new_max, old_max
+    integer(int64), intent(in) :: new_max, old_max
     integer,  allocatable, intent(inout) :: t_par(:), t_chi(:,:), t_lev(:), t_ile(:)
     real(wp), allocatable, intent(inout) :: t_cx(:), t_cy(:), t_cz(:), t_ch(:)
     integer,  allocatable :: tmp_i1(:), tmp_i2(:,:)

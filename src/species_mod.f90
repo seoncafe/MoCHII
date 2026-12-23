@@ -1270,21 +1270,39 @@ contains
   ! cx_out_stage(it,ie) = k_CXR(it,ie) n(X_el^(it+1)) [s^-1]: which reaction
   ! moves the charge, and the form the conservation gate compares against the
   ! cascade's own side (tests/charge_exchange).
+  !
+  ! r_net_in / r_net_out optionally return the two sums without the exchanges
+  ! that the reverse reaction undoes [s^-1].  For the transition it with the
+  ! other rates I (photons and electrons) and R (electrons), the metal's own
+  ! balance
+  !     n(X^it) (I + n_HII k_CXI) = n(X^(it+1)) (R + n_HI k_CXR)
+  ! turns the net exchange n_HII k_CXI n(X^it) - n_HI k_CXR n(X^(it+1)) into
+  !     n_HII k_CXI n(X^it) R/(R + n_HI k_CXR)
+  !   - n_HI k_CXR n(X^(it+1)) I/(I + n_HII k_CXI) ,
+  ! each exchange times the share of the rate back between the two stages
+  ! that is not the reverse exchange.  The difference is the same, but it is
+  ! no longer one of two almost equal numbers where the exchange is far faster
+  ! than I and R (O0 + H+ in neutral gas), nor does the form suffer where I
+  ! and R are far faster than the exchange (C0 in the FUV).
   !=========================================================================
   subroutine species_metal_sums(nH, ne, nHI, nHII, nem, r_cx_in, r_cx_out, &
-                                cx_in_stage, cx_out_stage)
+                                cx_in_stage, cx_out_stage, r_net_in, r_net_out)
     implicit none
     real(kind=wp), intent(in)  :: nH, ne, nHI, nHII
     real(kind=wp), intent(out) :: nem, r_cx_in, r_cx_out
     real(kind=wp), intent(out), optional :: cx_in_stage(MAX_ST, MAX_EL)
     real(kind=wp), intent(out), optional :: cx_out_stage(MAX_ST, MAX_EL)
+    real(kind=wp), intent(out), optional :: r_net_in, r_net_out
     real(kind=wp) :: ionization(MAX_ST-1), recombination(MAX_ST-1)
+    real(kind=wp) :: net_in, net_out
     real(kind=wp) :: frac(MAX_ST), fr, nX, kcr(MAX_ST)
     real(kind=wp) :: fpop(MAX_CXS_TERM)
     integer :: ie, it, i, ns, nt, status
     nem = 0.0_wp
     r_cx_in  = 0.0_wp
     r_cx_out = 0.0_wp
+    net_in   = 0.0_wp
+    net_out  = 0.0_wp
     if (present(cx_in_stage)) cx_in_stage = 0.0_wp
     if (present(cx_out_stage)) cx_out_stage = 0.0_wp
     do ie = 1, n_elements
@@ -1330,7 +1348,19 @@ contains
           if (present(cx_out_stage)) cx_out_stage(i-1,ie) = kcr(i-1)*nX*fr
           if (present(cx_in_stage) .and. i < ns) cx_in_stage(i,ie) = cch_cxi(i,ie)*nX*fr
        end do
+       if (present(r_net_in) .or. present(r_net_out)) then
+          do it = 1, ns-1
+             !--- a total rate of zero holds a zero electron rate: the share is
+             !--- then 0, and the lower bound keeps the division finite
+             net_in  = net_in  + cch_cxi(it,ie)*nX*frac(it) &
+                                 *(ne*cch_rec(it,ie)/max(recombination(it), tinest))
+             net_out = net_out + kcr(it)*nX*frac(it+1) &
+                                 *((cch_gam(it,ie) + ne*cch_ci(it,ie))/max(ionization(it), tinest))
+          end do
+       end if
     end do
+    if (present(r_net_in))  r_net_in  = net_in
+    if (present(r_net_out)) r_net_out = net_out
   end subroutine species_metal_sums
 
   !=========================================================================

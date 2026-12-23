@@ -2708,10 +2708,10 @@ stage chain that produces the metal electrons
 (\code{species\_metal\_sums}) and read the same cached coefficients the
 cascade reads, so the charge each reaction moves is conserved in the
 reacting pair by construction rather than to a tolerance; the gate
-\code{tests/charge\_exchange/} forms all 29 active reactions from both
-sides and finds them equal to $6\times10^{-16}$ relative.  The stage
-densities are taken from the previous iterate of the $n_e$ fixed point,
-since they depend on $n_{\rm HI}$ and $n_{\rm HII}$ themselves.  The
+\code{tests/charge\_exchange/} forms all 45 active reactions from both
+sides and finds them equal to $4\times10^{-16}$ relative.  The stage
+densities depend on $n_{\rm HI}$ and $n_{\rm HII}$ themselves, and are
+evaluated again at every trial state of hydrogen's balance.  The
 value \code{'metal\_only'} keeps the charge exchange in the metal cascade
 alone --- the earlier bookkeeping, which does not conserve charge --- and
 is retained only to reproduce the recorded gates.
@@ -2802,10 +2802,11 @@ The balance is now solved for $u = \ln(n_{\rm HII}/n_{\rm HI})$, with
   \label{eq:hbalance-u}
 \end{equation}
 where $R^{\rm in}$, $R^{\rm out}$ collect every exchange (metal sums at the
-trial state; He--H and Penning terms lagged) and $s$ the on-the-spot
+trial state, in the form of Eq.~\ref{eq:hbalance-net}; He--H and Penning
+terms lagged) and $s$ the on-the-spot
 cascades only H$^0$ absorbs.  Both fractions come out to full relative
-precision; nothing in $G$ cancels against the terms, so only the four digits
-of the exchange balance are lost; and $G = u - u^\ast$ for constant rates,
+precision; no terms of $G$ cancel; and $G = u - u^\ast$ for constant rates
+and $s=0$,
 so a unit-slope step from the previous iterate's $u$ lands on the root
 before Illinois takes over inside the bracket (searched outward from there,
 within $|u| \le 700$).  $x_{\rm HII}$ is carried beside $\xHI$ through the
@@ -2836,6 +2837,40 @@ sit at their root, $n_e/n_{\rm H} = 7.5\times10^{-19}$ to $10^{-12}$
 front reproduce the charge of their written stages to $2.6\times10^{-11}$.
 No final cell solve reaches the 200-pass cap (the largest exit step is
 $10^{-10}$), and the thermal solve takes the same time.
+
+\emph{The exchange sums of $G$} (since 2026-12-23).  Let $i$ and $i+1$ be the
+two stages of a metal that an exchange with hydrogen connects, with
+coefficients $k^{\rm ion}$ ($\mathrm{X}^{i}+\mathrm{H}^+$) and $k^{\rm rec}$
+($\mathrm{X}^{i+1}+\mathrm{H}^0$), $I$ the rate of ionization of stage $i$ by
+photons and electrons, and $R$ the rate of recombination of stage $i+1$ with
+electrons.  The metal's own balance,
+$n_i\,(I + n_{\rm HII}k^{\rm ion}) = n_{i+1}\,(R + n_{\rm HI}k^{\rm rec})$, turns
+the net rate $n_{\rm HII}k^{\rm ion}n_i - n_{\rm HI}k^{\rm rec}n_{i+1}$ into
+$n_{\rm HII}R^{\rm in} - n_{\rm HI}R^{\rm out}$ with
+\begin{equation}
+  R^{\rm in} = \sum k^{\rm ion} n_i\,
+               \frac{R}{R + n_{\rm HI}k^{\rm rec}}, \qquad
+  R^{\rm out} = \sum k^{\rm rec} n_{i+1}\,
+               \frac{I}{I + n_{\rm HII}k^{\rm ion}} .
+  \label{eq:hbalance-net}
+\end{equation}
+The root is that of Eq.~(\ref{eq:hbalance-cx}); this is hydrogen's balance
+added to those of the metals, with the common part of the two exchange
+directions removed before anything is evaluated.  No term is negative, and a transition
+whose total rate is zero contributes nothing.
+The factor is small where exchange outruns the other processes of the metal,
+as for O$^0$, and near one where it does not, as for carbon ionized by
+far-ultraviolet light; adding the balances numerically would lose digits in
+the second case, as the whole sums do in the first.  With the whole sums,
+used until then, the balance had no usable digits left in gas almost without
+ionization: with oxygen as the only metal, $x_{\rm HII}$ could stay at its
+starting value where the solution lies below $10^{-10}$, and was off by up to
+$5\times10^{-5}$ of itself between $10^{-10}$ and $10^{-5}$; with C, N, O, Ne
+and S together the error was at most $4.5\times10^{-8}$.  Against a solution
+with 113-bit arithmetic, 1280 cell solves with these five metals are within
+$1.5\times10^{-10}$, and 1272 with oxygen alone within $10^{-8}$ except at
+$x_{\rm HII} \sim 10^{-66}$, where the 113-bit reference itself loses its
+digits and a solution with 110 decimal digits is met to $7\times10^{-15}$.
 
 \emph{Helium--hydrogen charge exchange} (\code{par\%helium\_charge\_exchange},
 default on; rates in \S\ref{sec:cx}).  With $k_{21}$, $k_{12}$, $k_{32}$,
@@ -4148,10 +4183,15 @@ the probability that the 584~\AA{} photon ends up ionizing hydrogen
 (\code{hei\_584\_ionizes\_H} in \code{hei\_cascade\_mod}). At positive neutral
 He density its trapped-line limit is $p_{584}\to0$ when neutral H vanishes.
 The formal limit $p_{584}\to1$ as neutral He vanishes lies outside this
-closure. MoCHII tests the profile-mean He resonance optical depth across the
-emitting leaf. Below unity it lets the line escape the local resonance.
-The transported continuum propagates that escaping line with its normal
-opacities. The on-the-spot continuum omits escaping power. The direct
+closure. With the transported continuum MoCHII tests the profile-mean He
+resonance optical depth across the emitting leaf. Below unity it lets the line
+escape the local resonance and propagates it with its normal opacities. On the
+spot every photon is absorbed where it is made, and Eq.~(\ref{eq:hei-584})
+holds in every leaf. Until 2026-12-23 the on-the-spot continuum dropped the
+photons of a leaf below that limit. A leaf near the limit then had no solution:
+the source of one side of the limit led to the neutral fractions of the other
+side, and the cell solve alternated between two states about 1\% apart in
+$\xHI$ (1 to 4 leaves of 32\,768 in a run with a $10^5$~K star). The direct
 2.06~$\mu$m decay without trapping is negligible in this approximation.
 
 For the trapped branch, let $R_{1P}$ be the rate density feeding $2^1$P,

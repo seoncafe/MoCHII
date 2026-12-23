@@ -134,6 +134,8 @@ contains
           if (index(extname, '_stages') > 0 .or. trim(extname) == 'LeafXYZ' &
               .or. index(extname, 'ConvHist_') == 1) &
              call io_get_keyword(file, 'NAXIS2', n2, status)
+          if (index(extname, 'ConvHist_') == 1 .and. n2 /= 2) &
+             call abort_run('restart_file: '//trim(extname)//' in '//trim(fname)//' must have two columns')
           select case (trim(extname))
           case ('LeafXYZ')
              allocate(oxyz(n1, n2));  call io_read_image(file, oxyz, status)
