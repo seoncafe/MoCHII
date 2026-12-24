@@ -29,8 +29,9 @@ in \code{docs/MoCHII\_fitting.pdf}.
 \end{abstract}
 
 \noindent\textbf{Current atomic-data scope (2026-10-11).}
-Every metal element carries ionization stages I--VII (77 stages, 66
-transitions); a band (\code{eion\_max}) above the ionization potential of
+The data of every metal element cover ionization stages I--VII (77 stages, 66
+transitions); a run keeps the stages it can reach (see \emph{Metal stages of a run} in Section~2);
+a band (\code{eion\_max}) above the ionization potential of
 the stage-VII ion of an element present is refused (the lowest is
 Cl\,\textsc{vii}, 114.2~eV, so the default 13.6--100~eV band runs).  Metal
 photoabsorption is Verner's \code{phfit2} subshell sum, with the Nahar
@@ -98,39 +99,70 @@ Run:
 \begin{verbatim}
    mpirun -np 8 ./MoCHII.x input.in
 \end{verbatim}
-MoCHII is MPI-only.  The octree, the opacities and the gas state live in
-MPI-3 shared memory, one copy on each node, and so (since 2026-10-12) do
-the arrays computed from the reduced transport tallies that every rank
-would otherwise hold identically: the H, He and metal photoionization and
-heating rates, the metal stage fractions behind the opacity, the He\,\textsc{i}
-$2^3S$ rate $\Phi_3$, the local 584~\AA\ absorption of each leaf, and the
-cumulative distribution over the leaves that launches the diffuse packets; the ranks of a node fill disjoint leaves of each.
+Every MPI process holds one complete copy of the grid in ordinary memory:
+the octree, the opacities, the gas state, the photoionization and heating
+rates of H, He and the metals, the metal stage fractions behind the opacity,
+the He\,\textsc{i} $2^3S$ rate $\Phi_3$, and the cumulative distribution over
+the leaves that launches the diffuse packets.  During a pass the array of the
+rates holds the path sums of the packets, which become the rates in place at
+its end; the local 584~\AA\ absorption is computed then and not stored.
+Until v1.20 the processes of a node shared one copy in MPI-3 shared memory;
+v1.30 does not, so the memory of a node grows with the number of processes
+on it.  The OpenMP threads of a process (\code{OMP\_NUM\_THREADS}) share that
+copy.  They divide the calculations that go cell by cell: the ionization and
+thermal solves, the metal stage fractions and rates, the diffuse emission of
+the leaves, the dust temperature and heating, the nebular continuum, the lines
+and the SEDust emission spectrum, and the table of metal cooling at the start.
+They also carry the packets of the photon transport and of the infrared
+transport (\code{dust\_emis\_transport}), and add to the same sums: what a
+packet leaves in a cell is added under a lock of that cell, so the memory of
+the sums does not grow with the number of threads.  Each thread has its own
+random numbers, seeded from \code{iseed} and the numbers of its process and
+thread.
+
+The solves do not depend on the number of threads: a sum over the leaves is
+formed in fixed blocks of leaves, which are added in their order.  The
+transport depends on it in the way it depends on the number of processes.
+Without scattering or re-emission, and with \code{launch\_sequence} =
+\code{'sobol'}, the packets are the same for any number of threads and the
+results agree to rounding.  Otherwise a packet meets other random numbers, and
+two runs differ by the Monte Carlo noise, as with another \code{iseed}.
+
+The packets of a pass are divided cyclically over the processes, and within a
+process cyclically over its threads.  With \code{use\_master\_slave} =
+\code{.true.} a free thread takes the next \code{num\_send\_at\_once} packets
+of its process instead (default 10000), which keeps the threads busy when some
+packets cost much more than others; the share of each process stays fixed.
+Which thread carries a packet then depends on the timing, so such a run cannot
+be repeated exactly.  A Sobol stream is limited to $2^{32}$ packets.
+
+For an even placement of the grid over the memory of a node with
+several sockets, bind the threads:
+\begin{verbatim}
+   export OMP_NUM_THREADS=36 OMP_PLACES=cores OMP_PROC_BIND=spread
+\end{verbatim}
+With Intel MPI leave \code{I\_MPI\_PIN\_DOMAIN} at its default, which gives
+each process an equal share of the node; the value \code{omp} confined a single
+process with 72 threads to one of the two sockets and doubled its solve time.
+
 The channel of a diffuse packet is drawn from the emission of its leaf,
-computed from the gas state at the launch. With \code{diffuse\_launch} =
+computed from the gas state at the launch.  With \code{diffuse\_launch} =
 \code{'absorption\_reemission'} the emission of the leaves by channel is kept too,
 for the output, and so is its share launched explicitly, from which the channel
-of those packets is drawn.  A \code{density\_file} cube is
-read by the first rank of each node straight into the node's shared
-density (rank 0 alone reads its dimensions), so the other ranks hold no
-copy of it; the dust opacity of the leaves, and the grain heating that
-each rank keeps, are allocated only in a run with \code{ion\_add\_dust}.  The leaf emissivities of the metal
-lines (\code{emis\_output}) are summed onto rank 0 in chunks, so only rank
-0 holds that table.  What each rank keeps for
-itself is what the photons deposit during a transport pass: the
-energy-integrated path estimators of the photoionization and heating rates
-(a few values per leaf and absorber) and, only with \code{jnu\_output} or
-the SEDust emission, the $n_{\rm bin}\times n_{\rm leaf}$ band tally behind
-\code{J\_nu} --- private, so the transport adds to them without locks, then
-summed over all ranks in three steps: onto the first rank of each node
-through shared memory, among the first ranks of the nodes across the
-network, and back to every rank of the node by a broadcast in shared
-memory, so each tally crosses the network once for each node.  The ionization and thermal solves of the leaves are then
-divided over \emph{all} ranks of the job, cyclically by rank as the SEDust
-solve is, and each
-rank stores its solved leaves in its node's shared copy, after which the first
-ranks of the nodes exchange them across the network, so adding nodes
-divides the cell work too (since 2026-09-26; before, every node repeated
-all leaves and the fixed-$T_e$ solve ran on one rank per node).  On several
+of those packets is drawn.  A \code{density\_file} cube is read by every
+process straight into its own density array; the dust opacity of the leaves and
+the grain heating are allocated only in a run with \code{ion\_add\_dust}.  The leaf
+emissivities of the metal lines (\code{emis\_output}) are gathered on rank 0
+in parts, so only rank 0 holds that table.  Each process also keeps what its
+photons deposit during a transport pass: the energy-integrated path
+estimators of the photoionization and heating rates (a few values per leaf
+and absorber) and, only with \code{jnu\_output} or the SEDust emission, the
+$n_{\rm bin}\times n_{\rm leaf}$ band tally behind \code{J\_nu}.  They are
+summed over all ranks after the pass.  The ionization and thermal solves of
+the leaves are divided over \emph{all} ranks of the job, cyclically by rank
+as the SEDust solve is, and the threads of a rank divide its share; every rank
+then receives the solved leaves of
+the others, so adding processes or nodes divides the cell work too.  On several
 nodes with Intel MPI, for example
 \begin{verbatim}
    mpirun -hosts node1,node2 -ppn 36 -np 72 ./MoCHII.x input.in
@@ -168,6 +200,34 @@ above the ionization potential of the last carried stage (VII) of an
 element present (lowest: Cl\,\textsc{vii}, 114.2~eV); an
 \code{out\_file} whose directory does not exist (\S\ref{sec:out_file}); and
 the combinations the tables below call refused.
+
+\paragraph{Metal stages of a run.}
+An element keeps the stages up to the first one that is not ionized further to
+an extent that matters: its ionization potential is not below
+\code{eion\_max}; it has no charge exchange with H$^+$; at temperatures
+0.02~dex apart from \code{te\_min} to the highest of the run (\code{te\_max}, or a hotter start
+from \code{te\_start} or the \code{TE} column of a clump table; only
+\code{te\_fixed} without \code{solve\_te}) the ratio of its electron-impact ionization to the recombination into it is below 0.001, and so
+is this ratio times that of the low-density line cooling coefficients of the
+next stage and its own; and no line of \code{line\_selection} belongs to a higher stage.  A
+stage without a cooling fit counts as one without cooling, so the next stage
+with a fit is then kept, and so is a stage that has a level atom but no fit.
+With \code{metal\_excitation\_model = 'chianti'}, \code{eion\_max = 54.4} and
+temperatures up to $4{\times}10^4$~K this gives C\,\textsc{iv}, N\,\textsc{iv}, O\,\textsc{iii},
+Ne\,\textsc{iii}, S\,\textsc{v} (O\,\textsc{iv} is added at $5{\times}10^4$~K, the
+default \code{te\_max}); with the default 100~eV C\,\textsc{v},
+N\,\textsc{vi}, O\,\textsc{v}, Ne\,\textsc{v} and all seven stages of S
+(\code{'mocassin\_v2'} keeps more, for example Ne\,\textsc{vii} at 100~eV).  The
+log gives the stages of each element (\code{SPEC: o loaded (..., stages 1 to 3
+of 7, ...)}), and the output arrays of the
+fractions have as many rows, those of the rates one less.  A restart takes the rates
+of the transitions that both runs have.  When the new run has more stages than
+the file, their rates start at zero and the run must converge again.  With
+\code{gas\_niter = 0} and \code{solve\_te} the temperature of the file stays, so a
+restart that leaves out a stage is refused when that gas is hotter than the
+highest temperature above.  With \code{gas\_niter = 0} it is also refused when a
+cell of the file used by the run has a positive photoionization rate into a stage
+left out.
 
 \paragraph{Failures during the run.}  Any other failure (a missing or
 unreadable grid, data or restart file, an inconsistent table, a failed
@@ -215,8 +275,8 @@ parameter & default & meaning \\
 \code{launch\_sequence} & 'sobol' & packet launch: \code{'sobol'} (the default since 2026-09-25) = Owen-scrambled Sobol coordinates for the launch of every source packet (energy, source and position, direction; point, multiple, slab and external sources) and, on a second decorrelated stream, of the diffuse packets, indexed by the global photon number (an MPI-count-independent launch set); draws made during transport (dust scattering) stay pseudo-random; prefer \code{nphotons}${}=2^m$.  \code{'random'} = Mersenne Twister, the default before; every input written before the change pins it \\
 \code{source\_cdf\_tol} & 1e-8 & relative tolerance of the adaptive piecewise-linear representation of a Planck source spectrum from which packet energies are drawn (a tabulated spectrum is represented exactly); must lie in (0, 1); recorded as \code{CDFRTOL} in the \code{\_rates} header \\
 \code{qmc\_seed}   & 0 & scramble key (\code{launch\_sequence='sobol'}); fixed across the gas iterations; change it for independent replicates (their scatter is the RQMC error estimate).  $\le 0$: rank 0 draws the key at random (\code{/dev/urandom}, else the system clock) and gives it to every rank; the drawn value is printed in the log and written to the \code{QMCSEED} keyword, and setting it reproduces the run \\
-\code{use\_master\_slave} & F & how the photons of one transport pass are split over the MPI ranks.  F = static cyclic: rank $r$ takes indices $r{+}1,\,r{+}1{+}n_{\rm proc},\,\ldots$; T = rank 0 becomes the master, serving batches of \code{num\_send\_at\_once} consecutive indices to whichever rank asks next; \textbf{the master transports no photons}, so $n_{\rm proc}-1$ ranks do the work.  Applies to the stellar loop, the diffuse LyC loop and (through the same routine) the peel-off imaging pass; the dust-emission infrared transport and the SEDust solve distribute leaves rather than photons and are unaffected.  Measured on \code{hii40\_bench} at 70 ranks (2026-08-02): $\sim$20\% of the ionizing-band pass, and the run-to-run spread of that pass cut from 28\% to 1.5\%.  Under \code{launch\_sequence='random'} each rank draws from its own stream, so T also selects the realization --- statistically equivalent, not numerically comparable; with \code{'sobol'} the two settings transport the same packet set and differ only by summation order \\
-\code{num\_send\_at\_once} & 10000 & photon indices in one served batch (\code{use\_master\_slave=T} only) \\
+\code{use\_master\_slave} & F & how the photons of a transport pass that belong to one MPI process are split over its threads.  F = cyclically; T = a free thread takes the next batch of \code{num\_send\_at\_once} of them.  The photons are divided over the processes cyclically either way: rank $r$ takes indices $r{+}1,\,r{+}1{+}n_{\rm proc},\,\ldots$  Applies to the stellar loop, the diffuse LyC loop and the peel-off imaging pass; the dust-emission infrared transport and the SEDust solve distribute leaves rather than photons and are unaffected.  With T the thread that carries a packet, and so its random numbers, depend on the timing: statistically equivalent, not repeatable, except where no random number is drawn (\code{launch\_sequence='sobol'} without scattering or re-emission), where the two settings agree to rounding \\
+\code{num\_send\_at\_once} & 10000 & photons in one batch of a thread (\code{use\_master\_slave=T} only) \\
 \end{longtable}
 }
 
@@ -240,7 +300,7 @@ parameter & default & meaning \\
 \code{nx, ny, nz} & 1, 1, 11 & \code{'car'}-from-namelist cell counts (cubic cells required: $2\,x_{\max}/n_x = 2\,y_{\max}/n_y = 2\,z_{\max}/n_z$) \\
 \code{xmax, ymax, zmax} & 1, 1, 1 & \code{'car'}-from-namelist box half-extents [\code{distance\_unit}]; box is $[-x_{\max},x_{\max}]$ etc. \\
 \code{nH\_const} & $-1$ & if $\ge 0$, override every leaf's $n_{\rm H}$ with this uniform value [cm$^{-3}$] (both \code{'car'} and \code{'amr'}); $<0$ keeps the file/column density \\
-\code{density\_file} & '' & read the leaf $n_{\rm H}$ from a uniform 3D density cube onto a \code{'car'} grid (FITS 3D image, or the MoCHII HDF5 image format; NAXIS$1/2/3 = n_x/n_y/n_z$, values $n_{\rm H}$ [cm$^{-3}$]).  $n_x/n_y/n_z$ come from the file, the box is \code{xmax/ymax/zmax}; an alternative to \code{amr\_file}.  \code{reduce\_factor}$>1$ downsamples it (next row); a \code{rmax/rmin} cut can mask the cube to a sphere.  The first rank of each node reads the cube into the node's shared density; the other ranks hold no copy.  A gzip-compressed FITS cube (\code{.fits.gz}) is first decompressed by CFITSIO into the memory of each reading rank, a private copy the size of the cube (1.0\,GiB for a $512^3$ double-precision cube, measured 2026-12-21); give a large cube as uncompressed FITS or as HDF5, which are read straight into the shared density without that copy (0.03 and 0.05\,GiB of private memory on the reading rank at $512^3$).  With \code{reduce\_factor}$>1$ the reading rank also holds the full-resolution cube while it averages \\
+\code{density\_file} & '' & read the leaf $n_{\rm H}$ from a uniform 3D density cube onto a \code{'car'} grid (FITS 3D image, or the MoCHII HDF5 image format; NAXIS$1/2/3 = n_x/n_y/n_z$, values $n_{\rm H}$ [cm$^{-3}$]).  $n_x/n_y/n_z$ come from the file, the box is \code{xmax/ymax/zmax}; an alternative to \code{amr\_file}.  \code{reduce\_factor}$>1$ downsamples it (next row); a \code{rmax/rmin} cut can mask the cube to a sphere.  Every process reads the cube into its own density array.  A gzip-compressed FITS cube (\code{.fits.gz}) is first decompressed by CFITSIO into the memory of each process, a temporary copy the size of the cube (1.0\,GiB for a $512^3$ double-precision cube, measured 2026-12-21); give a large cube as uncompressed FITS or as HDF5, which are read straight into the density array without that copy (0.03 and 0.05\,GiB of further memory at $512^3$).  Both measurements were made with v1.20.  With \code{reduce\_factor}$>1$ each process also holds the full-resolution cube while it averages \\
 \code{reduce\_factor}, \code{centering} & 1, 0 & integer downsampling of \code{density\_file} and its anchor \\
 \code{rmax, rmin} & $-999$, 0 & spherical density cut on leaf centers (\code{'car'} and \code{'amr'}): $n_{\rm H}=0$ for $r>r_{\max}$ (\code{rmax}$>0$) and for $r<r_{\min}$ (\code{rmin}$>0$; a shell); with \code{'clump'}, the radius of the sphere (required) and the inner radius of the clump shell; radii in \code{distance\_unit} \\
 \code{distance\_unit} & 'kpc' & length unit of the grid and of every position: 'kpc'/'pc'/'au', or '' for cm; anything else stops the run \\
@@ -774,7 +834,7 @@ parameter & default & meaning \\
 \code{ci\_model} & 'voronov' & collisional ionization: 'voronov' (default) or 'dere\_hybrid' (Voronov $\times$ the Dere 2007/Voronov ratio; matters only in shielded low-ionization zones) \\
 \code{abund\_C/N/O/Ne/S} & 0 & $n({\rm X})/n({\rm H})$; an element is active when $>0$.  Every metal abundance defaults to 0 (since 2026-09-25), so an input names the metals it carries; the inputs written before then pin the HII20 values they relied on (C $2.2\times10^{-4}$, N $4\times10^{-5}$, O $3.3\times10^{-4}$, Ne $5\times10^{-5}$, S $9\times10^{-6}$) \\
 \code{abund\_Ar/Mg/Fe} & 0 & further registry elements (gas-phase values; Mg/Fe are heavily depleted) \\
-\code{abund\_Si/Cl/Ca} & 0 & further registry elements (gas-phase; Si and especially Ca heavily depleted, Cl nearly undepleted --- Orion-like 3e-6 / 3e-7 / 2e-8); adds [Si\,\textsc{ii}] 34.8\,$\mu$m, Si\,\textsc{iii/iv}, [Cl\,\textsc{ii/iii/iv}] (5518/5538 density pair), Ca\,\textsc{ii}, [Ca\,\textsc{v}] among others.  Every element carries stages I--VII (77 stages, 66 transitions); a band above the ionization potential of its stage-VII ion is refused (Cl\,\textsc{vii} 114.2~eV is the lowest) \\
+\code{abund\_Si/Cl/Ca} & 0 & further registry elements (gas-phase; Si and especially Ca heavily depleted, Cl nearly undepleted --- Orion-like 3e-6 / 3e-7 / 2e-8); adds [Si\,\textsc{ii}] 34.8\,$\mu$m, Si\,\textsc{iii/iv}, [Cl\,\textsc{ii/iii/iv}] (5518/5538 density pair), Ca\,\textsc{ii}, [Ca\,\textsc{v}] among others.  The file of every element has stages I--VII (77 stages, 66 transitions); a band above the ionization potential of its stage-VII ion is refused (Cl\,\textsc{vii} 114.2~eV is the lowest) \\
 \code{ion\_metal\_abs} & T & metal photoionization absorption in the band opacity (active with \code{use\_metals}); the only gas opacity in the FUV bins \\
 \code{charge\_exchange} & 'two\_way' & charge exchange $\mathrm{X}^{i+}+\mathrm{H}^+ \leftrightarrow \mathrm{X}^{(i+1)+}+\mathrm{H}^0$ in hydrogen's balance as well as the cascade's, so the charge each reaction moves is conserved in the reacting pair: $n_{\rm HI}(\Gamma_{\rm H}+n_eC_{\rm H}+R_{\rm cx}^{\rm out}) = (\alpha_{\rm H}n_e+R_{\rm cx}^{\rm in})n_{\rm HII}$ with the sums over the active reactions (45 with all eleven elements: 7 ionization, 38 recombination; \code{langevin\_charge\_exchange} adds 22).  'metal\_only' keeps them in the cascade alone (the earlier bookkeeping, which does not conserve charge); it is a reproduction value, not a physics option.  N$^{2+}$ and O$^{2+}$ + H use the Barragan et al.\ (2006) tables, N$^{4+}$ and Si$^{2+}$ + H the updated KF96 database distributed with \textsc{Cloudy} (Ferland et al.\ 2013), the other higher stages KF96 over their published intervals \\
 \code{helium\_charge\_exchange} & T & He--H charge exchange in the H/He balance: He$^+$ + H $\to$ He + H$^+$ as the sum of a radiative channel (Stancil, Lepp \& Dalgarno 1998 reaction 19, the Zygelman et al.\ 1989 calculation times the singlet approach probability 1/4; Glover \& Jappsen 2007 R26, 4\% higher, until 2026-09-26) and a non-radiative one (Loreau et al.\ 2014 by microscopic reversibility, tabulated by \code{tools/fitting/make\_heii\_h\_charge\_exchange.py}; the Kingdon \& Ferland 1996 fit, 93$\times$ higher at $10^4$~K, until 2026-09-26); He$^{2+}$ + H $\to$ He$^+$ + H$^+$ (Kingdon \& Ferland 1996); and the two reverses He + H$^+$ $\to$ He$^+$ + H (of the non-radiative channel alone) and He$^+$ + H$^+$ $\to$ He$^{2+}$ + H by detailed balance.  Each reaction enters the H and the He balance, so charge is conserved in the pair.  Needs nothing else (independent of \code{use\_metals}).  F drops all four; it reproduces runs made before 2026-09-24 and is not a physics option \\
@@ -795,6 +855,7 @@ parameter & default & meaning \\
 \endlastfoot
 \code{jnu\_output} & F & write \code{J\_nu} (band mean intensity per bin and leaf) into \code{\_rates}.  The tally behind it is $n_{\rm bin}\times n_{\rm leaf}$ values on \emph{every} MPI rank, and nothing else reads it except the SEDust emission, so it is kept only with this item or \code{dust\_sed} (off by default since 2026-09-26; the tally was always kept before).  The rates never use it \\
 \code{emis\_output} & F & write \code{\_emis} (HDF5/FITS): leaf-by-leaf line emissivities + the state needed for maps (Section~\ref{sec:outputs}) \\
+\code{nebcont\_output} & T & with \code{solve\_te}, write the nebular continuum summed over the grid, \code{\_nebcont.txt}; F skips its calculation, which goes over all leaves and frequencies and can take longer than an iteration of a large grid \\
 \code{line\_selection} & 'diagnostic' & final line set: \code{'diagnostic'}, \code{'all'}, or \code{'file:<path>'}; see Section~\ref{sec:lineout} \\
 \code{emis\_line\_floor} & 1e-4 & only with \code{line\_selection = 'all'}: positive metal lines at or above this fraction of $L({\rm H}\beta)$ are mapped when $L({\rm H}\beta)>0$ \\
 \code{hei\_metastable} & F & write \code{\_heimeta} (HDF5/FITS): the He\,\textsc{i} 2$^3$S metastable density $n_3$, its photoionization rate $\Phi_3$ and heating $\Gamma_3$, the recombination coefficient into 2$^3$S $\alpha_3$, plus $n_{\rm H}$, $n_e$, $T_e$, and leaf geometry (the 10833~\AA\ absorption diagnostic; Section~\ref{sec:outputs}).  An input that leaves \code{add\_fuv} and \code{efuv\_min} out transports the FUV extension from 4.78~eV, so the soft-UV part of $\Phi_3$ is included \\
@@ -924,6 +985,31 @@ the working directory.
 \code{\_emis}, \code{\_heimeta}, \code{\_dustemis}, \code{\_image}); the
 spectra and line tables are text.
 
+\code{round\_output} (default T; HDF5 files only) stores the arrays over the
+leaves of the \code{\_rates}, \code{\_emis}, \code{\_heimeta}, and
+\code{\_dustemis} files with 24 significant bits, a relative error of at most
+$6\times10^{-8}$.  This reduces a file whose values carry Monte Carlo
+noise to about half, since noise cannot be compressed, and the rounding is far
+below that noise.  The values remain 64-bit reals with their full range, so any HDF5
+reader reads them as before.  A run from \code{restart\_file} then starts from
+the rounded state, and does not repeat an uninterrupted run to the last bit;
+\code{round\_output} = F stores all bits.  Leaf positions and sizes are always
+stored exactly.  In both cases an array of more than 4096 values is
+stored with HDF5's shuffle filter and gzip level 1, and all threads compress them.
+
+The arrays over the leaves are written, and those of a \code{restart\_file}
+read, a part at a time (about $2^{22}$ values), so that neither needs a
+second copy of an array of the grid.  Three things still do:
+\begin{itemize}\itemsep0pt
+\item \code{file\_format} = 'fits'.  The CFITSIO library holds the whole
+uncompressed content of a \code{.fits.gz} file in memory while it is open.
+Use the default 'hdf5' for large grids.
+\item \code{line\_selection} = 'all', which keeps the level populations of
+all leaves.
+\item A restart onto a different grid, for which rank 0 holds the positions
+and sizes of all previous leaves and a table to look them up.
+\end{itemize}
+
 \subsection{Items carried over from MoCafe that MoCHII does not read}
 \label{sec:mocafe_items}
 \code{params\_type} (\code{src/define.f90}) still declares items of the
@@ -980,8 +1066,8 @@ extension & content \\
 \code{n\_H} & hydrogen number density [cm$^{-3}$], 0 in vacuum (the same block as \code{n\_H} in \code{<base>\_emis}); \code{restart\_file} takes a stored leaf as vacuum if and only if its \code{n\_H} is 0 (written since 2026-11-13) \\
 \code{ConvHist\_*} & stopping-test histories \code{ConvHist\_x\_HII}, \code{ConvHist\_HeI\_HeII}, \code{ConvHist\_HeII\_HeIII} (iteration, 2): the step $d$ and the signed step $s$ of each gas iteration, oldest first, for $x_{\rm HII}$, He$^0$--He$^+$ and He$^+$--He$^{2+}$ (the last only while He$^{2+}$ is present); \code{restart\_iteration\_history} reads them back \\
 \code{Phi\_HeI\_23S} & He\,\textsc{i} $2^3S$ photoionization rate $\Phi_3$ [s$^{-1}$] of the last transport pass (with \code{hei\_metastable\_coupling}); \code{restart\_file} reads it back, since the $2^3S$ split of the He\,\textsc{i} diffuse channel of the first pass is solved with it (a file without it restarts with $\Phi_3 = 0$, with a note) \\
-\code{x\_<el>\_stages} & metal ion fractions (stage, leaf), with the keyword \code{ABUND} $= n({\rm X})/n({\rm H})$ (with \code{use\_metals}) \\
-\code{Gamma\_<el>\_stages}, \code{Heat\_<el>\_stages} & metal photoionization rates [s$^{-1}$] and photoheating [erg\,s$^{-1}$ per ion] (transition, leaf) (with \code{use\_metals}); \code{restart\_file} reads the rates back \\
+\code{x\_<el>\_stages} & metal ion fractions (stage, leaf) of the stages the run keeps (see \emph{Metal stages of a run} in Section~2), to the precision of real32, with the keyword \code{ABUND} $= n({\rm X})/n({\rm H})$ (with \code{use\_metals}) \\
+\code{Gamma\_<el>\_stages}, \code{Heat\_<el>\_stages} & metal photoionization rates [s$^{-1}$] and photoheating [erg\,s$^{-1}$ per ion] (transition, leaf) between those stages (with \code{use\_metals}); \code{restart\_file} reads the rates back \\
 \code{J\_nu} & band mean intensity (bin, leaf) [erg/s/cm$^2$/Hz/sr], with \code{jnu\_output} \\
 \code{E\_bin}, \code{dE\_bin} & band grid [eV] \\
 \code{LeafXYZ}, \code{LeafSize} & leaf centers and full widths (code units; for slices/cutouts): the edge of a cube leaf, the diameter of a clump (\S\ref{sec:clumps}) \\
@@ -1120,7 +1206,8 @@ A line of an element absent from the model is skipped, with one log note.
 Only the six ions N$^{+}$, O$^{0}$, O$^{+}$, O$^{2+}$, S$^{+}$ and S$^{2+}$ are
 solved in the final line synthesis, each with its full atom. For other lines
 use \code{'all'} or a \code{'file:<path>'} list.
-\item \code{par\%line\_selection = 'all'} writes every available integrated line. Metal maps
+\item \code{par\%line\_selection = 'all'} writes every available integrated line of
+the stages the run keeps (see \emph{Metal stages of a run} in Section~2). Metal maps
 require positive luminosity at or above the threshold, which is
 \code{emis\_line\_floor} times the H$\beta$ luminosity.
 When H$\beta$ is zero, this mode suppresses metal maps. The H and He
@@ -1264,7 +1351,7 @@ without the rates file.
 \toprule
 file & content \\
 \midrule
-\code{\_nebcont.txt} & (with \code{solve\_te}) nebular continuum integrated over the grid: $\nu$ [Ryd], $\lambda$ [$\mu$m], total $L_\nu$ (free--bound $+$ free--free $+$ two-photon) [erg\,s$^{-1}$\,Hz$^{-1}$], the free--free estimate below the H edge, and the two-photon part \\
+\code{\_nebcont.txt} & (with \code{solve\_te} and \code{nebcont\_output}) nebular continuum integrated over the grid: $\nu$ [Ryd], $\lambda$ [$\mu$m], total $L_\nu$ (free--bound $+$ free--free $+$ two-photon) [erg\,s$^{-1}$\,Hz$^{-1}$], the free--free estimate below the H edge, and the two-photon part \\
 \code{\_dustir.txt} & (with \code{ion\_add\_dust}) equilibrium-mixture dust IR spectrum $L_\nu$ on 1--1000 $\mu$m with the energy-closure header \\
 \code{\_dustsed.txt} & (with \code{ion\_add\_dust} and \code{dust\_sed}) SEDust stochastic dust SED with PAH bands \\
 \code{\_dustesc.txt} & (with \code{ion\_add\_dust} and \code{dust\_emis\_transport}) the infrared spectrum that actually escapes the grid, from the transported packets: the direct transmission and, with \code{ion\_dust\_scatter}, the scattered packets that leave the grid, binned at their own wavelengths.  The header gives \code{L\_emit}, \code{L\_esc} (the integral of the spectrum), \code{L\_lost} (walks ended without leaving the nebula, normally 0) and \code{L\_abs} $=$ \code{L\_emit} $-$ \code{L\_esc} $-$ \code{L\_lost}.  Its ratio to the emitted spectrum in \code{\_dustir.txt}/\code{\_dustsed.txt} is the infrared escape fraction \\
@@ -1927,8 +2014,8 @@ Huang labels are adopted; see \code{make\_element\_data.py}).
   comparisons restarted from converged default-mode states (HII40: 8
   iterations to the stopping test).  The open questions are
   in the Physics document.
-\item \textbf{Re-refinement}: one event per run; the old shared-memory
-  windows are reclaimed only at exit.
+\item \textbf{Re-refinement}: one event per run; the arrays of
+  the old grid are freed after the remap.
 \item \textbf{SEDust}: the grain-model data are resolved from
   \code{sed\_data\_dir} (blank: \code{<executable dir>/SEDust/data}).
   Building the grain model is a startup cost every rank pays (measured

@@ -487,8 +487,7 @@ contains
   ! Initializes mt(mt_n) with a seed
   subroutine init_mt(seed)
     implicit none
-    !integer(int64), intent(in) :: seed
-    integer, intent(in) :: seed
+    integer(int64), intent(in) :: seed
     integer :: i
 
     mt(1) = seed
@@ -593,7 +592,7 @@ contains
 
     if(mti >= mt_n) then ! generate mt_n words at one time
       ! if init_mt() has not been called, a default initial seed is used
-      if(mti == mt_n+1) call init_mt(mt_seed0)
+      if(mti == mt_n+1) call init_mt(int(mt_seed0, int64))
 
       do i = 1, mt_n-mt_m
         x = ior(iand(mt(i),umask), iand(mt(i+1), lmask))
@@ -703,7 +702,7 @@ contains
        integer(int64), intent(out) :: y
        integer :: i
        if (mti >= mt_n) then
-          if (mti == mt_n+1) call init_mt(mt_seed0)
+          if (mti == mt_n+1) call init_mt(int(mt_seed0, int64))
           do i = 1, mt_n-mt_m
              y = ior(iand(mt(i), umask), iand(mt(i+1), lmask))
              mt(i) = ieor(ieor(mt(i+mt_m),    ishft(y,-1)), mag01(iand(y,1_int64)))
@@ -794,7 +793,7 @@ contains
     integer, optional, intent(in)  :: put(:)
     integer, optional, intent(out) :: get(:)
     if (.not.(present(size) .or. present(put) .or. present(get))) then
-       call init_random_mt_seed()
+       call init_mt(int(mt_entropy(), int64))
     else
        call random_mt_seed_(seed_size=size,put=put,get=get)
     endif
@@ -888,73 +887,61 @@ contains
   end subroutine init_random_kiss_seed
 
 !-------------------------------------
-  subroutine init_random_mt_seed(iseed)
-!$  use omp_lib
+  ! Draw one 32-bit base seed outside the transport regions.
+  integer function mt_entropy() result(t)
 #ifdef __INTEL_COMPILER
     use IFPORT, only : getpid
 #endif
+    implicit none
+    integer :: un, istat
+    open(newunit=un, file="/dev/urandom", access="stream", form="unformatted", &
+         action="read", status="old", iostat=istat)
+    if (istat == 0) then
+       read(un, iostat=istat) t
+       close(un)
+       if (istat == 0) return
+    end if
+    call system_clock(t)
+    t = ieor(t, getpid())
+  end function mt_entropy
+
+  ! Collective at setup. Rank 0 supplies the base when no seed was specified.
+  ! The odd multiplier permutes 32-bit rank numbers modulo 2**32. Sign extend
+  ! the old rank seed so thread zero retains its sequence even across wrap.
+  ! Each further thread has a disjoint interval of 2**32 MT seeds.
+  subroutine init_random_mt_seed(iseed)
+!$  use omp_lib, only : omp_get_thread_num
 #ifdef MPI
     use mpi
+#endif
     implicit none
-#endif
-    integer, optional :: iseed
-    ! local variable
-    integer        :: un, istat, dt(8), pid
-    !integer(int64) :: t
-    integer        :: t
-    logical        :: set_iseed
+    integer, optional, intent(in) :: iseed
+    integer :: base, rank, thread
 #ifdef MPI
-    integer        :: myid, ierr
+    integer :: ierr
 #endif
+    integer(int64), parameter :: interval = 2_int64**32
+    integer(int64) :: rank_seed
 
-    set_iseed = .false.
-    if (present(iseed)) then
-       if (iseed /= 0) then
-          set_iseed = .true.
-          t         = iseed
-        endif
-    endif
-    if (.not. set_iseed) then
-       ! First try if the OS provides a random number generator
-       ! return an integer uniform random deviate between [0 and huge(0)] from /dev/urandom if successful.
-       open(newunit=un, file="/dev/urandom", access="stream", &
-            form="unformatted", action="read", status="old", iostat=istat)
-       if (istat == 0) then
-          read(un) t
-          close(un)
-       else
-          ! Fallback to XOR:ing the current time and pid. The PID is
-          ! useful in case one launches multiple instances of the same
-          ! program in parallel.
-          call system_clock(t)
-          if (t == 0) then
-             call date_and_time(values=dt)
-             t = (dt(1) - 1970) * 365_int64 * 24 * 60 * 60 * 1000 &
-                  + dt(2) * 31_int64 * 24 * 60 * 60 * 1000 &
-                  + dt(3) * 24_int64 * 60 * 60 * 1000 &
-                  + dt(5) * 60 * 60 * 1000 &
-                  + dt(6) * 60 * 1000 + dt(7) * 1000 &
-                  + dt(8)
-          end if
-          pid = 0
-          ! OPENMP does not launches multiple instances.
-!$        pid = pid + getpid() * (1 + 9999*omp_get_thread_num())
+    rank = 0
 #ifdef MPI
-          pid = pid + getpid()
+    call MPI_COMM_RANK(MPI_COMM_WORLD, rank, ierr)
 #endif
-          t   = ieor(t, int(pid, kind(t)))
-       end if
-    else
-    ! bug-fixed, 2017-06-25. "else" part was missing. I don't know why this part was missing.
-       t = iseed
-       ! OPENMP does not launch multiple instances.
-!$     t = t + 9999*omp_get_thread_num()
+    base = 0
+    if (present(iseed)) base = iseed
+    if (base == 0) then
+       if (rank == 0) base = mt_entropy()
 #ifdef MPI
-       call MPI_COMM_RANK(MPI_COMM_WORLD, myid, ierr)
-       t = t + 9999*myid
+       call MPI_BCAST(base, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
 #endif
-    endif
-    call init_mt(t)
+    end if
+    rank_seed = modulo(int(base,int64) + 9999_int64*rank, interval)
+    if (rank_seed >= interval/2) rank_seed = rank_seed - interval
+    !$omp parallel default(none) firstprivate(rank_seed) private(thread)
+    thread = 0
+!$  thread = omp_get_thread_num()
+    call init_mt(rank_seed + interval*thread)
+    !$omp end parallel
   end subroutine init_random_mt_seed
   !-------------------------------------
   !-------------------------------------
@@ -1020,8 +1007,8 @@ contains
     integer, save :: last_allocated=0
     logical, save :: gaus_stored=.false.
     logical, allocatable :: mask(:)
-    allocate(rsq(size(harvest)), v1(size(harvest)), v2(size(harvest)), mask(size(harvest)))
     !$OMP THREADPRIVATE(g,last_allocated,gaus_stored)
+    allocate(rsq(size(harvest)), v1(size(harvest)), v2(size(harvest)), mask(size(harvest)))
 
     n = size(harvest)
     if (n /= last_allocated) then

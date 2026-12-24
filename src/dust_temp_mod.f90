@@ -135,6 +135,7 @@ contains
        deallocate(t_dust);  allocate(t_dust(amr_grid%nleaf))
     end if
     t_dust = 0.0_wp
+    !$omp parallel do schedule(dynamic, 256) private(il, it, kd, target, tlo, thi, tm, a, b)
     do il = 1, amr_grid%nleaf
        kd = amr_grid%rhokap(il)/par%distance2cm     ! n_d C_ext(ref) [cm^-1]
        if (kd <= 0.0_wp .or. heat_dust(il) <= 0.0_wp) cycle
@@ -156,6 +157,7 @@ contains
        end do
        t_dust(il) = sqrt(tlo*thi)
     end do
+    !$omp end parallel do
   end subroutine dust_temp_compute
 
   !=========================================================================
@@ -163,26 +165,40 @@ contains
     use octree_mod,      only : amr_grid
     use cellinfo_mod,    only : leaf_volume
     use physics_amr_mod, only : dust_leaf_grain_mix
+    use cell_blocks_mod, only : cell_block_count, cell_block_limits
     implicit none
     real(kind=wp), intent(in) :: heat_dust(:)
     real(kind=wp) :: Lnu(NLAM_IR), vol, kd, nu, Lir, Labs, dnu, a, b
     character(len=PATH_LEN) :: outname
-    integer :: il, k, unit, ic
+    real(kind=wp) :: Lnu_block(NLAM_IR), Labs_block
+    integer :: il, k, unit, ic, ib, nblock, block_first, block_last
 
     if (mpar%p_rank /= 0) return
     Lnu = 0.0_wp;  Labs = 0.0_wp
-    do il = 1, amr_grid%nleaf
-       if (t_dust(il) <= 0.0_wp) cycle
-       vol = leaf_volume(il)*par%distance2cm**3
-       kd  = amr_grid%rhokap(il)/par%distance2cm
-       call dust_leaf_grain_mix(il, a, b)
-       Labs = Labs + heat_dust(il)*vol
-       do k = 1, NLAM_IR
-          nu = clight_cgs/(lam_ir(k)*1.0e-4_wp)
-          Lnu(k) = Lnu(k) + fourpi*kd*(a*sabs_ir(k, 1) + b*sabs_ir(k, 2)) &
-                 * planck_nu(nu, t_dust(il))*vol
+    nblock = cell_block_count(1, amr_grid%nleaf, 1)
+    !$omp parallel do ordered schedule(dynamic, 1) &
+    !$omp private(ib, block_first, block_last, il, k, vol, kd, nu, a, b, Lnu_block, Labs_block)
+    do ib = 1, nblock
+       call cell_block_limits(1, amr_grid%nleaf, 1, ib, block_first, block_last)
+       Lnu_block = 0.0_wp;  Labs_block = 0.0_wp
+       do il = block_first, block_last
+          if (t_dust(il) <= 0.0_wp) cycle
+          vol = leaf_volume(il)*par%distance2cm**3
+          kd  = amr_grid%rhokap(il)/par%distance2cm
+          call dust_leaf_grain_mix(il, a, b)
+          Labs_block = Labs_block + heat_dust(il)*vol
+          do k = 1, NLAM_IR
+             nu = clight_cgs/(lam_ir(k)*1.0e-4_wp)
+             Lnu_block(k) = Lnu_block(k) + fourpi*kd*(a*sabs_ir(k, 1) + b*sabs_ir(k, 2)) &
+                    * planck_nu(nu, t_dust(il))*vol
+          end do
        end do
+       !--- the blocks are added in their order, whatever thread formed them
+       !$omp ordered
+       Lnu = Lnu + Lnu_block;  Labs = Labs + Labs_block
+       !$omp end ordered
     end do
+    !$omp end parallel do
     !--- energy closure: integrate L_nu over nu (trapezoid, descending nu)
     Lir = 0.0_wp
     do k = 1, NLAM_IR-1

@@ -8,33 +8,33 @@ module ion_balance_mod
 !     n_HeI (Gamma_HeI + n_e C_HeI)  = alpha_[AB](He II)  n_e n_HeII
 !     n_HeII(Gamma_HeII+ n_e C_HeII) = alpha_[AB](He III) n_e n_HeIII
 ! with the closure  n_e = nH [ x_HII + y_He (x_HeII + 2 x_HeIII) ]
-! by damped fixed-point iteration on n_e.
+! by fixed-point iteration on n_e with secant steps.
 ! alpha_B when the ground-recombination photons are absorbed on the spot
 ! (par%recombination_continuum = 'on_the_spot'), alpha_A when they are
 ! transported (the default) or escape.
 ! With par%helium_charge_exchange (default on) the He-H charge-exchange
 ! reactions join both balances (cx_HeII_H and its companions below).
 !
-! The converged fractions are written to the shared gas-state arrays with
+! The converged fractions are written to the gas-state arrays with
 ! under-relaxation par%ion_relax (1 = none; < 1 damps oscillation at sharp
 ! I-fronts, a known failure mode).
 ! The leaves are divided over all ranks of MPI_COMM_WORLD (gas_state_mod,
 ! gas_leaf_owner_first/stride); each rank solves its own from the reduced
 ! tallies and stores each leaf's new state over the old one once that
 ! leaf's change measures are formed; gas_state_update_end then completes
-! every host's copy and publishes it.
+! the copy of every rank.
 ! The change measures are reduced over all ranks and broadcast
 ! from rank 0 so that every rank takes the same exit decision.
 !---------------------------------------------------------------------------
   use define
   use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, &
                             gas_xHeIII, gas_ne, gas_Te, gas_nleaf, &
-                            gas_state_update_begin, gas_state_update_end, &
+                            gas_state_update_end, &
                             gas_leaf_owner_first, gas_leaf_owner_stride
   use gas_rates_mod, only : gamma_HI, gamma_HeI, gamma_HeII, &
                             secondary_ionization
   use photoelectron_degradation_mod, only : ionized_fraction_svs
-  use ion_score_mod, only : band_path_luminosity
+  use ion_score_mod, only : packet_crossed_leaf
   use recomb_mod
   implicit none
   private
@@ -44,8 +44,17 @@ module ion_balance_mod
   public :: hydrogen_balance_residual, hydrogen_balance_residual_grid
   public :: cx_HeII_H, cx_HeI_Hp, cx_HeIII_H, cx_HeII_Hp
   public :: helium_charge_exchange_heating, nonradiative_HeII_H
-  public :: NE_FLOOR_PER_H
+  public :: NE_FLOOR_PER_H, under_relaxed
   public :: neutral_hydrogen_convergence_count
+
+  !--- change measures and counts over some leaves (gas_equilibrium_update)
+  type :: equilibrium_measures_type
+     real(kind=wp) :: max_change = 0.0_wp        ! |d x_HII|
+     real(kind=wp) :: signed_change = 0.0_wp     ! signed, in the leaf that holds it
+     integer       :: leaf = 0                   ! that leaf
+     real(kind=wp) :: sums(9) = 0.0_wp
+     integer       :: xhi_counts(3) = 0
+  end type equilibrium_measures_type
 
   !--- Lower bound on n_e/n_H in the cell solve and the charge-neutrality
   !--- closure: a guard against n_e = 0, not a physical floor.  n_e is the
@@ -69,14 +78,21 @@ module ion_balance_mod
   real(kind=wp), parameter :: DE_HEI_H  = 24.587387_wp - 13.598434_wp
   real(kind=wp), parameter :: DE_HEII_H = 54.417765_wp - 13.598434_wp
 
+  !--- the metals at a trial n_HI, n_HII and n_e: their electrons [cm^-3] and
+  !--- the charge exchange that makes H0 (per H+) and H+ (per H0) [s^-1]
+  type metal_cascade_sums_type
+     real(kind=wp) :: electrons = 0.0_wp
+     real(kind=wp) :: h_recombination = 0.0_wp, h_ionization = 0.0_wp
+  end type metal_cascade_sums_type
+
   !--- non-radiative He+ + H -> He + H+ (nonradiative_HeII_H), tabulated
   include 'heii_h_charge_exchange_data.inc'
 
 contains
 
   !=========================================================================
-  ! Single-cell H/He equilibrium at temperature T: damped fixed point on
-  ! n_e.  x* are in/out (start = current state).
+  ! Single-cell H/He equilibrium at temperature T: fixed point on n_e with
+  ! secant steps (next_electron_density).  x* are in/out (start = current state).
   ! Shared by gas_equilibrium_update (fixed Te) and thermal_mod (Te solve).
   !=========================================================================
   ! With par%metal_ne and the optional leaf index il, electrons from the
@@ -101,7 +117,7 @@ contains
   ! to hydrogen's balance, and n_HI k21 / n_HII k12 (k32 / k23 for the next
   ! stage) to helium's recombination / ionization, so the charge each
   ! reaction moves is counted on both sides.  The He fractions in R_he are
-  ! those of the previous iterate (the lag nem carries); because an exchange
+  ! those of the previous iterate; because an exchange
   ! moves charge without changing n_e, the loop then also requires x_HI and
   ! x_HeII to have stopped moving before it exits.
   !
@@ -126,7 +142,8 @@ contains
   subroutine solve_ion_cell(gH, gHe1, gHe2, nH, T, caseA, &
                             xHI, xHeI, xHeII, ne, il, f_h_only, xHII, xHeIII, &
                             settled_out)
-    use species_mod, only : species_ne_prepare, species_metal_sums, n_elements
+    use species_mod, only : species_ne_prepare, species_metal_sums, n_elements, &
+                            metal_rates_type, metal_rates_at_electron_density
     use hei_metastable_mod, only : hei_triplet_rates_type, hei_triplet_rates, &
                                    hei_triplet_destruction, &
                                    hei_triplet_population, hei_phi3_rate
@@ -159,12 +176,13 @@ contains
     logical, intent(out), optional :: settled_out
     logical :: fixed_point_met
     real(kind=wp) :: aH, aHe2, aHe3, cH, cHe1, cHe2, yHe
+    type(metal_rates_type) :: metal_rates
     real(kind=wp) :: ne_old, xHe3, r1, r2
     real(kind=wp) :: nem, r_cx_in, r_cx_out
     real(kind=wp) :: k21, k12, k32, k23, rhe_in, rhe_out, xHI_old, xHeII_old
     real(kind=wp) :: xHe3_old
     real(kind=wp) :: gHt, gHe1t, dgHI, dgHeI, dh1, dh2, dh3
-    logical :: with_metal_ne, with_metal_cx, with_he_cx, with_sec, settled
+    logical :: with_metal_ne, with_metal_cx, with_he_cx, with_sec, settled, ne_settled
     logical :: with_meta, with_ots, with_heii_ots
     type(hei_triplet_rates_type) :: hr
     type(hei_ground_nodes_type)  :: gnodes
@@ -174,6 +192,8 @@ contains
     real(kind=wp) :: aHe2B, a1He, y_ots, s_gnd, s_exc
     real(kind=wp) :: phi3, r_pen, u3, num1, den1, gHe1b
     logical :: joint
+    type(metal_cascade_sums_type) :: cascade
+    real(kind=wp) :: ne_prev, dne_prev
     integer :: it
 
     !--- the two feedbacks are independent: counting the metal electrons is
@@ -311,28 +331,18 @@ contains
        end if
        !--- the stage densities the two charge-exchange sums need depend on
        !--- n_HI and n_HII through the charge-exchange terms of the cascade
-       !--- itself, so they are taken from the previous iterate of this fixed
-       !--- point — the same lag the electron sum carries.
-       !--- This lag is what nem carries.  It used to bind x_HI as well, and
-       !--- there it was the whole difficulty: substituting into hydrogen's
-       !--- balance with the charge-exchange terms lagged gives a map of slope
+       !--- itself.  Taking them from the previous iterate was the whole
+       !--- difficulty: substituting into hydrogen's balance with the charge-exchange terms lagged gives a map of slope
        !--- R_in/(R_in + alpha_H n_e), which tends to 1 in partially neutral
        !--- gas, so the exit test below was met only after 124 passes at
        !--- x_HII = 0.18, 239 at 0.10 and 1285 at 0.021 against the 200-pass
        !--- cap, and such a cell left this loop with x_HII high by ~8%.
        !--- hydrogen_ionization_balance removes that by solving the balance at
        !--- this n_e rather than substituting into it: one call now reaches the
-       !--- converged state to 3.6e-11 at every x_HII down to 0.02.  What
-       !--- remains lagged is only nem, whose own map is a long way from
-       !--- marginal (md/ION_BALANCE_CONVERGENCE_PLAN.md, S1 to S3).
-       if (with_metal_ne .or. with_metal_cx) then
-          call species_metal_sums(nH, ne_old, nH*xHI, nH*yH, &
-                                  nem, r_cx_in, r_cx_out)
-          if (.not. with_metal_cx) then
-             r_cx_in  = 0.0_wp
-             r_cx_out = 0.0_wp
-          end if
-       end if
+       !--- converged state to 3.6e-11 at every x_HII down to 0.02
+       !--- (md/ION_BALANCE_CONVERGENCE_PLAN.md, S1 to S3).
+       if (with_metal_ne .or. with_metal_cx) &
+          call metal_rates_at_electron_density(ne_old, metal_rates)
        if (with_meta) then
           !--- Penning ionization of H by He(2^3S), n_3 from this iterate's
           !--- n_e, x_HI and the previous iterate's helium (lagged, like the
@@ -344,8 +354,8 @@ contains
        !--- hydrogen's balance at this n_e (hydrogen_ionization_balance):
        !--- recombinations per H+ and ionizations per H0 other than the
        !--- metal charge exchange, which the root evaluates at each trial
-       !--- state when it is two-way and which otherwise enters here at the
-       !--- previous iterate (zero with metal_ne alone); the helium and
+       !--- state when it is two-way and which hydrogen's balance leaves out
+       !--- when it acts on the metals alone; the helium and
        !--- Penning terms are lagged (zero when their options are off), and
        !--- the on-the-spot cascades enter as the absolute source sfix plus
        !--- H0's share of the He II cascade at each trial.  Solved in the
@@ -353,21 +363,28 @@ contains
        !--- the ionization front, where it is ~1e-10 .. 1e-17.
        recH = aH*ne + rhe_in
        ionH = gHt + cH*ne + rhe_out + r_pen
-       if (.not. with_metal_cx) then
-          recH = recH + r_cx_in
-          ionH = ionH + r_cx_out
-       end if
        if (joint) then
           call joint_neutral_fractions()
        else if (with_metal_cx .or. with_ots .or. with_heii_ots) then
           call hydrogen_ionization_balance(nH, ne, recH, ionH, sfix, &
                   with_heii_ots, hnodes, yHe*nH*xHeI, yHe*nH*xHe3, &
-                  with_metal_cx, xHI, yH, u_prev)
+                  with_metal_cx, metal_rates, xHI, yH, u_prev, cascade)
        else if (recH + ionH > 0.0_wp) then
           xHI = recH/(recH + ionH)
           yH  = ionH/(recH + ionH)
        else
           xHI = 1.0_wp;  yH = 0.0_wp
+       end if
+       !--- the metal electrons, and with two-way exchange its sums, at the
+       !--- hydrogen just solved: returned by its root where that evaluated
+       !--- the cascade last at the solution, computed here otherwise
+       if (with_metal_cx .and. .not. joint) then
+          nem = cascade%electrons
+          r_cx_in = cascade%h_recombination
+       else if (with_metal_ne .or. with_metal_cx) then
+          call species_metal_sums(nH, nH*xHI, nH*yH, metal_rates, &
+                                  nem, r_cx_in, r_cx_out)
+          if (.not. with_metal_cx) r_cx_in = 0.0_wp
        end if
        !--- r1 = He+/He0, r2 = He++/He+.  Cap at 1e150 (physical values stay
        !--- below ~1e15 given the ne floor) so r1*r2 cannot overflow to Inf
@@ -423,14 +440,14 @@ contains
        end if
        ne = nH * (yH + yHe*(xHeII + 2.0_wp*xHe3))
        if (with_metal_ne) ne = ne + nem
-       ne = max(0.5_wp*(ne + ne_old), NE_FLOOR_PER_H*nH)
-       settled = .true.
+       call next_electron_density(it, ne_old, ne, nH, ne_prev, dne_prev, ne_settled)
+       settled = ne_settled
        if (with_he_cx .or. with_sec .or. with_meta .or. with_ots &
-           .or. with_heii_ots) settled = &
+           .or. with_heii_ots) settled = settled .and. &
           hydrogen_settled() &
           .and. abs(xHeII - xHeII_old) <= 1.0e-10_wp*xHeII + tiny(1.0_wp) &
           .and. abs(xHe3 - xHe3_old) <= 1.0e-10_wp*xHe3 + tiny(1.0_wp)
-       if (abs(ne - ne_old) <= 1.0e-10_wp*ne .and. settled) then
+       if (settled) then
           fixed_point_met = .true.
           exit
        end if
@@ -592,7 +609,7 @@ contains
       else
          call hydrogen_ionization_balance(nH, ne, recH, ionH, sfix, &
                  .true., hnodes, yHe*nH*xHeI, yHe*nH*xHe3, &
-                 with_metal_cx, xHI, yH, u_prev)
+                 with_metal_cx, metal_rates, xHI, yH, u_prev)
       end if
       call heii_on_the_spot_sources(hnodes, ne, nH*xHI, yHe*nH*xHeI, &
            yHe*nH*xHeII, yHe*nH*xHe3, y_h, y_he, s_h, s_he, s_ho)
@@ -786,11 +803,14 @@ contains
   !     x_HII (rec + R_in) = x_HI (ion + R_out) + s ,
   !
   !   rec    recombinations per H+ other than the metal charge exchange:
-  !          alpha_H n_e + R_he_in (+ the lagged R_cx_in when not metal_cx)
+  !          alpha_H n_e + R_he_in
   !   ion    ionizations per H0 other than it: Gamma_H + C_H n_e + R_he_out
-  !          + Penning (+ the lagged R_cx_out when not metal_cx)
+  !          + Penning
   !   R_in, R_out   the metal charge-exchange sums at the trial n_HI, n_HII
-  !          (species_metal_sums) when metal_cx, else zero
+  !          when metal_cx, else zero, without the exchanges that the reverse
+  !          reaction undoes: the balance of the metal stages is added to
+  !          hydrogen's, so that they cancel in the equations and not in the
+  !          numbers (species_metal_sums, r_net_in and r_net_out)
   !   s      the on-the-spot excited cascades that only H0 absorbs:
   !          s1 (the He I cascade) plus, with with_heii, H0's share of the
   !          He II cascade at the trial n_HI, which turns on steeply as n(H0)
@@ -801,10 +821,16 @@ contains
   ! follow to full relative precision,
   !     x_HI = 1/(1 + e^u),   x_HII = 1/(1 + e^-u),
   ! and the residual compares the two sides as the logarithm of their ratio,
-  !     G(u) = ln[x_HII (rec + R_in)] - ln[x_HI (ion + R_out) + s] ,
-  ! which is u - u* for constant rates, so a unit-slope step from the
+  !     G(u) = ln[x_HII (rec + R_in)] - ln[x_HI (ion + R_out) + s]
+  !          = u + ln[(rec + R_in)/(ion + R_out + s/x_HI)] ,
+  ! which is u - u* for constant rates and s = 0, so a unit-slope step from the
   ! previous iterate's u lands on the root, and Illinois keeps the bracket
   ! once one is found.
+  !
+  ! The search ends when the secant through the last two trials puts the
+  ! root within TOL_U = 1e-12 of the last one (a relative error of 1e-12 in
+  ! n_HII/n_HI; the passes of solve_ion_cell are compared at 1e-10), or when
+  ! |G| <= TOL_G, the rounding of G.
   !
   ! Why not x_HI on [0,1], as until 2026-09-26.  That residual,
   ! x (ion + rec + R_in + R_out) - (rec + R_in) + s, has terms of size R_in
@@ -817,8 +843,13 @@ contains
   ! x_HII ~ 1e-10 and as exactly 0 or ~1e-12 at x_HII ~ 1e-16, the damped
   ! n_e loop of solve_ion_cell never settled (200-pass cap, |dn_e|/n_e up
   ! to 1 at exit), and n_e and the metal stages of those leaves changed by
-  ! up to 97% with the rank count.  In u nothing cancels against the terms:
-  ! the residual loses only the four digits of the exchange balance.
+  ! up to 97% with the rank count.
+  !
+  ! Why not the whole exchange sums, as until 2026-12-23.  In gas almost
+  ! without ionization the two sums agree to more digits than a number
+  ! carries.  At 3000 K, n_H = 1 cm^-3 and an ionization rate of H0 below
+  ! 1e-45 s^-1 every x_HII then met the balance, and x_HII stayed at its
+  ! starting value of 1e-15 where the solution is 4e-20 to 3e-17.
   !
   ! Bracket and limits.  G rises with u (x_HII rises, and s and R_out fall
   ! with n_HI); on [U_LO, U_HI] = [-700, 700] (x_HII or x_HI down to 1e-304):
@@ -836,19 +867,27 @@ contains
   ! state (md/ION_BALANCE_CONVERGENCE_PLAN.md, S1 to S3).
   !=========================================================================
   subroutine hydrogen_ionization_balance(nH, ne, rec, ion, s1, with_heii, g, &
-       nHeI, nHeIII, metal_cx, xHI, xHII, u_start)
-    use species_mod, only : species_metal_sums
+       nHeI, nHeIII, metal_cx, metal_rates, xHI, xHII, u_start, cascade)
+    use species_mod, only : species_metal_sums, metal_rates_type
     use heii_recombination_photons_mod, only : heii_ots_nodes_type, &
                                                heii_cascade_to_H
     real(kind=wp),             intent(in)  :: nH, ne, rec, ion, s1, nHeI, nHeIII
     logical,                   intent(in)  :: with_heii, metal_cx
     type(heii_ots_nodes_type), intent(in)  :: g
+    !--- the cascade's rates at ne, used only with metal_cx
+    type(metal_rates_type),    intent(in)  :: metal_rates
     real(kind=wp),             intent(out) :: xHI, xHII
     !--- ln(n_HII/n_HI) of the previous iterate: the bracket is searched
     !--- outward from it instead of spanning [U_LO, U_HI]
     real(kind=wp),             intent(in), optional :: u_start
+    !--- the metal electrons and exchange sums at the returned state (zero
+    !--- without metal_cx)
+    type(metal_cascade_sums_type), intent(out), optional :: cascade
     real(kind=wp), parameter :: U_LO = -700.0_wp, U_HI = 700.0_wp
-    real(kind=wp), parameter :: TOL_G = 1.0e-14_wp
+    real(kind=wp), parameter :: TOL_G = 1.0e-14_wp, TOL_U = 1.0e-12_wp
+    !--- the value of G where nothing ionizes H (its logarithm is infinite);
+    !--- its products with a step in u or with another G stay finite
+    real(kind=wp), parameter :: G_NO_IONIZATION = 1.0e100_wp
     real(kind=wp) :: ua, ub, ux, Ga, Gb, Gx, h
     integer :: k
     logical :: bracketed
@@ -856,8 +895,9 @@ contains
     bracketed = .false.
     if (present(u_start)) then
        !--- from the previous iterate: a unit-slope step (G = u - u* for
-       !--- constant rates), then secant extrapolation, growing at least 2x
-       !--- and at most 100x a step, until G changes sign
+       !--- constant rates), then secant extrapolation until G changes sign
+       !--- or the root is reached.  A step that left more than a tenth of G
+       !--- is followed by one at least 2x as long; none grows more than 100x
        ua = min(max(u_start, U_LO), U_HI)
        Ga = residual(ua)
        if (abs(Ga) <= TOL_G) then
@@ -868,6 +908,10 @@ contains
        do k = 1, 40
           ub = min(max(ua + h, U_LO), U_HI)
           Gb = residual(ub)
+          if (root_reached(ua, Ga, ub, Gb)) then
+             call fractions(ub)
+             return
+          end if
           if (Ga*Gb <= 0.0_wp) then
              bracketed = .true.
              exit
@@ -875,8 +919,9 @@ contains
           if (ub == U_LO .or. ub == U_HI) exit
           if (Gb /= Ga) then
              h = -Gb*(ub - ua)/(Gb - Ga)
-             h = sign(min(max(abs(h), 2.0_wp*abs(ub - ua)), &
-                          100.0_wp*abs(ub - ua)), h)
+             if (abs(Gb) > 0.1_wp*abs(Ga)) &
+                h = sign(max(abs(h), 2.0_wp*abs(ub - ua)), h)
+             h = sign(min(abs(h), 100.0_wp*abs(ub - ua)), h)
           else
              h = 2.0_wp*(ub - ua)
           end if
@@ -885,6 +930,10 @@ contains
     end if
     if (.not. bracketed) then
        ua = U_LO;  Ga = residual(ua)
+       if (Ga >= G_NO_IONIZATION) then
+          xHI = 1.0_wp;  xHII = 0.0_wp
+          return
+       end if
        if (Ga >= 0.0_wp) then       ! x_HII below 1e-304
           call fractions(U_LO)
           return
@@ -905,7 +954,7 @@ contains
        ux = ub - Gb*(ub - ua)/(Gb - Ga)
        ux = min(max(ux, min(ua, ub)), max(ua, ub))
        Gx = residual(ux)
-       if (abs(Gx) <= TOL_G) exit
+       if (ux == ub .or. root_reached(ub, Gb, ux, Gx)) exit
        if (abs(ub - ua) <= 1.0e-13_wp*max(1.0_wp, abs(ux))) exit
        if (Gx*Gb < 0.0_wp) then
           ua = ub;  Ga = Gb
@@ -918,7 +967,17 @@ contains
 
   contains
 
-    !--- x_HI and x_HII at u, each to full relative precision
+    !--- the trial (un, Gn) is the root to the tolerance: the secant through
+    !--- it and the trial before it, (uo, Go), crosses zero within TOL_U
+    logical function root_reached(uo, Go, un, Gn)
+      real(kind=wp), intent(in) :: uo, Go, un, Gn
+      root_reached = abs(Gn) <= TOL_G .or. &
+                     (un /= uo .and. abs(Gn*(un - uo)) <= TOL_U*abs(Gn - Go))
+    end function root_reached
+
+    !--- x_HI and x_HII at u, each to full relative precision; every return
+    !--- follows the residual of the same u, whose sums go with them (at the
+    !--- absorption limit, those of x_HI = e^-700)
     subroutine fractions(u)
       real(kind=wp), intent(in) :: u
       real(kind=wp) :: e
@@ -930,27 +989,32 @@ contains
       end if
     end subroutine fractions
 
-    !--- G(u); the logarithms of x_HI and x_HII are taken from u itself, so
-    !--- neither side underflows at the ends of the bracket (rec + R_in >=
-    !--- alpha_H n_e > 0 by the n_e floor)
+    !--- G(u) (rec + R_in >= alpha_H n_e > 0 by the n_e floor).  Toward the
+    !--- ends of the bracket the logarithms of x_HI and x_HII are taken from
+    !--- u itself, so neither side underflows
     real(kind=wp) function residual(u) result(r)
       real(kind=wp), intent(in) :: u
-      real(kind=wp) :: nem, rin, rout, s, l1, lnHI, lnHII
+      real(kind=wp) :: nem, r_cx_in, r_cx_out, rin, rout, s, l1, lnHI, lnHII
       call fractions(u)
+      nem = 0.0_wp;  r_cx_in = 0.0_wp;  r_cx_out = 0.0_wp;  rin = 0.0_wp;  rout = 0.0_wp
+      if (metal_cx) call species_metal_sums(nH, nH*xHI, nH*xHII, metal_rates, &
+                            nem, r_cx_in, r_cx_out, r_net_in=rin, r_net_out=rout)
+      if (present(cascade)) cascade = metal_cascade_sums_type(nem, r_cx_in, r_cx_out)
+      s = s1
+      if (with_heii) s = s + heii_cascade_to_H(g, ne, nH*xHI, nHeI, nHeIII)/nH
+      if (xHI > 1.0e-150_wp .and. ion + rout + s > 1.0e-250_wp) then
+         r = u + log((rec + rin)/(ion + rout + s/xHI))
+         return
+      end if
       l1    = log(1.0_wp + exp(-abs(u)))
       lnHII = min(u, 0.0_wp) - l1
       lnHI  = min(-u, 0.0_wp) - l1
-      rin = 0.0_wp;  rout = 0.0_wp
-      if (metal_cx) call species_metal_sums(nH, ne, nH*xHI, nH*xHII, &
-                                            nem, rin, rout)
-      s = s1
-      if (with_heii) s = s + heii_cascade_to_H(g, ne, nH*xHI, nHeI, nHeIII)/nH
       if (s > 0.0_wp) then
          r = lnHII + log(rec + rin) - log(xHI*(ion + rout) + s)
       else if (ion + rout > 0.0_wp) then
          r = lnHII + log(rec + rin) - (lnHI + log(ion + rout))
       else
-         r = huge(1.0_wp)          ! nothing ionizes H
+         r = G_NO_IONIZATION
       end if
     end function residual
   end subroutine hydrogen_ionization_balance
@@ -961,8 +1025,8 @@ contains
   !     n_e = n_e(H,He) + sum_el n_H A_el sum_i (i-1) f_i(n_e)
   ! The metal stage fractions f_i depend on n_e themselves (recombination
   ! goes as n_e alpha), so this is a scalar fixed point, solved with the
-  ! same damped iteration and tolerance solve_ion_cell uses for its own
-  ! n_e closure.  A single evaluation of the metal term at the H/He-only
+  ! same steps and tolerance solve_ion_cell uses for its own n_e closure
+  ! (next_electron_density).  A single evaluation of the metal term at the H/He-only
   ! electron density is NOT the solution: beyond the ionization front the
   ! H/He term vanishes, so that argument is the n_e -> 0 limit in which
   ! nothing can recombine and every low-IP metal comes out fully ionized.
@@ -985,7 +1049,8 @@ contains
     use species_mod, only : species_ne_prepare, species_ne_cached
     integer,       intent(in) :: il
     real(kind=wp), intent(in) :: T, nH, ne_HHe, xHI, xHII, ne_seed
-    real(kind=wp) :: ne_old, nHI, nHII
+    real(kind=wp) :: ne_old, nHI, nHII, ne_prev, dne_prev
+    logical :: ne_settled
     integer :: it
 
     call species_ne_prepare(il, T)
@@ -995,17 +1060,65 @@ contains
     do it = 1, 200
        ne_old = ne
        ne = ne_HHe + species_ne_cached(nH, ne_old, nHI, nHII)
-       ne = max(0.5_wp*(ne + ne_old), NE_FLOOR_PER_H*nH)
-       if (abs(ne - ne_old) <= 1.0e-10_wp*ne) exit
+       call next_electron_density(it, ne_old, ne, nH, ne_prev, dne_prev, ne_settled)
+       if (ne_settled) exit
     end do
   end function charge_neutrality_ne
+
+  !=========================================================================
+  ! The next iterate of the charge-neutrality fixed point n_e = g(n_e).
+  !   ne_old          the n_e of this pass
+  !   ne              in: g(ne_old), the electrons of the stages balanced at
+  !                   ne_old; out: the n_e of the next pass
+  !   ne_prev, dne_prev   ne_old and g(ne_old) - ne_old of the pass before
+  !                   (set here)
+  !   settled         |g(ne_old) - ne_old| <= 2e-10 n_e, or n_e at its floor
+  !
+  ! Secant step on D(n_e) = g(n_e) - n_e.  More electrons recombine more
+  ! ions, so g falls with n_e (metals locked to hydrogen by charge exchange
+  ! make it rise, by less than n_e does) and D falls.  The slope is -2, i.e.
+  ! the mean of n_e and g(n_e), in the first pass, where the secant slope is
+  ! outside [-100, -0.05], where the last step did not halve D, and after 20
+  ! passes; g also depends on the previous iterate through the terms
+  ! solve_ion_cell lags, and the mean is the step that does not amplify
+  ! that.  The mean alone only halves the error in a pass (29 passes for a
+  ! temperature trial in the 128^3 cloud, 8 with the secant).
+  !=========================================================================
+  pure subroutine next_electron_density(pass, ne_old, ne, nH, ne_prev, dne_prev, settled)
+    integer,       intent(in)    :: pass
+    real(kind=wp), intent(in)    :: ne_old, nH
+    real(kind=wp), intent(inout) :: ne, ne_prev, dne_prev
+    logical,       intent(out)   :: settled
+    real(kind=wp), parameter :: MEAN_SLOPE = -2.0_wp
+    real(kind=wp) :: dne, slope
+
+    dne = ne - ne_old
+    slope = MEAN_SLOPE
+    if (pass > 1 .and. pass <= 20) then
+       if (ne_old /= ne_prev .and. abs(dne) <= 0.5_wp*abs(dne_prev)) then
+          slope = (dne - dne_prev)/(ne_old - ne_prev)
+          if (slope < -100.0_wp .or. slope > -0.05_wp) slope = MEAN_SLOPE
+       end if
+    end if
+    ne_prev = ne_old;  dne_prev = dne
+    ne = ne_old - dne/slope
+    if (slope /= MEAN_SLOPE) ne = min(max(ne, 0.1_wp*ne_old), 10.0_wp*ne_old)
+    ne = max(ne, NE_FLOOR_PER_H*nH)
+    settled = abs(dne) <= 2.0e-10_wp*ne .or. ne == ne_old
+  end subroutine next_electron_density
 
   !=========================================================================
   ! Relative residual of hydrogen's ionization balance on the WRITTEN state
   ! of leaf il, including both charge-exchange terms:
   !
   !   eps = | n_HI (Gamma_H + C_H n_e + R_cx_out) - (alpha_H n_e + R_cx_in) n_HII |
-  !         / [ n_HI (Gamma_H + C_H n_e + R_cx_out) ]
+  !         / the larger of the two sides
+  !
+  ! (0 where they balance, 1 where one of them is absent: a leaf that nothing
+  ! ionizes and that still recombines under par%ion_relax < 1)
+  ! with the metal R_cx of hydrogen_ionization_balance, i.e. without the
+  ! exchanges that the reverse reaction undoes, which would hide an open
+  ! balance in neutral gas.
   !
   ! Inside solve_ion_cell the two sides of every charge-exchange pair are
   ! formed from the same cached coefficients and the same stage densities, so
@@ -1027,19 +1140,23 @@ contains
   !=========================================================================
   real(kind=wp) function hydrogen_balance_residual(il, T, nH, xHI, xHII, ne) &
                                                   result(eps)
-    use species_mod, only : species_ne_prepare, species_metal_sums, n_elements
+    use species_mod, only : species_ne_prepare, species_metal_sums, n_elements, &
+                            metal_rates_type, metal_rates_at_electron_density
     integer,       intent(in) :: il
     real(kind=wp), intent(in) :: T, nH, xHI, xHII, ne
     real(kind=wp) :: aH, cH, nHI, nHII, nem, r_cx_in, r_cx_out, loss, gain
+    real(kind=wp) :: r_all_in, r_all_out
     real(kind=wp) :: dgHI, dgHeI, dh1, dh2, dh3, s_only
+    type(metal_rates_type) :: metal_rates
 
     r_cx_in  = 0.0_wp
     r_cx_out = 0.0_wp
     if (par%use_metals .and. n_elements > 0 .and. &
         trim(par%charge_exchange) == 'two_way') then
        call species_ne_prepare(il, T)
-       call species_metal_sums(nH, ne, nH*xHI, nH*xHII, &
-                               nem, r_cx_in, r_cx_out)
+       call metal_rates_at_electron_density(ne, metal_rates)
+       call species_metal_sums(nH, nH*xHI, nH*xHII, metal_rates, &
+                 nem, r_all_in, r_all_out, r_net_in=r_cx_in, r_net_out=r_cx_out)
     end if
     if (trim(par%recombination_continuum) /= 'on_the_spot') then
        aH = alphaA_HII(T)
@@ -1114,7 +1231,7 @@ contains
     !--- shows it (heii_recombination_photons_mod, "Absorption limit")
     gain = (aH*ne + r_cx_in)*nHII
     loss = loss + s_only
-    eps  = abs(loss - gain) / max(loss, tinest)
+    eps  = abs(loss - gain) / max(loss, gain, tinest)
   end function hydrogen_balance_residual
 
   !=========================================================================
@@ -1126,26 +1243,45 @@ contains
   subroutine hydrogen_balance_residual_grid(eps_max, eps_vol)
     use mpi
     use cellinfo_mod, only : leaf_volume
+    use cell_blocks_mod, only : cell_block_count, cell_block_limits
     implicit none
     real(kind=wp), intent(out) :: eps_max, eps_vol
-    real(kind=wp) :: eps, vol, sums(2)
-    integer :: il, ierr
+    real(kind=wp) :: eps, vol, sums(2), largest, part(2)
+    real(kind=wp), allocatable :: block_max(:), block_sums(:,:)
+    integer :: first, stride, nblock, ib, block_first, block_last, il, ierr
 
     !--- every rank evaluates its own leaves (gas_state_mod, "Where the cell
     !--- solves run"); the sums and the maximum are reduced over
     !--- MPI_COMM_WORLD and global rank 0's values broadcast
+    first  = gas_leaf_owner_first()
+    stride = gas_leaf_owner_stride()
+    nblock = cell_block_count(first, gas_nleaf, stride)
+    allocate(block_max(nblock), block_sums(2, nblock))
+    !$omp parallel do schedule(dynamic, 1) &
+    !$omp private(ib, block_first, block_last, il, eps, vol, largest, part)
+    do ib = 1, nblock
+       call cell_block_limits(first, gas_nleaf, stride, ib, block_first, block_last)
+       largest = 0.0_wp;  part = 0.0_wp
+       do il = block_first, block_last, stride
+          if (gas_nH(il) <= 0.0_wp) cycle
+          if (gas_xHII(il) <= 0.0_wp) cycle
+          eps = hydrogen_balance_residual(il, gas_Te(il), gas_nH(il), &
+                                          gas_xHI(il), gas_xHII(il), gas_ne(il))
+          largest = max(largest, eps)
+          vol = leaf_volume(il)
+          part(1) = part(1) + vol*eps
+          part(2) = part(2) + vol
+       end do
+       block_max(ib) = largest;  block_sums(:,ib) = part
+    end do
+    !$omp end parallel do
     eps_max = 0.0_wp
     sums = 0.0_wp
-    do il = gas_leaf_owner_first(), gas_nleaf, gas_leaf_owner_stride()
-       if (gas_nH(il) <= 0.0_wp) cycle
-       if (gas_xHII(il) <= 0.0_wp) cycle
-       eps = hydrogen_balance_residual(il, gas_Te(il), gas_nH(il), &
-                                       gas_xHI(il), gas_xHII(il), gas_ne(il))
-       eps_max = max(eps_max, eps)
-       vol = leaf_volume(il)
-       sums(1) = sums(1) + vol*eps
-       sums(2) = sums(2) + vol
+    do ib = 1, nblock
+       eps_max = max(eps_max, block_max(ib))
+       sums = sums + block_sums(:,ib)
     end do
+    deallocate(block_max, block_sums)
     call MPI_ALLREDUCE(MPI_IN_PLACE, eps_max, 1, MPI_DOUBLE_PRECISION, MPI_MAX, &
                        MPI_COMM_WORLD, ierr)
     call MPI_ALLREDUCE(MPI_IN_PLACE, sums, 2, MPI_DOUBLE_PRECISION, MPI_SUM, &
@@ -1154,6 +1290,23 @@ contains
     call MPI_BCAST(eps_max, 1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
     call MPI_BCAST(eps_vol, 1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
   end subroutine hydrogen_balance_residual_grid
+
+  !=========================================================================
+  ! The state fraction stored after a solve: (1 - w) old + w new, w =
+  ! par%ion_relax.  Without under-relaxation (w = 1) the new value itself: the
+  ! compiler may evaluate the sum as old + w (new - old), whose rounding error
+  ! belongs to old.  Until 2026-12-23 an x_HII of 2.55e-17 after an x_HII of
+  ! order 0.1 was stored as 2^-55 = 2.78e-17, and the n_e of such a leaf could
+  ! come out as 5e-18 instead of 4e-12 cm^-3.
+  !=========================================================================
+  elemental real(kind=wp) function under_relaxed(old, new, w) result(x)
+    real(kind=wp), intent(in) :: old, new, w
+    if (w >= 1.0_wp) then
+       x = new
+    else
+       x = (1.0_wp - w)*old + w*new
+    end if
+  end function under_relaxed
 
   !=========================================================================
   ! Returns both convergence measures (par%conv_crit picks which gates the
@@ -1171,100 +1324,54 @@ contains
   subroutine gas_equilibrium_update(max_dx, dx_vol, dhe_vol, drift_vol, &
                                     xhi_counts, dx_signed_at_max)
     use mpi
-    use octree_mod, only : amr_grid
-    use cellinfo_mod, only : leaf_volume
+    use cell_blocks_mod, only : cell_block_count, cell_block_limits
+    use rank_sum_mod, only : largest_change_over_ranks
     implicit none
     real(kind=wp), intent(out) :: max_dx, dx_vol, dhe_vol(2), drift_vol(3)
     integer,       intent(out) :: xhi_counts(3)
     !--- the signed change of x_HII in the cell that holds max_dx (the
     !--- 'cell' floor stop)
     real(kind=wp), intent(out), optional :: dx_signed_at_max
-    real(kind=wp) :: dcell, dx_signed, maxloc_pair(2)
-
-    real(kind=wp) :: T, yHe, w, vol, sums(9)
-    real(kind=wp) :: nH, ne, xHI, xHeI, xHeII, xHeIII, xHII
-    !--- the new state of the leaf, stored over the old one after its measures
-    real(kind=wp) :: xHI_new, xHII_new, xHeI_new, xHeII_new, xHeIII_new, ne_new
+    real(kind=wp) :: dx_signed, w, sums(9)
+    integer :: leaf_max
     logical :: caseA
-    integer :: il, ierr
+    type(equilibrium_measures_type), allocatable :: blocks(:)
+    integer :: first, stride, nblock, ib, block_first, block_last, ierr
 
-    T   = par%te_fixed
-    yHe = par%abund_He
     w   = par%ion_relax
     caseA = trim(par%recombination_continuum) /= 'on_the_spot'
 
     !--- every rank solves its own leaves (gas_state_mod, "Where the cell
-    !--- solves run"; until 2026-09-26 each node's rank 0 solved all of them
-    !--- alone) and stores each one in place once its change measures are
+    !--- solves run") and stores each one in place once its change measures are
     !--- formed; a cell solve reads the state of its own leaf only.
-    call gas_state_update_begin()
 
     dx_signed = 0.0_wp
+    leaf_max = 0
     max_dx  = 0.0_wp
     sums    = 0.0_wp
     xhi_counts = 0
-    do il = gas_leaf_owner_first(), gas_nleaf, gas_leaf_owner_stride()
-       nH = gas_nH(il)
-       if (nH <= 0.0_wp) then
-          gas_ne(il) = 0.0_wp
-          cycle
-       end if
-
-       xHI = gas_xHI(il);  xHII = gas_xHII(il)
-       xHeI = gas_xHeI(il);  xHeII = gas_xHeII(il);  xHeIII = gas_xHeIII(il)
-       call solve_ion_cell(gamma_HI(il), gamma_HeI(il), gamma_HeII(il), &
-                           nH, T, caseA, xHI, xHeI, xHeII, ne, il, &
-                           xHII=xHII, xHeIII=xHeIII)
-
-       !--- under-relaxation toward the solved state (every fraction, each to
-       !--- its own precision).
-       xHI_new    = (1.0_wp - w)*gas_xHI(il)    + w*xHI
-       xHII_new   = (1.0_wp - w)*gas_xHII(il)   + w*xHII
-       xHeI_new   = (1.0_wp - w)*gas_xHeI(il)   + w*xHeI
-       xHeII_new  = (1.0_wp - w)*gas_xHeII(il)  + w*xHeII
-       xHeIII_new = (1.0_wp - w)*gas_xHeIII(il) + w*xHeIII
-       ne_new = nH * (xHII_new + yHe*(xHeII_new + 2.0_wp*xHeIII_new))
-       !--- metal electrons in the written state (par%metal_ne), solved
-       !--- self-consistently: the stage fractions depend on n_e, so the
-       !--- closure has to be iterated at the under-relaxed H/He state, not
-       !--- evaluated once at the H/He-only electron density.
-       if (par%metal_ne .and. par%use_metals) then
-          block
-            use species_mod, only : n_elements
-            if (n_elements > 0) ne_new = &
-               charge_neutrality_ne(il, T, nH, ne_new, xHI_new, xHII_new, ne)
-          end block
-       end if
-       call neutral_hydrogen_convergence_count(gas_xHI(il), xHI_new, &
-                                               band_path_luminosity(il) > 0.0_wp, &
-                                               xhi_counts)
-       dcell = xHII_new - gas_xHII(il)
-       if (abs(dcell) > max_dx) then
-          max_dx = abs(dcell);  dx_signed = dcell
-       end if
-       vol = leaf_volume(il)
-       sums(1) = sums(1) + vol*abs(xHII_new - gas_xHII(il))
-       sums(2) = sums(2) + vol*xHII_new
-       sums(3) = sums(3) + vol*abs(xHeI_new - gas_xHeI(il))
-       sums(4) = sums(4) + vol*(xHeII_new + xHeIII_new)
-       sums(5) = sums(5) + vol*abs(xHeIII_new - gas_xHeIII(il))
-       sums(6) = sums(6) + vol*xHeIII_new
-       sums(7) = sums(7) + vol*(xHII_new - gas_xHII(il))
-       sums(8) = sums(8) + vol*(gas_xHeI(il) - xHeI_new)
-       sums(9) = sums(9) + vol*(xHeIII_new - gas_xHeIII(il))
-       !--- the measures of this leaf are formed: its new state replaces the old
-       gas_xHI(il) = xHI_new;  gas_xHII(il) = xHII_new
-       gas_xHeI(il) = xHeI_new;  gas_xHeII(il) = xHeII_new;  gas_xHeIII(il) = xHeIII_new
-       gas_ne(il) = ne_new
+    first  = gas_leaf_owner_first()
+    stride = gas_leaf_owner_stride()
+    nblock = cell_block_count(first, gas_nleaf, stride)
+    allocate(blocks(nblock))
+    !$omp parallel do schedule(dynamic, 1) private(ib, block_first, block_last)
+    do ib = 1, nblock
+       call cell_block_limits(first, gas_nleaf, stride, ib, block_first, block_last)
+       call equilibrium_solve_leaves(block_first, block_last, stride, caseA, w, blocks(ib))
     end do
-    !--- the maximum with the rank that holds it (lowest rank on a tie), and
-    !--- the signed change there from that rank
-    maxloc_pair = [max_dx, real(mpar%p_rank, wp)]
-    call MPI_ALLREDUCE(MPI_IN_PLACE, maxloc_pair, 1, MPI_2DOUBLE_PRECISION, &
-                       MPI_MAXLOC, MPI_COMM_WORLD, ierr)
-    max_dx = maxloc_pair(1)
-    call MPI_BCAST(dx_signed, 1, MPI_DOUBLE_PRECISION, nint(maxloc_pair(2)), &
-                   MPI_COMM_WORLD, ierr)
+    !$omp end parallel do
+    do ib = 1, nblock
+       if (blocks(ib)%max_change > max_dx) then
+          max_dx    = blocks(ib)%max_change
+          dx_signed = blocks(ib)%signed_change
+          leaf_max  = blocks(ib)%leaf
+       end if
+       sums       = sums       + blocks(ib)%sums
+       xhi_counts = xhi_counts + blocks(ib)%xhi_counts
+    end do
+    deallocate(blocks)
+    !--- the maximum of the grid, and the signed change in its leaf
+    call largest_change_over_ranks(max_dx, leaf_max, dx_signed)
     if (present(dx_signed_at_max)) dx_signed_at_max = dx_signed
     call MPI_ALLREDUCE(MPI_IN_PLACE, sums, 9, MPI_DOUBLE_PRECISION, MPI_SUM, &
                        MPI_COMM_WORLD, ierr)
@@ -1283,6 +1390,82 @@ contains
     call MPI_BCAST(dhe_vol, 2, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
     call MPI_BCAST(drift_vol, 3, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
   end subroutine gas_equilibrium_update
+
+  !=========================================================================
+  ! The ionization solve at par%te_fixed of the leaves first, first+stride,
+  ! ... <= last, each stored over its old state once its change measures are
+  ! added to m.  A leaf's solve reads the state of that leaf only, so several
+  ! threads may run this for different leaves at once.
+  !=========================================================================
+  subroutine equilibrium_solve_leaves(first, last, stride, caseA, w, m)
+    use cellinfo_mod, only : leaf_volume
+    integer,       intent(in) :: first, last, stride
+    logical,       intent(in) :: caseA
+    real(kind=wp), intent(in) :: w                    ! par%ion_relax
+    type(equilibrium_measures_type), intent(inout) :: m
+    real(kind=wp) :: T, yHe, vol, dcell
+    real(kind=wp) :: nH, ne, xHI, xHeI, xHeII, xHeIII, xHII
+    !--- the new state of the leaf, stored over the old one after its measures
+    real(kind=wp) :: xHI_new, xHII_new, xHeI_new, xHeII_new, xHeIII_new, ne_new
+    integer :: il
+
+    T   = par%te_fixed
+    yHe = par%abund_He
+    do il = first, last, stride
+       nH = gas_nH(il)
+       if (nH <= 0.0_wp) then
+          gas_ne(il) = 0.0_wp
+          cycle
+       end if
+
+       xHI = gas_xHI(il);  xHII = gas_xHII(il)
+       xHeI = gas_xHeI(il);  xHeII = gas_xHeII(il);  xHeIII = gas_xHeIII(il)
+       call solve_ion_cell(gamma_HI(il), gamma_HeI(il), gamma_HeII(il), &
+                           nH, T, caseA, xHI, xHeI, xHeII, ne, il, &
+                           xHII=xHII, xHeIII=xHeIII)
+
+       !--- under-relaxation toward the solved state (every fraction, each to
+       !--- its own precision).
+       xHI_new    = under_relaxed(gas_xHI(il), xHI, w)
+       xHII_new   = under_relaxed(gas_xHII(il), xHII, w)
+       xHeI_new   = under_relaxed(gas_xHeI(il), xHeI, w)
+       xHeII_new  = under_relaxed(gas_xHeII(il), xHeII, w)
+       xHeIII_new = under_relaxed(gas_xHeIII(il), xHeIII, w)
+       ne_new = nH * (xHII_new + yHe*(xHeII_new + 2.0_wp*xHeIII_new))
+       !--- metal electrons in the written state (par%metal_ne), solved
+       !--- self-consistently: the stage fractions depend on n_e, so the
+       !--- closure has to be iterated at the under-relaxed H/He state, not
+       !--- evaluated once at the H/He-only electron density.
+       if (par%metal_ne .and. par%use_metals) then
+          block
+            use species_mod, only : n_elements
+            if (n_elements > 0) ne_new = &
+               charge_neutrality_ne(il, T, nH, ne_new, xHI_new, xHII_new, ne)
+          end block
+       end if
+       call neutral_hydrogen_convergence_count(gas_xHI(il), xHI_new, &
+                                               packet_crossed_leaf(il), &
+                                               m%xhi_counts)
+       dcell = xHII_new - gas_xHII(il)
+       if (abs(dcell) > m%max_change) then
+          m%max_change = abs(dcell);  m%signed_change = dcell;  m%leaf = il
+       end if
+       vol = leaf_volume(il)
+       m%sums(1) = m%sums(1) + vol*abs(xHII_new - gas_xHII(il))
+       m%sums(2) = m%sums(2) + vol*xHII_new
+       m%sums(3) = m%sums(3) + vol*abs(xHeI_new - gas_xHeI(il))
+       m%sums(4) = m%sums(4) + vol*(xHeII_new + xHeIII_new)
+       m%sums(5) = m%sums(5) + vol*abs(xHeIII_new - gas_xHeIII(il))
+       m%sums(6) = m%sums(6) + vol*xHeIII_new
+       m%sums(7) = m%sums(7) + vol*(xHII_new - gas_xHII(il))
+       m%sums(8) = m%sums(8) + vol*(gas_xHeI(il) - xHeI_new)
+       m%sums(9) = m%sums(9) + vol*(xHeIII_new - gas_xHeIII(il))
+       !--- the measures of this leaf are formed: its new state replaces the old
+       gas_xHI(il) = xHI_new;  gas_xHII(il) = xHII_new
+       gas_xHeI(il) = xHeI_new;  gas_xHeII(il) = xHeII_new;  gas_xHeIII(il) = xHeIII_new
+       gas_ne(il) = ne_new
+    end do
+  end subroutine equilibrium_solve_leaves
 
   !=========================================================================
   ! MOCASSIN's convergence measure of one leaf (MOCASSIN 2.02.73.2,
@@ -1307,11 +1490,11 @@ contains
   ! grid, below the Lyman limit too.  A cell with no hit returns before the
   ! test with lgConverged left at 0, and stays in the active-cell
   ! denominator.  MoCHII's counterpart, packet_crossed, is computed by the
-  ! caller as ion_score_mod::band_path_luminosity(il) > 0: band_path =
-  ! Sum path_lum over every segment scored in the leaf in this iteration's
+  ! caller as ion_score_mod::packet_crossed_leaf(il): true when any segment
+  ! was scored in the leaf in this iteration's
   ! transport (score_ion_path: source and diffuse packets, the direct edge
   ! walk and the sampled flights, the ionizing band and, with par%add_fuv,
-  ! the FUV band from par%efuv_min to the Lyman limit), reduced over the
+  ! the FUV band from par%efuv_min to the Lyman limit), on any of the
   ! ranks before the solve.  These are all the bands the gas iteration
   ! transports (the dust infrared band is transported only after it and is
   ! not scored there).  Remaining differences from lgHit: MoCHII has no

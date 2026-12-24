@@ -331,10 +331,12 @@ module sed_astrodust_mod
    ! fixes alone reproduce dbdis to <1% per band. Kept as a toggle for
    ! experiments.
    logical, save :: gd_photon_cutoff = .false.
-   ! The model state, emission_bin_power_cutoff, and diagnostic sums below
-   ! are shared module state. dust_emission is not reentrant: applications
-   ! must serialize simultaneous calls from host OpenMP threads. Internal
-   ! OpenMP loops remain supported. Set the option only between solves.
+   ! The model state and emission_bin_power_cutoff are shared module state:
+   ! set them only between solves. Host OpenMP threads may call dust_emission
+   ! at the same time for the same model with the 'heuristic' solver (MoCHII
+   ! v1.30: one leaf for each thread); it only reads that state, and each
+   ! thread has its own diagnostic sums below. This is a change of the MoCHII
+   ! copy, not of the SEDust upstream, where such calls must be serialized.
    ! Heuristic stochastic emission may omit bins whose P(T)*kappB(T)
    ! is below this fraction of the grain's largest bin power. Zero is exact.
    ! The approximation applies only to the emission sum, never to calc_P.
@@ -346,6 +348,8 @@ module sed_astrodust_mod
    real(wp), save :: emission_bin_power_skipped = 0.0_wp
    real(wp), save :: emission_bin_power_weighted_total = 0.0_wp
    real(wp), save :: emission_bin_power_weighted_skipped = 0.0_wp
+   !$omp threadprivate(emission_bin_power_total, emission_bin_power_skipped, &
+   !$omp&              emission_bin_power_weighted_total, emission_bin_power_weighted_skipped)
    real(wp), parameter :: HC_ERG_UM = 6.62606957e-27_wp * 2.99792458e10_wp * 1.0e4_wp
    ! Production default solver. 'heuristic' = the GD look-ahead-narrowing variant
    ! (faster); 'draine' = Draine's original GD (Guhathakurta & Draine 1989 +
@@ -4939,8 +4943,10 @@ contains
 
       ! Honor the model's chosen solver ('heuristic'/'draine'/'qm'/'equil')
       ! and its diagnostic verbosity (library path stays silent by default).
-      stoch_method = m%stoch_method
-      sed_verbose  = m%verbose
+      ! Assigned only when they change, so that simultaneous calls for one
+      ! model do not write them.
+      if (stoch_method /= m%stoch_method) stoch_method = m%stoch_method
+      if (sed_verbose .neqv. m%verbose) sed_verbose = m%verbose
       if (trim(m%stoch_method) == 'qm') qm_verbose = m%verbose
 
       allocate(Jout_pop(m%NLAM), Jout_pah(m%NLAM), Jchan(m%NLAM, m%n_channel))

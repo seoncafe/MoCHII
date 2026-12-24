@@ -1167,7 +1167,9 @@ together with the 23 values of Section~\ref{sec:lean} stored the same way
 (the nine accumulated sums in real64, the other fourteen in real32:
 128\,GiB).
 \end{itemize}
-The last case fits a 503\,GB node and not a 251\,GB node. Without metals
+The last case is below the memory of a 503\,GB node, though above its
+limit of shared windows (Section~\ref{sec:summary}), and above that of a
+251\,GB node. Without metals
 there is no line cooling and the electron temperature cannot be solved,
 so a $\cube{1024}$ run on a 251\,GB node is limited to hydrogen and helium
 at a fixed temperature. Limiting the stages is a choice of physics
@@ -1235,8 +1237,9 @@ of $N$ nodes & none & not designed \\
 
 \Inferred Ways 1 and 2 are a precondition: without them a
 $\cube{1024}$ run holds no more than one or two ranks on a 503\,GB node.
-Way 2 is done; way 1 remains. Way 3 brings hydrogen and helium within a
-251\,GB node once way 1 is in place. Ways 4 and 5 are
+Way 2 is done; way 1 remains. Way 3 brings hydrogen and helium below
+the memory of a 251\,GB node once way 1 is in place, but not below its limit
+of shared windows (Section~\ref{sec:summary}). Ways 4 and 5 are
 what metals need. Only way 6 goes past the memory of one node; ways 1 to
 5 all fit the whole grid into one node.
 
@@ -1267,13 +1270,14 @@ adopted here \\
 \bottomrule
 \end{tabular}
 \end{table}
-On a 251\,GB node, with ways 1 to 3, about 35\,GiB remains, less than the
+On a 251\,GB node, with ways 1 to 3, about 35\,GiB of memory remains, less than the
 64\,GiB of one element of stages I--IV.
 Five elements C, N, O, Ne, and S in stages I--IV (448\,GiB in all with
 the state in real32, Section~\ref{sec:metals}) cover every coolant ion of
 \CMac\ and the additional O and Ne stages of the fork of
-Section~\ref{sec:fork}; they fit a 503\,GB node with a margin of about 10
-percent, the memory of the 72 ranks included. Storing the accumulated sums in real32, which would leave more
+Section~\ref{sec:fork}; they are below the memory of a 503\,GB node by
+about 10 percent, but above its limit of shared windows, and the page tables
+of 72 ranks would use up the margin (Section~\ref{sec:summary}). Storing the accumulated sums in real32, which would leave more
 room, is excluded by Section~\ref{sec:real32test}.
 
 \Inferred The atomic levels and the processes cost almost no memory.
@@ -1673,11 +1677,25 @@ State of the code & Memory & 251\,GB & 503\,GB \\
 v1.20 on December 19, 2026 & $376+80R$\,GiB & no & one rank \\
 Grid construction changed, dust arrays only with dust (done) & $360+72R$\,GiB & no & one rank \\
 In addition, the reductions of Section~\ref{sec:lean} (done; the present code) & $184+72R$\,GiB & no & three ranks \\
-In addition, shared accumulation (not in the three versions) & 184\,GiB & yes & yes \\
-In addition, five metals, stages I--IV; sums in real64, the rest in real32 & 448\,GiB & no & yes \\
+In addition, shared accumulation (not in the three versions) & 184\,GiB & no$^{a}$ & yes \\
+In addition, five metals, stages I--IV; sums in real64, the rest in real32 & 448\,GiB & no & no$^{a}$ \\
 \bottomrule
 \end{tabular}
+
+\footnotesize $^{a}$ Below the memory of the node, but above the limit of
+\path{/dev/shm} (see the text).
 \end{table}
+\Direct Three limits of the servers act before the total memory (December
+22, 2026). The shared windows of Intel MPI are files in \path{/dev/shm},
+which holds 252\,GiB on lart1 and lart2 and 126\,GiB on lart3 and lart4.
+They are bound to NUMA node 0, which has 129\,GB on lart1, lart3, and lart4
+and 257\,GB on lart2; the system call \code{mbind}, applied before the first
+touch, spread a test window over all nodes. Huge pages for shared memory
+are off, so that the page tables take $1/512$ of the windows in every rank
+that touches them. \Inferred With 72 ranks that is 26\,GiB for 184\,GiB of
+windows and 63\,GiB for 448\,GiB. The room for metals in
+Table~\ref{tab:metalroom} counts none of these limits.
+
 The nine private path sums that remain in every rank (72\,GiB for each
 rank) are what shared accumulation removes; it is the one step still
 needed before a node of the present servers can hold the grid.

@@ -4,7 +4,7 @@ module cellinfo_mod
 !--- Shape of a state holder.
 !---
 !--- The leaf-shape routines leaf_volume, leaf_extent, leaf_random_position,
-!--- leaf_at_point, write_leaf_size and write_medium_keywords are the only
+!--- leaf_at_point, write_leaf_size, write_leaf_centers and write_medium_keywords are the only
 !--- place in MoCHII that knows the shape of the region a leaf index
 !--- il = 1..nleaf stands for.  Every estimator normalization, emission
 !--- table, volume weight, launch position, characteristic length and writer
@@ -54,16 +54,23 @@ contains
   ! V = (pi/6)(size*DIST_CM)^3 cm^3.
   !=========================================================================
   subroutine write_leaf_size(file, status)
-  use iofile_mod, only : io_file_type, io_append_image, io_put_keyword
+  use iofile_mod, only : io_file_type, io_put_keyword, io_create_image, io_write_image_part
+  use leaf_image_mod, only : leaf_part_size
   type(io_file_type), intent(inout) :: file
   integer,            intent(inout) :: status
   real(kind=wp), allocatable :: size_code(:)
-  integer :: il
-  allocate(size_code(amr_grid%nleaf))
-  do il = 1, amr_grid%nleaf
-     size_code(il) = leaf_extent(il)
+  integer :: first, n, i
+  allocate(size_code(min(leaf_part_size(1), amr_grid%nleaf)))
+  call io_create_image(file, [amr_grid%nleaf], status)
+  do first = 1, amr_grid%nleaf, leaf_part_size(1)
+     n = min(leaf_part_size(1), amr_grid%nleaf-first+1)
+     !$omp parallel do schedule(static) private(i)
+     do i = 1, n
+        size_code(i) = leaf_extent(first+i-1)
+     end do
+     !$omp end parallel do
+     call io_write_image_part(file, [amr_grid%nleaf], [first], [n], size_code, status, exact=.true.)
   end do
-  call io_append_image(file, size_code, status, bitpix=-64)
   if (amr_grid%clump) then
      call io_put_keyword(file, 'EXTNAME', 'LeafSize', &
           'sphere diameter; V = (pi/6)(size*DIST_CM)^3', status)
@@ -73,6 +80,34 @@ contains
   end if
   deallocate(size_code)
   end subroutine write_leaf_size
+
+  !=========================================================================
+  ! Append the 'LeafXYZ' section, the leaf centers (leaf, axis) in code
+  ! length, to an output file (the same four leaf writers).
+  !=========================================================================
+  subroutine write_leaf_centers(file, status)
+  use iofile_mod, only : io_file_type, io_put_keyword, io_create_image, io_write_image_part
+  use leaf_image_mod, only : leaf_part_size
+  type(io_file_type), intent(inout) :: file
+  integer,            intent(inout) :: status
+  real(kind=wp), allocatable :: center(:,:)
+  integer :: first, n, i
+  call io_create_image(file, [amr_grid%nleaf, 3], status)
+  do first = 1, amr_grid%nleaf, leaf_part_size(3)
+     n = min(leaf_part_size(3), amr_grid%nleaf-first+1)
+     allocate(center(n,3))
+     !$omp parallel do schedule(static) private(i)
+     do i = 1, n
+        center(i,1) = leaf_cx(first+i-1)
+        center(i,2) = leaf_cy(first+i-1)
+        center(i,3) = leaf_cz(first+i-1)
+     end do
+     !$omp end parallel do
+     call io_write_image_part(file, [amr_grid%nleaf, 3], [first, 1], [n, 3], center, status, exact=.true.)
+     deallocate(center)
+  end do
+  call io_put_keyword(file, 'EXTNAME', 'LeafXYZ', 'leaf center x,y,z (code units)', status)
+  end subroutine write_leaf_centers
 
   !=========================================================================
   ! Header keywords of the medium, written on the section of each leaf

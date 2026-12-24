@@ -48,6 +48,7 @@ module sedust_mod
   use define
   use dust_lib,        only : dust_model_t, dust_emission, dust_nlam, dust_lambda, &
                               emission_bin_power_cutoff
+  use sed_astrodust_mod, only : stoch_method, sed_verbose
   !--- the grain population model is shared with gas_opacity_mod / dust_temp_mod
   !--- (grain_model_mod): the absorbed power and the reemitted spectrum then
   !--- refer to the SAME grains.  gas_opacity_setup builds it first when the
@@ -67,11 +68,8 @@ module sedust_mod
   !--- index of the model's 'PAH' output channel (0 = a model without PAHs),
   !--- which a leaf weights by its own PAH share.
   integer                    :: ipah_chan = 0
-  !--- scratch of one leaf's solve, allocated once: the band-bin wavelengths
-  !--- and J_lambda, the same field mapped onto the SEDust grid, the emitted
-  !--- lambda I_lambda and its split into channels.
-  real(kind=wp), allocatable :: lam_b(:), Jlam_b(:), Jsed(:), lamI(:)
-  real(kind=wp), allocatable :: lamI_ch(:,:)
+  !--- wavelengths of the band bins [um]
+  real(kind=wp), allocatable :: lam_b(:)
   real(kind=wp)              :: dlam1 = 0.0_wp
 
   !--- Stored leaf spectra (see the module header).  Leaves are divided
@@ -106,8 +104,7 @@ contains
     nl_sed  = dust_nlam(dmodel)
     lam_sed = dust_lambda(dmodel)
 
-    allocate(lam_b(nnu_band), Jlam_b(nnu_band))
-    allocate(Jsed(nl_sed), lamI(nl_sed))
+    allocate(lam_b(nnu_band))
     do b = 1, nnu_band
        lam_b(b) = hc_eVum/ion_e(b)          ! um (descending in b)
     end do
@@ -128,6 +125,12 @@ contains
     !--- 1 um).  Valid for the heuristic solver, the one MoCHII uses (SEDust
     !--- stops with any other).
     emission_bin_power_cutoff = 1.0e-8_wp
+
+    !--- dust_emission sets these two from the model when they differ; set
+    !--- here, outside parallel regions, they are only read by the threads that
+    !--- solve different leaves at once (dmodel is the last model built).
+    stoch_method = dmodel%stoch_method
+    sed_verbose  = dmodel%verbose
 
     if (mpar%p_rank == 0) then
        write(*,'(a)')    ' SEDU: SEDust dust-emission model ready'
@@ -163,6 +166,7 @@ contains
   ! window is open a leaf this rank owns is solved on its first request and
   ! returned from storage on the later ones; pdf(1:nl_sed) and esum are the
   ! full spectrum either way (a caller that cuts it cuts its own copy).
+  ! Several threads may call this at once, each for a different leaf.
   !=========================================================================
   subroutine sedust_leaf_spectrum(il, pdf, esum)
     use octree_mod, only : amr_grid
@@ -180,20 +184,24 @@ contains
        if (mod(il-1, mpar%nproc) == mpar%p_rank) icol = (il-1)/mpar%nproc + 1
     end if
     if (icol > 0) then
-       if (.not. allocated(stored_pdf)) then
+       !$omp critical (stored_spectra_allocate)
+       if (.not. allocated(stored_leaf)) then
           allocate(stored_pdf(nl_sed, (nleaf_reuse - 1)/mpar%nproc + 1))
           allocate(stored_esum(size(stored_pdf, 2)), stored_leaf(size(stored_pdf, 2)))
           stored_leaf = .false.
        end if
+       !$omp end critical (stored_spectra_allocate)
        if (stored_leaf(icol)) then
           pdf(1:nl_sed) = stored_pdf(:, icol)
           if (size(pdf) > nl_sed) pdf(nl_sed+1:) = 0.0_wp
           esum = stored_esum(icol)
+          !$omp atomic update
           nreused_leaf = nreused_leaf + 1
           return
        end if
     end if
     call solve_leaf_spectrum(il, pdf, esum)
+    !$omp atomic update
     nsolved_leaf = nsolved_leaf + 1
     if (icol > 0) then
        stored_pdf(:, icol) = pdf(1:nl_sed)
@@ -268,6 +276,10 @@ contains
     implicit none
     integer,       intent(in)  :: il
     real(kind=wp), intent(out) :: pdf(:), esum
+    !--- J_lambda in the band bins, the same field on the SEDust grid, the
+    !--- emitted lambda I_lambda and its split into channels
+    real(kind=wp) :: Jlam_b(nnu_band), Jsed(nl_sed), lamI(nl_sed)
+    real(kind=wp) :: lamI_ch(nl_sed, dmodel%n_channel)
     real(kind=wp) :: extra, s_np, s_pah
     integer :: b, k
 
@@ -307,8 +319,6 @@ contains
     !--- the overall scale dropping out with the normalization below; the
     !--- other laws keep the model's mixture.
     if (ipah_chan > 0 .and. dust_law_is_laursen) then
-       if (.not. allocated(lamI_ch)) &
-          allocate(lamI_ch(nl_sed, dmodel%n_channel))
        call dust_emission(dmodel, Jsed, lamI, lamI_ch)
        call dust_leaf_grain_mix(il, s_np, s_pah)
        lamI = s_np*lamI + (s_pah - s_np)*lamI_ch(:, ipah_chan)
@@ -330,18 +340,23 @@ contains
   !=========================================================================
   subroutine sedust_compute_write(heat_dust)
     use mpi
-    use memory_mod, only : sum_to_root
+    use rank_sum_mod, only : sum_to_root
     use octree_mod, only : amr_grid
     use cellinfo_mod, only : leaf_volume
     use utility,         only : is_finite
+    use cell_blocks_mod, only : cell_block_count, cell_block_limits
     implicit none
     real(kind=wp), intent(in) :: heat_dust(:)
+    !--- a leaf's solve takes up to ~0.6 s and its spectrum has thousands of
+    !--- wavelengths: blocks from one leaf up, and at most this many
+    integer, parameter :: SMALLEST_BLOCK = 1, MOST_BLOCKS = 4096
     real(kind=wp), allocatable :: Ltot(:), pdf(:)
     real(kind=wp) :: band_wl(8), vol, Labs, esum
-    real(kind=wp), allocatable :: em_band(:,:)
+    real(kind=wp), allocatable :: em_band(:,:), Ltot_block(:,:)
     character(len=PATH_LEN) :: outname
-    integer :: il, ic, k, unit, ierr, ndone, nmine, nband, ib, nstep
-    real(kind=wp) :: t_start
+    integer :: il, k, unit, ierr, ndone, nmine, nband, ib, nstep, ncount, nshown
+    integer :: iblock, nblock, block_first, block_last
+    integer(kind=int64) :: t_start, t_now, t_rate
 
     allocate(Ltot(nl_sed), pdf(nl_sed))
     Ltot = 0.0_wp
@@ -356,31 +371,61 @@ contains
 
     nmine = (amr_grid%nleaf - mpar%p_rank + mpar%nproc - 1)/mpar%nproc
     nstep = max(nmine/10, 1)
-    ndone = 0
+    ndone = 0;  nshown = 0
     if (mpar%p_rank == 0) write(*,'(a,i0,a)') &
        ' SEDU: solving stochastic emission for ~', nmine, ' leaves each rank'
-    t_start = MPI_Wtime()
+    call system_clock(t_start, t_rate)
 
     !--- rank 0 reports its own share of the leaf loop every 10%.
-    do il = mpar%p_rank+1, amr_grid%nleaf, mpar%nproc
-       ndone = ndone + 1
-       if (mpar%p_rank == 0 .and. (mod(ndone, nstep) == 0 .or. ndone == nmine)) &
-          write(*,'(a,i0,a,i0,a,i3,a,f10.1,a)') ' SEDU: rank0 leaves ', ndone, &
-             '/', nmine, ' (', (100*ndone)/nmine, '%), ', &
-             MPI_Wtime() - t_start, ' s'
-       if (heat_dust(il) <= 0.0_wp) cycle
-       vol = leaf_volume(il)*par%distance2cm**3
-       Labs = heat_dust(il)*vol
-       call sedust_leaf_spectrum(il, pdf, esum)
-       if (esum <= 0.0_wp) cycle
-       do k = 1, nl_sed
-          Ltot(k) = Ltot(k) + Labs*pdf(k)/esum               ! L_lambda [erg/s/um]
-       end do
-       !--- band emissivities of this leaf [erg/s/cm^3/um].
-       do ib = 1, nband
-          em_band(ib, il) = Labs*pdf_interp(band_wl(ib))/esum/vol
+    nblock = cell_block_count(mpar%p_rank+1, amr_grid%nleaf, mpar%nproc, &
+                              SMALLEST_BLOCK, MOST_BLOCKS)
+    allocate(Ltot_block(nl_sed, nblock))
+    !$omp parallel do schedule(dynamic, 1) &
+    !$omp private(iblock, block_first, block_last, il, k, ib, vol, Labs, pdf, esum, &
+    !$omp         ncount, t_now)
+    do iblock = 1, nblock
+       call cell_block_limits(mpar%p_rank+1, amr_grid%nleaf, mpar%nproc, iblock, &
+                              block_first, block_last, SMALLEST_BLOCK, MOST_BLOCKS)
+       Ltot_block(:, iblock) = 0.0_wp
+       do il = block_first, block_last, mpar%nproc
+          esum = 0.0_wp
+          if (heat_dust(il) > 0.0_wp) call sedust_leaf_spectrum(il, pdf, esum)
+          if (esum > 0.0_wp) then
+             vol = leaf_volume(il)*par%distance2cm**3
+             Labs = heat_dust(il)*vol
+             do k = 1, nl_sed
+                Ltot_block(k, iblock) = Ltot_block(k, iblock) + Labs*pdf(k)/esum   ! L_lambda [erg/s/um]
+             end do
+             !--- band emissivities of this leaf [erg/s/cm^3/um].
+             do ib = 1, nband
+                em_band(ib, il) = Labs*pdf_interp(pdf, band_wl(ib))/esum/vol
+             end do
+          end if
+          if (mpar%p_rank == 0) then
+             !$omp atomic capture
+             ndone = ndone + 1
+             ncount = ndone
+             !$omp end atomic
+             if (mod(ncount, nstep) == 0 .or. ncount == nmine) then
+                call system_clock(t_now)
+                !$omp critical (sedust_progress)
+                !--- a thread that comes here late does not print its older count
+                if (ncount > nshown) then
+                   nshown = ncount
+                   write(*,'(a,i0,a,i0,a,i3,a,f10.1,a)') ' SEDU: rank0 leaves ', ncount, &
+                      '/', nmine, ' (', (100_int64*ncount)/nmine, '%), ', &
+                      real(t_now - t_start, wp)/real(t_rate, wp), ' s'
+                end if
+                !$omp end critical (sedust_progress)
+             end if
+          end if
        end do
     end do
+    !$omp end parallel do
+    do iblock = 1, nblock
+       Ltot = Ltot + Ltot_block(:, iblock)
+    end do
+    deallocate(Ltot_block)
     call sedust_spectrum_solve_report('SED write')
 
     call MPI_ALLREDUCE(MPI_IN_PLACE, Ltot, nl_sed, MPI_DOUBLE_PRECISION, &
@@ -422,10 +467,10 @@ contains
 
   contains
 
-    !--- linear interpolation of the current leaf's emission pdf at
+    !--- linear interpolation of a leaf's emission pdf at
     !--- wavelength w [um] (0 outside the SEDust grid).
-    real(kind=wp) function pdf_interp(w) result(p)
-      real(kind=wp), intent(in) :: w
+    real(kind=wp) function pdf_interp(pdf, w) result(p)
+      real(kind=wp), intent(in) :: pdf(:), w
       real(kind=wp) :: f
       integer :: j
       p = 0.0_wp
@@ -445,8 +490,8 @@ contains
   ! flux-conserving column map of these blocks IS the dust-band image.
   !=========================================================================
   subroutine dustemis_write(em_band, band_wl, nband)
-    use octree_mod, only : amr_grid, leaf_cx, leaf_cy, leaf_cz
-    use cellinfo_mod, only : write_leaf_size, write_medium_keywords
+    use cellinfo_mod, only : write_leaf_size, write_leaf_centers, write_medium_keywords
+    use leaf_image_mod, only : write_leaf_array
     use iofile_mod
     use utility,    only : abort_run
     implicit none
@@ -454,9 +499,8 @@ contains
     integer,       intent(in) :: nband
     type(io_file_type) :: file
     character(len=PATH_LEN) :: outname
-    real(kind=wp), allocatable :: lxyz(:,:)
     real(kind=wp) :: wl_A(nband)
-    integer :: il, ic, status
+    integer :: status
 
     if (mpar%p_rank /= 0) return
     status = 0
@@ -464,18 +508,10 @@ contains
               trim(io_file_extension(par%file_format))
     call io_open_new(file, trim(outname), status)
 
-    allocate(lxyz(amr_grid%nleaf,3))
-    do il = 1, amr_grid%nleaf
-       lxyz(il,1) = leaf_cx(il)
-       lxyz(il,2) = leaf_cy(il)
-       lxyz(il,3) = leaf_cz(il)
-    end do
-    call io_append_image(file, lxyz, status, bitpix=-64)
-    call io_put_keyword(file,'EXTNAME','LeafXYZ', &
-         'leaf center x,y,z (code units)',status)
+    call write_leaf_centers(file, status)
     call write_medium_keywords(file, status)
     call write_leaf_size(file, status)
-    call io_append_image(file, em_band(1:nband,:), status, bitpix=-64)
+    call write_leaf_array(file, em_band(1:nband,:), status)
     call io_put_keyword(file,'EXTNAME','emis_dust', &
          'dust band emissivity [erg/s/cm^3/um]',status)
     wl_A = band_wl(1:nband)*1.0e4_wp
@@ -483,7 +519,6 @@ contains
     call io_put_keyword(file,'EXTNAME','wl_dust', &
          'band wavelengths [A]',status)
     call io_close(file, status)
-    deallocate(lxyz)
     if (status /= 0) call abort_run('failed to write dust-emissivity file: '//trim(outname))
     write(*,'(2a)') ' SEDU: dust band emissivities written to: ', trim(outname)
   end subroutine dustemis_write

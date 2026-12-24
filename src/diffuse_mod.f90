@@ -58,7 +58,8 @@ module diffuse_mod
 ! n_diff = par%nphotons, and every diffuse packet carries L_diffuse / n_diff,
 ! so they carry exactly L_diffuse (diffuse_build gives the reason for the
 ! count); sampling: leaf CDF over total leaf luminosity, then a channel CDF
-! within the leaf.  Stored are the leaf CDF and the local 584 A absorption;
+! within the leaf.  Stored are the leaf CDF and the total of the local 584 A
+! absorption, which each leaf computes again (diffuse_apply_hei_584);
 ! leaf_channel_emission computes the L_ch of a leaf where they are needed
 ! (the CDF, the launchers), always from the state and the Phi_3 the pass
 ! started with, neither of which changes before the pass has used them.
@@ -105,8 +106,7 @@ module diffuse_mod
 ! diffuse_remainder_luminosity is the explicit launch by channel.
 !---------------------------------------------------------------------------
   use define
-  use memory_mod,    only : shared_owner, allocate_shared, free_shared, publish_shared, shared_is_live, &
-                           shared_host_rank, shared_host_size, shared_host_comm
+  use grid_array_mod, only : allocate_grid_array, free_grid_array
   use cellinfo_mod,  only : leaf_volume, leaf_random_position
   use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, &
                             gas_xHeIII, gas_ne, gas_Te, gas_nleaf
@@ -158,15 +158,14 @@ module diffuse_mod
   !--- channel-8 luminosity below eion_min and at or above eion_max in the
   !--- last diffuse_build [erg/s], world rank 0 only (not launched)
   real(kind=wp) :: metal_valence_luminosity_outside(2) = 0.0_wp
-  !--- the leaf arrays are the same on every rank: node-shared (2026-10-12),
-  !--- the node's ranks filling disjoint leaves
+  !--- the leaf arrays are the same on every rank
   real(kind=wp), pointer, contiguous :: dif_cdf(:) => null()    ! leaf CDF (total energy)
   !--- (NCH, nleaf) the channel luminosities L_c of the last diffuse_build,
   !--- kept under absorption_reemission only: the re-emission reports of the
   !--- pass and the rates file (DiffuseStateLuminosity, written after the
   !--- final solve has changed the state) record them beside explicit_ch
   real(kind=wp), pointer, contiguous :: dif_ch(:,:) => null()
-  !--- absorption_reemission (r7), node-shared like the tables above:
+  !--- absorption_reemission (r7), the same on every rank:
   !--- reemitted_energy(s, i) = eps_re,s/max(psi_s, 1) [erg] (y_s(E) times the
   !--- photon energy; read by transport_ion_packet at an absorption by s),
   !--- absorber_psi(s, i) = psi_s (-1 where s does not re-emit), explicit_ch(c, i) = X_c [erg/s],
@@ -175,19 +174,15 @@ module diffuse_mod
   real(kind=wp), pointer, contiguous, protected :: absorber_psi(:,:) => null()
   real(kind=wp), pointer, contiguous, protected :: absorber_count(:,:,:) => null()
   real(kind=wp), pointer, contiguous :: explicit_ch(:,:) => null()
-  !--- 584 A photons absorbed locally by H in the last diffuse_build
-  !--- [cm^-3 s^-1], allocated with hei_channel_on (diffuse_apply_hei_584)
-  real(kind=wp), pointer, contiguous :: leaf_584_absorption(:) => null()
-  real(kind=wp) :: hei_584_absorptions = 0.0_wp  ! [s^-1] over the volume
+  !--- 584 A photons absorbed locally by H in the last diffuse_build,
+  !--- over the volume [s^-1]
+  real(kind=wp) :: hei_584_absorptions = 0.0_wp
   !--- the pass has He I excited decays (channel 4), and with them the local
   !--- 584 A absorption (set by diffuse_build)
   logical :: hei_channel_on = .false.
   !--- channel 4 alone, for leaf_channel_emission
   logical, parameter :: HEI_CHANNEL(NCH) = &
      [.false., .false., .false., .true., .false., .false., .false., .false.]
-  type(shared_owner) :: diffuse_owner(7)     ! dif_cdf, dif_ch, reemitted_energy,
-                                           ! absorber_psi, explicit_ch, absorber_count,
-                                           ! leaf_584_absorption
   !--- the last diffuse_build had a valid previous field (re-emission on)
   logical, protected :: reemission_field_valid = .false.
   !--- .true. under par%diffuse_launch = 'absorption_reemission' (set by
@@ -226,7 +221,7 @@ contains
   !=========================================================================
   subroutine diffuse_build(lpacket)
     use ion_score_mod, only : previous_photoionizations
-    use mpi
+    use cell_blocks_mod, only : cell_block_count, cell_block_limits
     implicit none
     real(kind=wp), intent(in) :: lpacket
     real(kind=wp) :: T, ne, vol, lum(NCH), hei(4), channel_sum(2*NCH+1)
@@ -235,72 +230,79 @@ contains
     real(kind=wp), parameter :: ETH_ABSORBER(NABSORBER) = [eth_HI, eth_HeI, eth_HeII]
     integer :: is, k
     logical :: valid
-    integer :: il, ierr
+    integer :: il
     logical :: all_channels
     integer, parameter :: LUMINOSITY_SUM_KIND = selected_real_kind(18, 300)
-    real(kind=LUMINOSITY_SUM_KIND) :: absorbed584
+    real(kind=LUMINOSITY_SUM_KIND) :: absorbed584, absorbed584_block
+    real(kind=wp) :: channel_block(NCH), outside_block(2)
+    integer :: ib, nblock, block_first, block_last
 
-    call diffuse_shared_sync()
     if (associated(dif_cdf)) then
-       if (size(dif_cdf) /= gas_nleaf) then
-          call free_shared(diffuse_owner(1), dif_cdf)
-       end if
+       if (size(dif_cdf) /= gas_nleaf) call free_grid_array(dif_cdf)
     end if
-    if (.not. associated(dif_cdf)) call allocate_shared(diffuse_owner(1), dif_cdf, [gas_nleaf])
+    if (.not. associated(dif_cdf)) call allocate_grid_array(dif_cdf, [gas_nleaf])
     reemit_at_absorption = trim(par%diffuse_launch) == 'absorption_reemission'
     if (reemit_at_absorption) then
        if (associated(reemitted_energy)) then
           if (size(reemitted_energy, 2) /= gas_nleaf) then
-             call free_shared(diffuse_owner(2), dif_ch)
-             call free_shared(diffuse_owner(3), reemitted_energy)
-             call free_shared(diffuse_owner(4), absorber_psi)
-             call free_shared(diffuse_owner(5), explicit_ch)
-             call free_shared(diffuse_owner(6), absorber_count)
+             call free_grid_array(dif_ch)
+             call free_grid_array(reemitted_energy)
+             call free_grid_array(absorber_psi)
+             call free_grid_array(explicit_ch)
+             call free_grid_array(absorber_count)
           end if
        end if
        if (.not. associated(reemitted_energy)) then
-          call allocate_shared(diffuse_owner(2), dif_ch, [NCH, gas_nleaf])
-          call allocate_shared(diffuse_owner(3), reemitted_energy, [NABSORBER, gas_nleaf])
-          call allocate_shared(diffuse_owner(4), absorber_psi, [NABSORBER, gas_nleaf])
-          call allocate_shared(diffuse_owner(5), explicit_ch, [NCH, gas_nleaf])
-          call allocate_shared(diffuse_owner(6), absorber_count, [3, NABSORBER, gas_nleaf])
+          call allocate_grid_array(dif_ch, [NCH, gas_nleaf])
+          call allocate_grid_array(reemitted_energy, [NABSORBER, gas_nleaf])
+          call allocate_grid_array(absorber_psi, [NABSORBER, gas_nleaf])
+          call allocate_grid_array(explicit_ch, [NCH, gas_nleaf])
+          call allocate_grid_array(absorber_count, [3, NABSORBER, gas_nleaf])
        end if
     end if
 
     all_channels = trim(par%recombination_continuum) == 'transported'
     hei_channel_on = all_channels .and. par%hei_diffuse
-    if (associated(leaf_584_absorption)) then
-       if (size(leaf_584_absorption) /= gas_nleaf) &
-          call free_shared(diffuse_owner(7), leaf_584_absorption)
-    end if
-    if (hei_channel_on .and. .not. associated(leaf_584_absorption)) &
-       call allocate_shared(diffuse_owner(7), leaf_584_absorption, [gas_nleaf])
-    !--- the node's ranks take disjoint leaves; dif_cdf holds the launched
-    !--- luminosity of each leaf until the running sum below replaces it
+    !--- dif_cdf holds the launched luminosity of each leaf until the running
+    !--- sum below replaces it
     channel_sum = 0.0_wp
     absorbed584 = 0.0_LUMINOSITY_SUM_KIND
-    do il = shared_host_rank() + 1, gas_nleaf, shared_host_size()
-       call leaf_channel_emission(il, lum, hei)
-       channel_sum(1:NCH) = channel_sum(1:NCH) + lum
-       if (hei_channel_on) then
-          vol = leaf_volume(il)*par%distance2cm**3
-          leaf_584_absorption(il) = hei(4)
-          absorbed584 = absorbed584 + real(hei(4)*vol, LUMINOSITY_SUM_KIND)
-       end if
-       if (reemit_at_absorption) then
-          dif_ch(:,il) = lum
-       else
-          dif_cdf(il) = sum(lum)
-       end if
+    nblock = cell_block_count(1, gas_nleaf, 1)
+    !$omp parallel do ordered schedule(dynamic, 1) &
+    !$omp private(ib, block_first, block_last, channel_block, absorbed584_block, il, lum, hei, vol)
+    do ib = 1, nblock
+       call cell_block_limits(1, gas_nleaf, 1, ib, block_first, block_last)
+       channel_block = 0.0_wp;  absorbed584_block = 0.0_LUMINOSITY_SUM_KIND
+       do il = block_first, block_last
+          call leaf_channel_emission(il, lum, hei)
+          channel_block = channel_block + lum
+          if (hei_channel_on) then
+             vol = leaf_volume(il)*par%distance2cm**3
+             absorbed584_block = absorbed584_block + real(hei(4)*vol, LUMINOSITY_SUM_KIND)
+          end if
+          if (reemit_at_absorption) then
+             dif_ch(:,il) = lum
+          else
+             dif_cdf(il) = sum(lum)
+          end if
+       end do
+       !--- the blocks are added in their order, whatever thread formed them
+       !$omp ordered
+       channel_sum(1:NCH) = channel_sum(1:NCH) + channel_block
+       absorbed584 = absorbed584 + absorbed584_block
+       !$omp end ordered
     end do
+    !$omp end parallel do
     !--- absorption_reemission (r7): psi_s, eps_re,s/max(psi_s, 1) and the
-    !--- explicit launch X_c of the leaves this rank filled above.  psi = -1
+    !--- explicit launch X_c of the leaves filled above.  psi = -1
     !--- marks an absorber that does not re-emit there (no valid previous
     !--- field, N_rec,s = 0 or L_s = 0); its channels are launched whole.
     if (reemit_at_absorption) then
        call previous_photoionizations(1, nabs, valid)
        reemission_field_valid = valid
-       do il = shared_host_rank() + 1, gas_nleaf, shared_host_size()
+       !$omp parallel do schedule(static) firstprivate(valid) &
+       !$omp private(il, is, k, nabs, T, ne, vol, nplus, arec, nrec, ls, psi, eps, eps_re, fs)
+       do il = 1, gas_nleaf
           reemitted_energy(:,il) = 0.0_wp
           absorber_psi(:,il) = -1.0_wp
           absorber_count(:,:,il) = 0.0_wp
@@ -339,43 +341,61 @@ contains
              end do
           end do
        end do
-       do il = shared_host_rank() + 1, gas_nleaf, shared_host_size()
-          channel_sum(NCH+1:2*NCH) = channel_sum(NCH+1:2*NCH) + explicit_ch(:,il)
-          dif_cdf(il) = sum(explicit_ch(:,il))
+       !$omp end parallel do
+       !$omp parallel do ordered schedule(dynamic, 1) &
+       !$omp private(ib, block_first, block_last, channel_block, il)
+       do ib = 1, nblock
+          call cell_block_limits(1, gas_nleaf, 1, ib, block_first, block_last)
+          channel_block = 0.0_wp
+          do il = block_first, block_last
+             channel_block = channel_block + explicit_ch(:,il)
+             dif_cdf(il) = sum(explicit_ch(:,il))
+          end do
+          !$omp ordered
+          channel_sum(NCH+1:2*NCH) = channel_sum(NCH+1:2*NCH) + channel_block
+          !$omp end ordered
        end do
+       !$omp end parallel do
     end if
 
-    call diffuse_shared_sync()
 
-    !--- leaf CDF over total energy: the node's rank 0 turns the leaf
-    !--- luminosities into their running sum in leaf order and passes the
-    !--- total on, the same on every node
+    !--- leaf CDF over total energy: the leaf luminosities become their
+    !--- running sum in leaf order, the same on every rank
     diffuse_lum = 0.0_wp
-    if (shared_host_rank() == 0) then
+    do il = 1, gas_nleaf
+       diffuse_lum = diffuse_lum + dif_cdf(il)
+       dif_cdf(il) = diffuse_lum
+    end do
+    if (diffuse_lum > 0.0_wp) then
+       !$omp parallel do schedule(static) private(il)
        do il = 1, gas_nleaf
-          diffuse_lum = diffuse_lum + dif_cdf(il)
-          dif_cdf(il) = diffuse_lum
+          dif_cdf(il) = dif_cdf(il)/diffuse_lum
        end do
-       if (diffuse_lum > 0.0_wp) dif_cdf = dif_cdf/diffuse_lum
+       !$omp end parallel do
     end if
-    call MPI_BCAST(diffuse_lum, 1, MPI_DOUBLE_PRECISION, 0, shared_host_comm(), ierr)
-    !--- the printed totals, over the node's ranks (every node has all leaves)
     channel_sum(2*NCH+1) = real(absorbed584, wp)
-    call MPI_ALLREDUCE(MPI_IN_PLACE, channel_sum, 2*NCH+1, MPI_DOUBLE_PRECISION, MPI_SUM, &
-                       shared_host_comm(), ierr)
     diffuse_channel_luminosity = channel_sum(1:NCH)
     diffuse_remainder_luminosity = channel_sum(NCH+1:2*NCH)
     hei_584_absorptions = channel_sum(2*NCH+1)
-    call diffuse_shared_sync()
     metal_valence_luminosity_outside = 0.0_wp
     if (all_channels .and. mpar%p_rank == 0 .and. &
         trim(par%metal_recombination_photons) == 'valence_fractions') then
-       do il = 1, gas_nleaf
-          if (gas_nH(il) <= 0.0_wp) cycle
-          vol = leaf_volume(il)*par%distance2cm**3
-          metal_valence_luminosity_outside = metal_valence_luminosity_outside &
-             + gas_ne(il)*vol*metal_valence_outside(il, gas_Te(il))
+       !$omp parallel do ordered schedule(dynamic, 1) &
+       !$omp private(ib, block_first, block_last, outside_block, il, vol)
+       do ib = 1, nblock
+          call cell_block_limits(1, gas_nleaf, 1, ib, block_first, block_last)
+          outside_block = 0.0_wp
+          do il = block_first, block_last
+             if (gas_nH(il) <= 0.0_wp) cycle
+             vol = leaf_volume(il)*par%distance2cm**3
+             outside_block = outside_block &
+                + gas_ne(il)*vol*metal_valence_outside(il, gas_Te(il))
+          end do
+          !$omp ordered
+          metal_valence_luminosity_outside = metal_valence_luminosity_outside + outside_block
+          !$omp end ordered
        end do
+       !$omp end parallel do
     end if
     diffuse_nominal_packet_lum = lpacket
     if (diffuse_lum > 0.0_wp) then
@@ -397,12 +417,6 @@ contains
        diffuse_nphot = 0
        diffuse_packet_lum = lpacket
     end if
-  contains
-
-    subroutine diffuse_shared_sync()
-      call publish_shared(diffuse_owner)
-    end subroutine diffuse_shared_sync
-
   end subroutine diffuse_build
 
   !=========================================================================
@@ -509,21 +523,28 @@ contains
     end if
   end subroutine pick_launch_channel
 
-  ! Apply the frozen emission of the pass to the already reduced H rates.
-  ! Ownership matches ion_score_apply_hhe, and gas_rates_compute publishes
-  ! the combined coefficients. The local absorption has no radiation path.
+  !=========================================================================
+  ! Add the 584 A photons absorbed locally by H to its rates of the pass; this
+  ! absorption has no radiation path.  It is computed again from the state the
+  ! pass was launched from, as in diffuse_build: the gas state has not changed
+  ! since, and the 2^3S photoionization rate must still be that of the
+  ! previous pass (call before hei_phi3_update).
+  !=========================================================================
   subroutine diffuse_apply_hei_584(gamma_HI, heat_HI)
     real(kind=wp), intent(inout) :: gamma_HI(:), heat_HI(:)
-    real(kind=wp) :: gamma584, heat584
+    real(kind=wp) :: gamma584, heat584, lum(NCH), hei(4)
     integer :: il
 
     if (.not. hei_channel_on) return
-    do il = shared_host_rank() + 1, gas_nleaf, shared_host_size()
-       call hei_584_hydrogen_rates(gas_nH(il)*gas_xHI(il), leaf_584_absorption(il), &
+    !$omp parallel do schedule(static) private(il, gamma584, heat584, lum, hei)
+    do il = 1, gas_nleaf
+       call leaf_channel_emission(il, lum, hei, HEI_CHANNEL)
+       call hei_584_hydrogen_rates(gas_nH(il)*gas_xHI(il), hei(4), &
                                    gamma584, heat584)
        gamma_HI(il) = gamma_HI(il) + gamma584
        heat_HI(il) = heat_HI(il) + heat584
     end do
+    !$omp end parallel do
   end subroutine diffuse_apply_hei_584
 
   subroutine report_hei_584_absorption()
@@ -546,41 +567,55 @@ contains
   ! it (dif_ch); in the default mode the result is zero, and
   ! leaf_channel_emission gives the emission of a leaf.
   !=========================================================================
-  subroutine diffuse_leaf_emission(emission)
+  !--- (of the leaves from first_leaf on, default 1; so also below)
+  subroutine diffuse_leaf_emission(emission, first_leaf)
     real(kind=wp), intent(out) :: emission(:,:)
+    integer,       intent(in), optional :: first_leaf
+    integer :: before
+    before = 0
+    if (present(first_leaf)) before = first_leaf - 1
     if (.not. associated(dif_ch)) then
        emission = 0.0_wp
        return
     end if
-    emission = dif_ch(:,1:size(emission,2))
+    emission = dif_ch(:,before+1:before+size(emission,2))
   end subroutine diffuse_leaf_emission
 
   !--- by absorber s and leaf, (NABSORBER, nleaf), of the last diffuse_build:
   !--- psi_s (-1 where s does not re-emit), eps_re,s/max(psi_s, 1) [erg],
   !--- N_rec,s and raw N_abs,s [1/s], and f_s = eps_re,s/eps_s
   !--- (absorption_reemission; zeros otherwise)
-  subroutine diffuse_absorber_leaf(psi, energy, nrec, nabs, f)
+  subroutine diffuse_absorber_leaf(psi, energy, nrec, nabs, f, first_leaf)
     real(kind=wp), intent(out) :: psi(:,:), energy(:,:)
     real(kind=wp), intent(out), optional :: nrec(:,:), nabs(:,:), f(:,:)
+    integer,       intent(in),  optional :: first_leaf
+    integer :: i1, i2
+    i1 = 1
+    if (present(first_leaf)) i1 = first_leaf
+    i2 = i1 + size(psi,2) - 1
     psi = 0.0_wp;  energy = 0.0_wp
     if (present(nrec)) nrec = 0.0_wp
     if (present(nabs)) nabs = 0.0_wp
     if (present(f)) f = 0.0_wp
     if (.not. associated(reemitted_energy)) return
-    psi    = absorber_psi(:,1:size(psi,2))
-    energy = reemitted_energy(:,1:size(energy,2))
-    if (present(nrec)) nrec = absorber_count(1,:,1:size(nrec,2))
-    if (present(nabs)) nabs = absorber_count(2,:,1:size(nabs,2))
-    if (present(f))    f    = absorber_count(3,:,1:size(f,2))
+    psi    = absorber_psi(:,i1:i2)
+    energy = reemitted_energy(:,i1:i2)
+    if (present(nrec)) nrec = absorber_count(1,:,i1:i2)
+    if (present(nabs)) nabs = absorber_count(2,:,i1:i2)
+    if (present(f))    f    = absorber_count(3,:,i1:i2)
   end subroutine diffuse_absorber_leaf
 
   !--- the explicit launch X_c,i [erg/s] of the last diffuse_build,
   !--- (NCH, nleaf) (absorption_reemission; zeros otherwise)
-  subroutine diffuse_explicit_leaf_emission(x)
+  subroutine diffuse_explicit_leaf_emission(x, first_leaf)
     real(kind=wp), intent(out) :: x(:,:)
+    integer,       intent(in), optional :: first_leaf
+    integer :: before
+    before = 0
+    if (present(first_leaf)) before = first_leaf - 1
     x = 0.0_wp
     if (.not. associated(explicit_ch)) return
-    x = explicit_ch(:,1:size(x,2))
+    x = explicit_ch(:,before+1:before+size(x,2))
   end subroutine diffuse_explicit_leaf_emission
 
   !=========================================================================
@@ -1146,14 +1181,12 @@ contains
   end function ground_photon_energy
 
   subroutine diffuse_release()
-    call publish_shared(diffuse_owner)
-    if (shared_is_live(diffuse_owner(1))) call free_shared(diffuse_owner(1), dif_cdf)
-    if (shared_is_live(diffuse_owner(2))) call free_shared(diffuse_owner(2), dif_ch)
-    if (shared_is_live(diffuse_owner(3))) call free_shared(diffuse_owner(3), reemitted_energy)
-    if (shared_is_live(diffuse_owner(4))) call free_shared(diffuse_owner(4), absorber_psi)
-    if (shared_is_live(diffuse_owner(5))) call free_shared(diffuse_owner(5), explicit_ch)
-    if (shared_is_live(diffuse_owner(6))) call free_shared(diffuse_owner(6), absorber_count)
-    if (shared_is_live(diffuse_owner(7))) call free_shared(diffuse_owner(7), leaf_584_absorption)
+    call free_grid_array(dif_cdf)
+    call free_grid_array(dif_ch)
+    call free_grid_array(reemitted_energy)
+    call free_grid_array(absorber_psi)
+    call free_grid_array(explicit_ch)
+    call free_grid_array(absorber_count)
   end subroutine diffuse_release
 
 end module diffuse_mod

@@ -19,7 +19,6 @@ module read_generic_amr_mod
 ! temperature are out of scope).  RAMSES /
 ! Illustris snapshots are converted to this generic format by the Python
 ! converters, not read here.  Reads on every rank (identical read-only data);
-! amr_build_tree then shares the octree across a node via MPI-3 shared memory.
 !---------------------------------------------------------------------------
   use define
   use iofile_mod

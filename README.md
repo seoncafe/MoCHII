@@ -1,4 +1,4 @@
-# MoCHII v1.20 <img src="docs/mochii_icon.png" width="64" alt="MoCHII icon" align="top">
+# MoCHII v1.30 <img src="docs/mochii_icon.png" width="64" alt="MoCHII icon" align="top">
 
 MoCHII (**Mo**nte **C**arlo for **H II** regions) is a Monte-Carlo
 photoionization and radiative-transfer code (Fortran 90 + MPI) for **dusty
@@ -62,7 +62,8 @@ infrared dust/PAH spectrum.
   embedded in an interstellar radiation field is modeled directly.
 - **Gas physics**: H/He photoionization equilibrium and thermal balance;
   metals (C, N, O, Ne, S, Ar, Mg, Fe, Si, Cl, Ca) as trace species through
-  ionization stages I-VII (77 stages, 66 transitions). Metal photoabsorption
+  ionization stages I-VII (77 stages, 66 transitions), of which a run keeps
+  those that its photons and temperatures can reach. Metal photoabsorption
   is Verner's `phfit2` (the Verner et al. 1996 outer-shell fit below the
   first inner-shell edge, the Verner & Yakovlev 1995 subshell sum above it);
   Ne III uses the Nahar (2019) R-matrix ground-term cross section below
@@ -162,11 +163,11 @@ infrared dust/PAH spectrum.
   emergent observable is the boundary intensity I(mu) with the
   reflected/transmitted/absorbed energy budget.  Internal point sources
   also work under the same periodic boundary.
-- **Parallelism and I/O**: MPI with MPI-3 shared memory (one grid copy per
-  node); the photons of a transport pass are split statically over the
-  ranks, or served in batches on demand by rank 0 with `use_master_slave`
-  (worth ~20% of the ionizing-band pass at 70 ranks, and it cuts the
-  run-to-run spread of that pass from 28% to 1.5%); HDF5 or FITS output
+- **Parallelism and I/O**: MPI between processes, each with one complete copy
+  of the grid in its ordinary memory, and OpenMP threads that share that copy;
+  the photons of a transport pass are split statically over the ranks and over
+  their threads, or taken by the threads in batches with `use_master_slave`;
+  HDF5 or FITS output
   through a format-agnostic interface; Python readers, a 2D map maker, and
   slice/cutout viewers for the grid and the outputs under `tools/python/`,
   plus an AMR octree grid builder (`tools/python/AMR_grid/`).
@@ -223,4 +224,4 @@ Kwang-Il Seon (KASI / UST)
 
 ---
 
-Last updated: 2026-12-22 19:57 KST
+Last updated: 2026-12-24 19:33 KST

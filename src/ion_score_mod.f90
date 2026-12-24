@@ -9,30 +9,32 @@ module ion_score_mod
 !
 ! [erg/s * code length].  Every rate coefficient is scored at the packet's own
 ! photon%energy_eV; those reduced arrays are authoritative for gas_rates_mod,
-! while private jt_ion_path scores become the published jt_ion_sum spectrum
-! for diagnostics, SEDust, and grain heating.
+! while the spectrum jt_ion_path becomes jt_ion_sum for diagnostics, SEDust,
+! and grain heating.  The threads of a rank score into one record for each
+! leaf (leaf_rates) under a lock of the leaf; ion_score_reduce sums the record
+! over the ranks and rates_from_path_sums turns it into the rates in place.
 !
 ! Under par%diffuse_launch = 'absorption_reemission' (plan
 ! md/ABSORPTION_REEMISSION_PLAN_2026-11-13.md, Section 12, r7):
 ! - the photoionizations of each re-emitting absorber s = H0, He0, He+ of
 !   leaf i in the field of the last reduced pass with the densities of the
 !   CURRENT state,
-!     N_abs,s = V n_s Gamma_s = D n_s Sum(path_lum sigma_s/(E erg))   [1/s]
-!   (previous_photoionizations), from the raw H/He rate path sums, which
-!   diffuse_build reads before ion_score_reset clears them;
+!     N_abs,s = V n_s Gamma_s   [1/s]
+!   (previous_photoionizations), from the rates of the transported field
+!   (without the local 584 A absorption), which diffuse_build reads before
+!   ion_score_reset clears them;
 ! - the gas absorption measured in the pass on its own state,
 !     A_i = Sum path_lum * kap_gas(E, i)   [erg/s],
-!   kap_gas = ion_packet_mod::ion_packet_gas_opacity, rank local, reduced
-!   over MPI_COMM_WORLD by ion_score_reduce and published node-shared as
-!   gas_absorbed_power (GasAbsorbedPower): a diagnostic.
-! A new grid (ion_score_setup/resize) clears the path sums and the flag
+!   kap_gas = ion_packet_mod::ion_packet_gas_opacity (GasAbsorbedPower): a
+!   diagnostic.
+! A new grid (ion_score_setup/resize) clears the rates and the flag
 ! that marks them valid, so its first pass has no previous field.
 !---------------------------------------------------------------------------
   use utility, only : abort_run
   use define
-  use memory_mod, only : shared_host_rank, shared_host_size, &
-                         shared_owner, allocate_shared, free_shared, publish_shared, shared_is_live, &
-                         sum_to_all_ranks, sum_to_root, sum_into_shared
+  use grid_array_mod, only : allocate_grid_array, free_grid_array
+  use rank_sum_mod, only : sum_to_all_ranks, sum_to_root, mark_on_any_rank
+  use iso_fortran_env, only : int8
   use photoelectron_degradation_mod, only : N_EDEP, E_SECONDARY, &
                                             photoelectron_energy_weights
   implicit none
@@ -41,12 +43,13 @@ module ion_score_mod
   public :: ion_score_release
 
   public :: ion_score_setup, ion_score_resize, ion_score_reset
+  public :: ion_score_thread_begin, ion_score_thread_end
   public :: score_ion_path, ion_score_reduce
-  public :: ion_score_apply_hhe, ion_score_rates_publish
-  public :: heat_HI, heat_HeI, heat_HeII
+  public :: rates_from_path_sums
+  public :: gamma_HI, gamma_HeI, gamma_HeII, heat_HI, heat_HeI, heat_HeII
   public :: ion_score_apply_dust_heat
-  public :: band_path_luminosity
-  public :: ion_score_apply_sec
+  public :: packet_crossed_leaf
+  public :: photoelectron_deposition
   public :: ion_score_energy_packet, ion_score_energy_totals
   public :: ion_score_scattered_escape, ion_score_lost_weight
   public :: ion_score_report_energy_closure, ion_score_report_metal_rates
@@ -57,7 +60,7 @@ module ion_score_mod
   public :: ion_score_forced_interaction, ion_score_interaction
   public :: ion_score_interaction_absorption, ion_score_reemission
   public :: ion_score_roulette
-  public :: gas_absorbed_power, previous_photoionizations
+  public :: previous_photoionizations
   public :: ion_score_continuation_factor, ion_score_gain_history_weight
   public :: ion_score_reemission_totals, ion_score_report_reemission
   public :: ion_score_absorbed_power_leaf, ion_score_reemission_leaf, &
@@ -91,49 +94,55 @@ module ion_score_mod
   integer, parameter :: NSEC = 3*N_EDEP
   integer, parameter :: ENERGY_ACC_WP = selected_real_kind(18,300)
 
-  real(kind=wp), allocatable :: hhe_rate_path(:,:) ! (NHHE,nleaf), private transport scores;
-                                                   ! shared sums are stored separately; Sum(path_lum * coeff(E))
-                                                   ! for the three photoionization
-                                                   ! rates and the three photoheating
-                                                   ! integrals.
-  real(kind=wp), allocatable :: band_path(:)       ! (nleaf), private transport scores;
-                                                   ! Sum(path_lum) over every scored
-                                                   ! segment of every band the gas
-                                                   ! iteration transports (ionizing,
-                                                   ! FUV), all energies: positive
-                                                   ! exactly when a packet crossed
-                                                   ! the leaf in the pass.
-  real(kind=wp), allocatable :: dust_abs_path(:)   ! (nleaf), private transport scores;
-                                                   ! Sum(path_lum * sigma_abs,dust(E))
-                                                   ! per leaf, the EUV grain-heating
-                                                   ! integral.
-  real(kind=wp), allocatable :: sec_ion_path(:,:)  ! (NSEC,nleaf), private transport scores;
-                                                   ! shared sums are stored separately; the photoelectron
-                                                   ! energy deposited above 30 eV,
-                                                   ! by absorber and energy node.
-  ! Private paths are transport scores only; published sums serve all readers.
-  !--- hhe_rate_sum (NHHE, nleaf), node-shared: the path sums of the last
-  !--- reduced pass.  Rows I_GHI..I_GHEII stay path sums until the next
-  !--- reduction (previous_photoionizations reads them after the rates are
-  !--- formed and in the next pass); rows I_HHI..I_HHEII are the path sums
-  !--- from the reduction until ion_score_apply_hhe multiplies them in place
-  !--- into the photoheating rates [erg/s per absorber particle] heat_HI,
-  !--- heat_HeI, heat_HeII (gas_rates_mod), which those rows hold until the
-  !--- next reduction: nothing reads them in between.
-  real(kind=wp), pointer, contiguous :: hhe_rate_sum(:,:) => null()
-  !--- the photoheating rates: views of rows I_HHI, I_HHEI, I_HHEII of
-  !--- hhe_rate_sum, associated with it and nullified when it is freed
+  !--- One record of nrow values for each leaf, the same on every rank after
+  !--- ion_score_reduce.  During a pass they are the path sums, so that a path
+  !--- adds to all of them under one lock (cell_lock_add.c); after it
+  !--- rates_from_path_sums turns them in place into the rates of the gas,
+  !--- which stay until ion_score_reset clears the record for the next pass.
+  !--- A restart and a new grid put metal photoionization rates there before
+  !--- the first pass.  Rows (path sum -> rate):
+  !---   1..NHHE   Sum(path_lum * coeff(E)) for the three photoionization rates
+  !---             and the three photoheating integrals -> Gamma [s^-1] and
+  !---             heating [erg/s] of a particle of H I, He I, He II;
+  !---   row_dust  Sum(path_lum * sigma_abs,dust(E)), the EUV/FUV grain-heating
+  !---             integral (dust); stays a path sum;
+  !---   row_gas   Sum(path_lum * kap_gas(E)), the gas-absorbed power [erg/s]
+  !---             (absorption_reemission); stays a path sum;
+  !---   row_he3   two rows, photoionization of He I 2^3S and its heating
+  !---             (hei_metastable_mod);
+  !---   row_sec   NSEC rows, the photoelectron energy deposited above 30 eV
+  !---             [erg/s of an absorber particle], by absorber and energy node
+  !---             (par%use_sec_ion);
+  !---   row_metal two rows for each metal transition (species_mod).
+  !--- A row number of 0 means that the values are not kept in this run.
+  integer, parameter :: NROW_MAX = NHHE + 1 + 1 + 2 + NSEC + 2*MAX_METAL_TRANSITIONS
+  integer :: row_dust = 0, row_gas = 0, row_he3 = 0, row_sec = 0, row_metal = 0
+  integer :: nrow = 0
+  real(kind=wp), pointer, contiguous :: leaf_rates(:,:) => null()     ! (nrow, nleaf)
+
+  !--- views of rows of leaf_rates, associated with it and nullified when it
+  !--- is freed: the photoionization rates [s^-1] and photoheating rates
+  !--- [erg/s] of a particle of H I, He I, He II, and the photoelectron energy
+  !--- deposition (row (a-1)*N_EDEP + k: absorber a, energy node k)
+  real(kind=wp), pointer :: gamma_HI(:) => null(), gamma_HeI(:) => null(), &
+                            gamma_HeII(:) => null()
   real(kind=wp), pointer :: heat_HI(:) => null(), heat_HeI(:) => null(), &
                             heat_HeII(:) => null()
-  real(kind=wp), pointer, contiguous :: band_path_sum(:) => null()
-  real(kind=wp), pointer, contiguous :: sec_ion_sum(:,:) => null()
-  type(shared_owner) :: score_result_owner(3)
+  real(kind=wp), pointer :: photoelectron_deposition(:,:) => null()
+  !--- Gamma_HI of the transported field alone, without the local 584 A
+  !--- absorption that diffuse_apply_hei_584 adds to gamma_HI
+  !--- (absorption_reemission only; previous_photoionizations)
+  real(kind=wp), pointer, contiguous :: transported_gamma_HI(:) => null()
+  !--- 1 where a packet of any band the gas iteration transports (ionizing,
+  !--- FUV) crossed the leaf in the last pass, else 0
+  integer(kind=int8), pointer, contiguous :: leaf_crossed(:) => null()
   integer :: score_nleaf = 0
   integer(kind=int64) :: direct_segments = 0_int64
   !--- segments of the sampled flights (photon%nevent > 0)
   integer(kind=int64) :: sampled_segments = 0_int64
-  !--- energy totals of the transported packets [erg/s], rank local in the
-  !--- extended kind (_acc), then reduced.
+  !--- energy totals of the transported packets [erg/s], by thread in the
+  !--- extended kind (pass_totals_type below), then reduced; the values here
+  !--- are the reduced ones.
   !--- (a) The direct split: each packet's luminosity L at its edge
   !---     transmission T = e^-tau_edge, extinguished L(1-T) and transmitted
   !---     L T.  emitted = extinguished + transmitted holds packet by packet,
@@ -168,13 +177,6 @@ module ion_score_mod
   !--- only); in expectation equal to the absorbed total above.
   real(kind=wp) :: energy_path_absorbed = 0.0_wp
   integer(kind=int64) :: lost_flights = 0_int64
-  real(kind=ENERGY_ACC_WP) :: energy_emitted_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_extinguished_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_transmitted_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_scattered_escaped_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_lost_direct_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_lost_scattered_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_path_absorbed_acc = 0.0_ENERGY_ACC_WP
   !--- absorption ledger (par%absorption_ledger) [photons/s]: by source
   !--- (photon%source_channel 0..LEDGER_NSRC-1) the photons emitted, those
   !--- escaping (the direct transmission e^-tau_edge of every packet whose
@@ -185,9 +187,6 @@ module ion_score_mod
   integer, parameter :: LEDGER_NSRC = 10, LEDGER_NABS = 5
   character(len=6), parameter :: LEDGER_ABS_NAME(LEDGER_NABS) = &
      ['H0    ', 'He0   ', 'He+   ', 'metals', 'dust  ']
-  real(kind=ENERGY_ACC_WP) :: ledger_emitted(0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: ledger_escaped(0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: ledger_absorbed(LEDGER_NABS,0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
   !--- the same for H0, He0, He+ in every leaf [photons/s]:
   !--- (absorber, source, leaf), rank local then reduced, written to the
   !--- rates file as Ledger_H0 / Ledger_He0 / Ledger_He+ (nleaf, source)
@@ -198,8 +197,6 @@ module ion_score_mod
   !--- by the channel the packet carried then [photons/s].  With them each
   !--- channel closes in expectation, emitted = absorbed + escaped + lost,
   !--- the roulette term being zero in expectation.
-  real(kind=ENERGY_ACC_WP) :: ledger_lost(0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: ledger_roulette(0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
 
   !--- (c) The interactions of the sampled histories (transport_ion_packet;
   !---     ionizing band only; a pass samples them with dust scattering or
@@ -239,13 +236,6 @@ module ion_score_mod
   real(kind=wp) :: energy_event_dust = 0.0_wp
   real(kind=wp) :: energy_reemission_expected = 0.0_wp
   real(kind=wp) :: energy_reemitted(NDIFFUSE_CHANNEL) = 0.0_wp
-  real(kind=ENERGY_ACC_WP) :: energy_forced_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_deposited_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_roulette_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_event_gas_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_event_dust_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_reemission_expected_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: energy_reemitted_acc(NDIFFUSE_CHANNEL) = 0.0_ENERGY_ACC_WP
   integer(kind=int64) :: interaction_count = 0_int64
   !--- the largest continuation factor t of an interaction in the pass
   !--- (absorption_reemission; t may exceed 1 where the in-band energy of a
@@ -265,21 +255,50 @@ module ion_score_mod
                         ROOT_DEPOSITED = 4, ROOT_ROULETTE = 5, ROOT_REEMITTED = 6
   integer, parameter :: NROOT_TERM = 6
   real(kind=wp) :: root_energy(NROOT_TERM, 0:LEDGER_NSRC-1) = 0.0_wp
-  real(kind=ENERGY_ACC_WP) :: root_energy_acc(NROOT_TERM, 0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
 
-  !--- measured gas absorption of every leaf [erg/s] (absorption_reemission
-  !--- only, see the header): gas_absorbed_now is this pass's rank-local
-  !--- path estimate; gas_absorbed_power
-  !--- (node-shared, reduced directly into its owner) holds the
-  !--- reduced values until the next pass's reduction.  Neither exists in
-  !--- the default mode.
+
+  !--- the energy totals, the ledger and the counts of one pass, as they are
+  !--- accumulated (definitions above, at the reduced values of the same
+  !--- name)
+  type pass_totals_type
+     real(kind=ENERGY_ACC_WP) :: energy_emitted = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_extinguished = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_transmitted = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_scattered_escaped = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_lost_direct = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_lost_scattered = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_path_absorbed = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_forced = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_deposited = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_roulette = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_event_gas = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_event_dust = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_reemission_expected = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: energy_reemitted(NDIFFUSE_CHANNEL) = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: root_energy(NROOT_TERM, 0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: ledger_emitted(0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: ledger_escaped(0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: ledger_lost(0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: ledger_roulette(0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: ledger_absorbed(LEDGER_NABS,0:LEDGER_NSRC-1) = 0.0_ENERGY_ACC_WP
+     integer(kind=int64) :: direct_segments = 0_int64, sampled_segments = 0_int64
+     integer(kind=int64) :: lost_flights = 0_int64
+     integer(kind=int64) :: interaction_count = 0_int64, reemission_count = 0_int64
+     real(kind=wp) :: max_continuation = 0.0_wp, max_gain_weight = 0.0_wp
+  end type pass_totals_type
+  !--- acc: what a thread has booked since ion_score_thread_begin; pass: the
+  !--- sum over the threads of this rank (ion_score_thread_end) and, for the
+  !--- ledger, over the ranks after ion_score_reduce
+  type(pass_totals_type), save :: acc
+  !$omp threadprivate(acc)
+  type(pass_totals_type), save :: pass
+
   logical :: reemission_on = .false.
-  !--- the H/He and metal path sums hold the reduced field of a pass on the
-  !--- present grid: set by ion_score_reduce, cleared by ion_score_setup/
+  !--- leaf_rates holds the reduced field of a pass on the
+  !--- present grid: set by rates_from_path_sums, cleared by ion_score_setup/
   !--- resize (a new grid, a restart) and ion_score_reset (the sums are being
   !--- accumulated again).  previous_photoionizations returns valid = .false. without it.
   logical :: absorbed_field_valid = .false.
-  real(kind=wp), allocatable :: gas_absorbed_now(:)
   !--- absorption_reemission leaf arrays for the output (rank local, then
   !--- reduced by ion_score_reduce) [erg/s]: the sampled re-emission by
   !--- absorbing leaf and new channel (the continued luminosity before
@@ -287,82 +306,77 @@ module ion_score_mod
   !--- interactions, G_event, by leaf.
   real(kind=wp), allocatable :: reemitted_leaf(:,:)     ! (NDIFFUSE_CHANNEL, nleaf)
   real(kind=wp), allocatable :: event_gas_leaf(:)
-  type(shared_owner) :: absorbed_owner(1)
-  real(kind=wp), pointer, contiguous, protected :: gas_absorbed_power(:) => null()
+
+  interface
+     subroutine add_under_cell_lock(sums, add, n, cell, single, single_add) &
+          bind(c, name='add_under_cell_lock')
+       use, intrinsic :: iso_c_binding, only : c_double, c_int64_t, c_ptr
+       real(c_double),     intent(inout) :: sums(*)
+       real(c_double),     intent(in)    :: add(*)
+       integer(c_int64_t), value         :: n, cell
+       type(c_ptr),        value         :: single
+       real(c_double),     value         :: single_add
+     end subroutine add_under_cell_lock
+  end interface
 
 contains
 
   subroutine ion_score_setup(nleaf)
+    use species_mod,        only : species_rate_rows, species_attach_rates
+    use hei_metastable_mod, only : hei_metastable_attach_rates
     implicit none
     integer, intent(in) :: nleaf
 
     call ion_score_release()
-    if (allocated(hhe_rate_path)) deallocate(hhe_rate_path)
-    if (allocated(band_path)) deallocate(band_path)
-    if (allocated(dust_abs_path)) deallocate(dust_abs_path)
-    if (allocated(sec_ion_path)) deallocate(sec_ion_path)
     score_nleaf = nleaf
-    allocate(hhe_rate_path(NHHE,nleaf))
-    hhe_rate_path = 0.0_wp
-    call allocate_shared(score_result_owner(1), hhe_rate_sum, [NHHE, nleaf])
-    heat_HI   => hhe_rate_sum(I_HHI,:)
-    heat_HeI  => hhe_rate_sum(I_HHEI,:)
-    heat_HeII => hhe_rate_sum(I_HHEII,:)
-    allocate(band_path(nleaf))
-    band_path = 0.0_wp
-    call allocate_shared(score_result_owner(2), band_path_sum, [nleaf])
-
-    !--- EUV grain-heating integral: allocated only when dust is on.  Left
-    !--- unallocated otherwise, so score_ion_path, the reduction, and the reset
-    !--- are no-ops on the dust-off path.
+    nrow = NHHE
+    row_dust = 0;  row_gas = 0;  row_he3 = 0;  row_sec = 0;  row_metal = 0
+    reemission_on = trim(par%diffuse_launch) == 'absorption_reemission'
+    absorbed_field_valid = .false.
+    !--- EUV/FUV grain-heating integral: kept only when dust is on.
     if (par%ion_add_dust) then
-       allocate(dust_abs_path(nleaf))
-       dust_abs_path = 0.0_wp
+       row_dust = nrow + 1;  nrow = nrow + 1
     end if
-
-    !--- secondary-ionization integrals: allocated only when use_sec_ion is on.
+    !--- secondary-ionization integrals: kept only when use_sec_ion is on.
     if (par%use_sec_ion) then
-       allocate(sec_ion_path(NSEC,nleaf))
-       sec_ion_path = 0.0_wp
-       call allocate_shared(score_result_owner(3), sec_ion_sum, [NSEC, nleaf])
+       row_sec = nrow + 1;  nrow = nrow + NSEC
     end if
-
     if (par%use_metals) then
-       block
-         use species_mod, only : species_rate_path_setup
-         call species_rate_path_setup(nleaf)
-       end block
-    end if
-    if (allocated(ledger_leaf)) deallocate(ledger_leaf)
-    if (par%absorption_ledger) then
-       allocate(ledger_leaf(LEDGER_NLEAF_ABS, 0:LEDGER_NSRC-1, nleaf))
-       ledger_leaf = 0.0_wp
+       row_metal = nrow + 1;  nrow = nrow + species_rate_rows()
     end if
     !--- He I 2^3S photoionization rate Phi_3 and its heating (the output
     !--- diagnostic par%hei_metastable and the coupling
     !--- par%hei_metastable_coupling)
     if (par%hei_metastable .or. par%hei_metastable_coupling) then
-       block
-         use hei_metastable_mod, only : hei_metastable_path_setup
-         call hei_metastable_path_setup(nleaf)
-       end block
+       row_he3 = nrow + 1;  nrow = nrow + 2
     end if
-    !--- measured gas absorption (absorption_reemission): created anew on a
-    !--- new grid (allocate_shared initializes the window).
-    !--- Collective on the node, as every caller (main, the re-refinement)
-    !--- runs on all ranks.
-    reemission_on = trim(par%diffuse_launch) == 'absorption_reemission'
-    absorbed_field_valid = .false.
-    if (allocated(gas_absorbed_now)) deallocate(gas_absorbed_now)
-    if (allocated(reemitted_leaf)) deallocate(reemitted_leaf)
-    if (allocated(event_gas_leaf)) deallocate(event_gas_leaf)
     if (reemission_on) then
-       allocate(gas_absorbed_now(nleaf), &
-                reemitted_leaf(NDIFFUSE_CHANNEL,nleaf), event_gas_leaf(nleaf))
-       gas_absorbed_now = 0.0_wp
+       row_gas = nrow + 1;  nrow = nrow + 1
+    end if
+
+    !--- all arrays zero: no rate before the first pass, a restart or the
+    !--- rates carried onto a new grid
+    call allocate_grid_array(leaf_rates, [nrow, nleaf])
+    call allocate_grid_array(leaf_crossed, [nleaf])
+    gamma_HI   => leaf_rates(I_GHI,:)
+    gamma_HeI  => leaf_rates(I_GHEI,:)
+    gamma_HeII => leaf_rates(I_GHEII,:)
+    heat_HI    => leaf_rates(I_HHI,:)
+    heat_HeI   => leaf_rates(I_HHEI,:)
+    heat_HeII  => leaf_rates(I_HHEII,:)
+    if (row_sec > 0)   photoelectron_deposition => leaf_rates(row_sec:row_sec+NSEC-1,:)
+    if (row_metal > 0) call species_attach_rates(leaf_rates, row_metal)
+    if (row_he3 > 0)   call hei_metastable_attach_rates(leaf_rates, row_he3)
+
+    if (par%absorption_ledger) then
+       allocate(ledger_leaf(LEDGER_NLEAF_ABS, 0:LEDGER_NSRC-1, nleaf))
+       ledger_leaf = 0.0_wp
+    end if
+    if (reemission_on) then
+       call allocate_grid_array(transported_gamma_HI, [nleaf])
+       allocate(reemitted_leaf(NDIFFUSE_CHANNEL,nleaf), event_gas_leaf(nleaf))
        reemitted_leaf = 0.0_wp
        event_gas_leaf = 0.0_wp
-       call allocate_shared(absorbed_owner(1), gas_absorbed_power, [nleaf])
     end if
   end subroutine ion_score_setup
 
@@ -372,14 +386,14 @@ contains
   end subroutine ion_score_resize
 
   subroutine ion_score_reset()
-    if (.not. allocated(hhe_rate_path)) allocate(hhe_rate_path(NHHE, score_nleaf))
-    if (.not. allocated(band_path)) allocate(band_path(score_nleaf))
-    if (par%use_sec_ion .and. .not. allocated(sec_ion_path)) &
-       allocate(sec_ion_path(NSEC, score_nleaf))
-    if (allocated(hhe_rate_path)) hhe_rate_path = 0.0_wp
-    if (allocated(band_path)) band_path = 0.0_wp
-    if (allocated(dust_abs_path)) dust_abs_path = 0.0_wp
-    if (allocated(sec_ion_path)) sec_ion_path = 0.0_wp
+    integer :: il
+    !$omp parallel do schedule(static) private(il)
+    do il = 1, score_nleaf
+       leaf_rates(:,il) = 0.0_wp
+       leaf_crossed(il) = 0_int8
+    end do
+    !$omp end parallel do
+    pass = pass_totals_type()
     direct_segments = 0_int64
     sampled_segments = 0_int64
     energy_emitted = 0.0_wp
@@ -390,18 +404,6 @@ contains
     energy_lost_scattered = 0.0_wp
     energy_path_absorbed = 0.0_wp
     lost_flights = 0_int64
-    energy_emitted_acc = 0.0_ENERGY_ACC_WP
-    energy_extinguished_acc = 0.0_ENERGY_ACC_WP
-    energy_transmitted_acc = 0.0_ENERGY_ACC_WP
-    energy_scattered_escaped_acc = 0.0_ENERGY_ACC_WP
-    energy_lost_direct_acc = 0.0_ENERGY_ACC_WP
-    energy_lost_scattered_acc = 0.0_ENERGY_ACC_WP
-    energy_path_absorbed_acc = 0.0_ENERGY_ACC_WP
-    ledger_emitted = 0.0_ENERGY_ACC_WP
-    ledger_escaped = 0.0_ENERGY_ACC_WP
-    ledger_absorbed = 0.0_ENERGY_ACC_WP
-    ledger_lost = 0.0_ENERGY_ACC_WP
-    ledger_roulette = 0.0_ENERGY_ACC_WP
     if (allocated(ledger_leaf)) ledger_leaf = 0.0_wp
     energy_forced = 0.0_wp
     energy_deposited = 0.0_wp
@@ -410,41 +412,18 @@ contains
     energy_event_dust = 0.0_wp
     energy_reemission_expected = 0.0_wp
     energy_reemitted = 0.0_wp
-    energy_forced_acc = 0.0_ENERGY_ACC_WP
-    energy_deposited_acc = 0.0_ENERGY_ACC_WP
-    energy_roulette_acc = 0.0_ENERGY_ACC_WP
-    energy_event_gas_acc = 0.0_ENERGY_ACC_WP
-    energy_event_dust_acc = 0.0_ENERGY_ACC_WP
-    energy_reemission_expected_acc = 0.0_ENERGY_ACC_WP
-    energy_reemitted_acc = 0.0_ENERGY_ACC_WP
     interaction_count = 0_int64
     reemission_count = 0_int64
     max_continuation = 0.0_wp
     max_gain_weight = 0.0_wp
     root_energy = 0.0_wp
-    root_energy_acc = 0.0_ENERGY_ACC_WP
-    !--- this pass's estimate only; the published value is kept until
-    !--- ion_score_reduce replaces it
-    if (reemission_on .and. .not. allocated(gas_absorbed_now)) allocate(gas_absorbed_now(score_nleaf))
-    if (allocated(gas_absorbed_now)) gas_absorbed_now = 0.0_wp
     absorbed_field_valid = .false.
     if (allocated(reemitted_leaf)) reemitted_leaf = 0.0_wp
     if (allocated(event_gas_leaf)) event_gas_leaf = 0.0_wp
-    if (par%use_metals) then
-       block
-         use species_mod, only : species_rate_path_reset
-         call species_rate_path_reset()
-       end block
-    end if
-    if (par%hei_metastable .or. par%hei_metastable_coupling) then
-       block
-         use hei_metastable_mod, only : hei_metastable_path_reset
-         call hei_metastable_path_reset()
-       end block
-    end if
   end subroutine ion_score_reset
 
   subroutine score_ion_path(photon, il, path_lum)
+    use, intrinsic :: iso_c_binding, only : c_ptr, c_loc, c_null_ptr
     use jtally_mod,       only : jt_ion_path, jt_ion_on
     use dust_ir_band_mod, only : transported_band, BAND_DUST_IR, &
                                  dust_ir_absorb_path
@@ -453,8 +432,10 @@ contains
     type(photon_type), intent(in) :: photon
     integer,           intent(in) :: il
     real(kind=wp),     intent(in) :: path_lum
-    integer :: inu
+    type(c_ptr) :: energy_bin
     real(kind=wp) :: energy, coeff(NHHE), sabs
+    real(kind=wp) :: add(NROW_MAX)       ! what this path adds to the record
+    integer(kind=int8) :: crossed
 
     if (path_lum == 0.0_wp) return
     !--- Dust thermal re-emission packets sit below every gas photoionization
@@ -468,38 +449,43 @@ contains
        call dust_ir_absorb_path(il, path_lum*sabs)
        return
     end if
-    inu = photon%inu
-    if (jt_ion_on) jt_ion_path(inu,il) = jt_ion_path(inu,il) + path_lum
-    band_path(il) = band_path(il) + path_lum
-    !--- EUV grain-heating integral: accumulate the packet's dust absorption
-    !--- cross section, evaluated at its exact energy for the grains of leaf il.
-    if (allocated(dust_abs_path)) then
+    !--- most paths find the mark set: read it first, so that the cache line
+    !--- is not taken from the other threads for nothing
+    !$omp atomic read
+    crossed = leaf_crossed(il)
+    if (crossed == 0_int8) then
+       !$omp atomic write
+       leaf_crossed(il) = 1_int8
+    end if
+    !--- EUV/FUV grain-heating integral: the packet's dust absorption cross
+    !--- section, evaluated at its exact energy for the grains of leaf il.
+    if (row_dust > 0) then
        call ion_packet_dust_optics(photon, il, sabs)
-       dust_abs_path(il) = dust_abs_path(il) + path_lum*sabs
+       add(row_dust) = path_lum*sabs
     end if
     !--- photoelectron energy above E_SECONDARY, by absorber and energy node,
     !--- at the packet's own energy.
-    if (allocated(sec_ion_path)) then
+    if (row_sec > 0) then
        block
          real(kind=wp) :: en, sig(3), eth(3), w(N_EDEP)
-         integer :: ia
+         integer :: ia, row
          en  = photon%ionphys%energy_eV
          sig = [photon%ionphys%sigma_HI, photon%ionphys%sigma_HeI, &
                 photon%ionphys%sigma_HeII]
          eth = [eth_HI, eth_HeI, eth_HeII]
+         add(row_sec:row_sec+NSEC-1) = 0.0_wp
          do ia = 1, 3
             if (en - eth(ia) <= E_SECONDARY) cycle
             call photoelectron_energy_weights(en - eth(ia), w)
-            sec_ion_path((ia-1)*N_EDEP+1:ia*N_EDEP, il) = &
-               sec_ion_path((ia-1)*N_EDEP+1:ia*N_EDEP, il) &
-               + path_lum*sig(ia)*(1.0_wp - eth(ia)/en)*w
+            row = row_sec + (ia-1)*N_EDEP
+            add(row:row+N_EDEP-1) = path_lum*sig(ia)*(1.0_wp - eth(ia)/en)*w
          end do
        end block
     end if
     if (photon%nevent > 0) then
-       sampled_segments = sampled_segments + 1_int64
+       acc%sampled_segments = acc%sampled_segments + 1_int64
     else
-       direct_segments = direct_segments + 1_int64
+       acc%direct_segments = acc%direct_segments + 1_int64
     end if
     energy = photon%ionphys%energy_eV
     coeff(I_GHI)   = photon%ionphys%sigma_HI/(energy*ev2erg)
@@ -511,30 +497,33 @@ contains
                      max(1.0_wp-eth_HeI/energy,0.0_wp)
     coeff(I_HHEII) = photon%ionphys%sigma_HeII * &
                      max(1.0_wp-eth_HeII/energy,0.0_wp)
-    hhe_rate_path(:,il) = hhe_rate_path(:,il) + path_lum*coeff
-    if (par%use_metals) then
+    add(1:NHHE) = path_lum*coeff
+    if (row_metal > 0) then
        block
-         use species_mod, only : species_rate_path_score
-         call species_rate_path_score(photon%ionphys%energy_eV, &
+         use species_mod, only : species_rate_path_terms
+         call species_rate_path_terms(photon%ionphys%energy_eV, &
               photon%ionphys%sigma_metal, photon%ionphys%heat_metal, &
-              photon%ionphys%n_metal, il, path_lum)
+              photon%ionphys%n_metal, path_lum, add(row_metal:))
        end block
     end if
-    if (par%hei_metastable .or. par%hei_metastable_coupling) then
+    if (row_he3 > 0) then
        block
-         use hei_metastable_mod, only : hei_metastable_path_score
-         call hei_metastable_path_score(il, photon%ionphys%energy_eV, path_lum)
+         use hei_metastable_mod, only : hei_metastable_path_terms
+         add(row_he3:row_he3+1) = hei_metastable_path_terms(photon%ionphys%energy_eV, path_lum)
        end block
     end if
-    if (par%absorption_ledger) call ledger_score(photon, il, path_lum)
     !--- gas-absorbed power A of the leaf (absorption_reemission)
-    if (reemission_on) then
+    if (row_gas > 0) then
        block
          use ion_packet_mod, only : ion_packet_gas_opacity
-         gas_absorbed_now(il) = gas_absorbed_now(il) &
-                                + path_lum*ion_packet_gas_opacity(photon, il)
+         add(row_gas) = path_lum*ion_packet_gas_opacity(photon, il)
        end block
     end if
+    energy_bin = c_null_ptr
+    if (jt_ion_on) energy_bin = c_loc(jt_ion_path(photon%inu,il))
+    call add_under_cell_lock(leaf_rates(:,il), add, int(nrow,int64), int(il,int64), &
+                             energy_bin, path_lum)
+    if (par%absorption_ledger) call ledger_score(photon, il, path_lum)
   end subroutine score_ion_path
 
   !--- photons absorbed on one scored segment, by absorber, with the
@@ -547,7 +536,7 @@ contains
     integer,           intent(in) :: il
     real(kind=wp),     intent(in) :: path_lum
     real(kind=wp) :: kap(LEDGER_NABS), nH, sabs
-    integer :: is
+    integer :: is, ia
     nH = gas_nH(il)
     kap = 0.0_wp
     kap(1) = nH*gas_xHI(il)*photon%ionphys%sigma_HI*par%distance2cm
@@ -566,21 +555,29 @@ contains
     end if
     is = min(max(photon%source_channel, 0), LEDGER_NSRC-1)
     kap = path_lum*kap/(photon%ionphys%energy_eV*ev2erg)
-    ledger_absorbed(:,is) = ledger_absorbed(:,is) + real(kap, ENERGY_ACC_WP)
-    ledger_leaf(:,is,il) = ledger_leaf(:,is,il) + kap(1:LEDGER_NLEAF_ABS)
+    acc%ledger_absorbed(:,is) = acc%ledger_absorbed(:,is) + real(kap, ENERGY_ACC_WP)
+    do ia = 1, LEDGER_NLEAF_ABS
+       !$omp atomic update
+       ledger_leaf(ia,is,il) = ledger_leaf(ia,is,il) + kap(ia)
+    end do
     !--- the same absorptions in energy [erg/s], for the comparison with the
     !--- physical absorbed total (ion_score_report_energy_closure)
-    energy_path_absorbed_acc = energy_path_absorbed_acc &
+    acc%energy_path_absorbed = acc%energy_path_absorbed &
        + real(sum(kap), ENERGY_ACC_WP)*real(photon%ionphys%energy_eV*ev2erg, ENERGY_ACC_WP)
   end subroutine ledger_score
 
-  !--- photons/s absorbed by absorber ia (1 H0, 2 He0, 3 He+) in every leaf
-  !--- from source is, after ion_score_reduce
+  !--- photons/s absorbed by absorber ia (1 H0, 2 He0, 3 He+), out(source,
+  !--- leaf) for the leaves from first_leaf on, after ion_score_reduce
   ! Reduced leaf ledger values are valid on world rank 0 only.
-  subroutine ion_score_ledger_leaf(ia, is, out)
-    integer,       intent(in)  :: ia, is
-    real(kind=wp), intent(out) :: out(:)
-    out = ledger_leaf(ia, is, 1:size(out))
+  subroutine ion_score_ledger_leaf(ia, first_leaf, out)
+    integer,       intent(in)  :: ia, first_leaf
+    real(kind=wp), intent(out) :: out(0:,:)
+    integer :: il
+    !$omp parallel do schedule(static)
+    do il = 1, size(out,2)
+       out(:,il) = ledger_leaf(ia,:,first_leaf+il-1)
+    end do
+    !$omp end parallel do
   end subroutine ion_score_ledger_leaf
 
   !--- one launched packet at its edge walk: the direct split of its
@@ -609,17 +606,17 @@ contains
     end if
     luminosity = photon%Lpacket*photon%wgt
     transmission = exp(-max(tau_edge,0.0_wp))
-    energy_emitted_acc = energy_emitted_acc + real(luminosity, ENERGY_ACC_WP)
+    acc%energy_emitted = acc%energy_emitted + real(luminosity, ENERGY_ACC_WP)
     !--- L (1 - T) at full relative accuracy for every tau_edge
     !--- (define::extinguished_fraction; L - L T vanished in thin media)
-    energy_extinguished_acc = energy_extinguished_acc + real( &
+    acc%energy_extinguished = acc%energy_extinguished + real( &
        luminosity*extinguished_fraction(max(tau_edge,0.0_wp)), ENERGY_ACC_WP)
-    energy_transmitted_acc = energy_transmitted_acc + real( &
+    acc%energy_transmitted = acc%energy_transmitted + real( &
        luminosity*transmission, ENERGY_ACC_WP)
     if (edge_lost) then
-       energy_lost_direct_acc = energy_lost_direct_acc + real( &
+       acc%energy_lost_direct = acc%energy_lost_direct + real( &
           luminosity*transmission, ENERGY_ACC_WP)
-       lost_flights = lost_flights + 1_int64
+       acc%lost_flights = acc%lost_flights + 1_int64
     end if
     if (par%absorption_ledger) then
        block
@@ -627,23 +624,23 @@ contains
          real(kind=wp) :: nphot
          is = min(max(photon%source_channel, 0), LEDGER_NSRC-1)
          nphot = luminosity/(photon%energy_eV*ev2erg)
-         ledger_emitted(is) = ledger_emitted(is) + real(nphot, ENERGY_ACC_WP)
-         if (.not. edge_lost) ledger_escaped(is) = ledger_escaped(is) &
+         acc%ledger_emitted(is) = acc%ledger_emitted(is) + real(nphot, ENERGY_ACC_WP)
+         if (.not. edge_lost) acc%ledger_escaped(is) = acc%ledger_escaped(is) &
             + real(nphot*transmission, ENERGY_ACC_WP)
-         if (edge_lost) ledger_lost(is) = ledger_lost(is) &
+         if (edge_lost) acc%ledger_lost(is) = acc%ledger_lost(is) &
             + real(nphot*transmission, ENERGY_ACC_WP)
        end block
     end if
     block
       integer :: ir
       ir = root_index(photon)
-      root_energy_acc(ROOT_LAUNCHED,ir) = root_energy_acc(ROOT_LAUNCHED,ir) &
+      acc%root_energy(ROOT_LAUNCHED,ir) = acc%root_energy(ROOT_LAUNCHED,ir) &
          + real(luminosity, ENERGY_ACC_WP)
       if (edge_lost) then
-         root_energy_acc(ROOT_LOST,ir) = root_energy_acc(ROOT_LOST,ir) &
+         acc%root_energy(ROOT_LOST,ir) = acc%root_energy(ROOT_LOST,ir) &
             + real(luminosity*transmission, ENERGY_ACC_WP)
       else
-         root_energy_acc(ROOT_ESCAPED,ir) = root_energy_acc(ROOT_ESCAPED,ir) &
+         acc%root_energy(ROOT_ESCAPED,ir) = acc%root_energy(ROOT_ESCAPED,ir) &
             + real(luminosity*transmission, ENERGY_ACC_WP)
       end if
     end block
@@ -671,7 +668,7 @@ contains
     use dust_ir_band_mod, only : transported_band, BAND_DUST_IR
     type(photon_type), intent(in) :: photon
     if (transported_band == BAND_DUST_IR) return
-    energy_forced_acc = energy_forced_acc &
+    acc%energy_forced = acc%energy_forced &
        + real(photon%Lpacket*photon%wgt, ENERGY_ACC_WP)
   end subroutine ion_score_forced_interaction
 
@@ -685,11 +682,11 @@ contains
     integer :: ir
     if (transported_band == BAND_DUST_IR) return
     deposit = photon%Lpacket*wgt_in - photon%Lpacket*photon%wgt
-    energy_deposited_acc = energy_deposited_acc + real(deposit, ENERGY_ACC_WP)
+    acc%energy_deposited = acc%energy_deposited + real(deposit, ENERGY_ACC_WP)
     ir = root_index(photon)
-    root_energy_acc(ROOT_DEPOSITED,ir) = root_energy_acc(ROOT_DEPOSITED,ir) &
+    acc%root_energy(ROOT_DEPOSITED,ir) = acc%root_energy(ROOT_DEPOSITED,ir) &
        + real(deposit, ENERGY_ACC_WP)
-    interaction_count = interaction_count + 1_int64
+    acc%interaction_count = acc%interaction_count + 1_int64
   end subroutine ion_score_interaction
 
   !--- absorption_reemission: the gross gas and dust absorption and the
@@ -703,12 +700,14 @@ contains
     real(kind=wp) :: w
     if (transported_band == BAND_DUST_IR) return
     w = photon%Lpacket*wgt_in
-    energy_event_gas_acc  = energy_event_gas_acc  + real(w*gas_share, ENERGY_ACC_WP)
-    energy_event_dust_acc = energy_event_dust_acc + real(w*dust_share, ENERGY_ACC_WP)
-    energy_reemission_expected_acc = energy_reemission_expected_acc &
+    acc%energy_event_gas  = acc%energy_event_gas  + real(w*gas_share, ENERGY_ACC_WP)
+    acc%energy_event_dust = acc%energy_event_dust + real(w*dust_share, ENERGY_ACC_WP)
+    acc%energy_reemission_expected = acc%energy_reemission_expected &
        + real(w*reemit_share, ENERGY_ACC_WP)
-    if (allocated(event_gas_leaf) .and. photon%icell_amr > 0) &
+    if (allocated(event_gas_leaf) .and. photon%icell_amr > 0) then
+       !$omp atomic update
        event_gas_leaf(photon%icell_amr) = event_gas_leaf(photon%icell_amr) + w*gas_share
+    end if
   end subroutine ion_score_interaction_absorption
 
   !--- a selected re-emission branch: photon carries its new channel and
@@ -724,31 +723,33 @@ contains
     luminosity = photon%Lpacket*photon%wgt
     is = channel_index(photon)
     if (is >= 1 .and. is <= NDIFFUSE_CHANNEL) then
-       energy_reemitted_acc(is) = energy_reemitted_acc(is) &
+       acc%energy_reemitted(is) = acc%energy_reemitted(is) &
                                   + real(luminosity, ENERGY_ACC_WP)
        !--- by absorbing leaf (the packet has not moved since the absorption)
-       if (allocated(reemitted_leaf) .and. photon%icell_amr > 0) &
+       if (allocated(reemitted_leaf) .and. photon%icell_amr > 0) then
+          !$omp atomic update
           reemitted_leaf(is,photon%icell_amr) = reemitted_leaf(is,photon%icell_amr) &
                                                 + luminosity
+       end if
     end if
     ir = root_index(photon)
-    root_energy_acc(ROOT_REEMITTED,ir) = root_energy_acc(ROOT_REEMITTED,ir) &
+    acc%root_energy(ROOT_REEMITTED,ir) = acc%root_energy(ROOT_REEMITTED,ir) &
        + real(luminosity, ENERGY_ACC_WP)
-    reemission_count = reemission_count + 1_int64
-    if (par%absorption_ledger) ledger_emitted(is) = ledger_emitted(is) &
+    acc%reemission_count = acc%reemission_count + 1_int64
+    if (par%absorption_ledger) acc%ledger_emitted(is) = acc%ledger_emitted(is) &
        + real(luminosity/(photon%energy_eV*ev2erg), ENERGY_ACC_WP)
   end subroutine ion_score_reemission
 
   !--- the continuation factor t of one interaction (its maximum is reported)
   subroutine ion_score_continuation_factor(t)
     real(kind=wp), intent(in) :: t
-    max_continuation = max(max_continuation, t)
+    acc%max_continuation = max(acc%max_continuation, t)
   end subroutine ion_score_continuation_factor
 
   !--- a weight reached by a history that has had an interaction with t > 1
   subroutine ion_score_gain_history_weight(w)
     real(kind=wp), intent(in) :: w
-    max_gain_weight = max(max_gain_weight, w)
+    acc%max_gain_weight = max(acc%max_gain_weight, w)
   end subroutine ion_score_gain_history_weight
 
   !--- Russian roulette: wgt_in the weight before it; a survivor carries
@@ -768,13 +769,13 @@ contains
     else
        q = photon%Lpacket*wgt_in
     end if
-    energy_roulette_acc = energy_roulette_acc + real(q, ENERGY_ACC_WP)
+    acc%energy_roulette = acc%energy_roulette + real(q, ENERGY_ACC_WP)
     ir = root_index(photon)
-    root_energy_acc(ROOT_ROULETTE,ir) = root_energy_acc(ROOT_ROULETTE,ir) &
+    acc%root_energy(ROOT_ROULETTE,ir) = acc%root_energy(ROOT_ROULETTE,ir) &
        + real(q, ENERGY_ACC_WP)
     if (par%absorption_ledger) then
        is = channel_index(photon)
-       ledger_roulette(is) = ledger_roulette(is) &
+       acc%ledger_roulette(is) = acc%ledger_roulette(is) &
           + real(q/(photon%energy_eV*ev2erg), ENERGY_ACC_WP)
     end if
   end subroutine ion_score_roulette
@@ -797,13 +798,13 @@ contains
        return
     end if
     luminosity = photon%wgt*photon%Lpacket
-    energy_scattered_escaped_acc = energy_scattered_escaped_acc &
+    acc%energy_scattered_escaped = acc%energy_scattered_escaped &
        + real(luminosity, ENERGY_ACC_WP)
-    root_energy_acc(ROOT_ESCAPED,root_index(photon)) = &
-       root_energy_acc(ROOT_ESCAPED,root_index(photon)) + real(luminosity, ENERGY_ACC_WP)
+    acc%root_energy(ROOT_ESCAPED,root_index(photon)) = &
+       acc%root_energy(ROOT_ESCAPED,root_index(photon)) + real(luminosity, ENERGY_ACC_WP)
     if (.not. par%absorption_ledger) return
     is = min(max(photon%source_channel, 0), LEDGER_NSRC-1)
-    ledger_escaped(is) = ledger_escaped(is) + real( &
+    acc%ledger_escaped(is) = acc%ledger_escaped(is) + real( &
        luminosity/(photon%energy_eV*ev2erg), ENERGY_ACC_WP)
   end subroutine ion_score_scattered_escape
 
@@ -819,14 +820,14 @@ contains
        call dust_ir_lost_weight(photon%wgt*photon%Lpacket)
        return
     end if
-    energy_lost_scattered_acc = energy_lost_scattered_acc &
+    acc%energy_lost_scattered = acc%energy_lost_scattered &
        + real(photon%wgt*photon%Lpacket, ENERGY_ACC_WP)
-    lost_flights = lost_flights + 1_int64
-    root_energy_acc(ROOT_LOST,root_index(photon)) = &
-       root_energy_acc(ROOT_LOST,root_index(photon)) &
+    acc%lost_flights = acc%lost_flights + 1_int64
+    acc%root_energy(ROOT_LOST,root_index(photon)) = &
+       acc%root_energy(ROOT_LOST,root_index(photon)) &
        + real(photon%wgt*photon%Lpacket, ENERGY_ACC_WP)
-    if (par%absorption_ledger) ledger_lost(channel_index(photon)) = &
-       ledger_lost(channel_index(photon)) &
+    if (par%absorption_ledger) acc%ledger_lost(channel_index(photon)) = &
+       acc%ledger_lost(channel_index(photon)) &
        + real(photon%wgt*photon%Lpacket/(photon%energy_eV*ev2erg), ENERGY_ACC_WP)
   end subroutine ion_score_lost_weight
 
@@ -837,25 +838,18 @@ contains
     integer(kind=int64) :: counts(3)
     real(kind=wp) :: energy_totals(7)
 
-    call sum_into_shared(hhe_rate_path, score_result_owner(1))
-    deallocate(hhe_rate_path)
-    call sum_into_shared(band_path, score_result_owner(2))
-    deallocate(band_path)
-    if (allocated(dust_abs_path)) call sum_to_all_ranks(dust_abs_path)
-    if (allocated(sec_ion_path)) then
-       call sum_into_shared(sec_ion_path, score_result_owner(3))
-       deallocate(sec_ion_path)
-    end if
-    counts = [direct_segments, sampled_segments, lost_flights]
+    call sum_to_all_ranks(leaf_rates)
+    call mark_on_any_rank(leaf_crossed)
+    counts = [pass%direct_segments, pass%sampled_segments, pass%lost_flights]
     call MPI_ALLREDUCE(MPI_IN_PLACE, counts, 3, MPI_INTEGER8, MPI_SUM, &
                        MPI_COMM_WORLD, ierr)
     direct_segments = counts(1)
     sampled_segments = counts(2)
     lost_flights = counts(3)
-    energy_totals = real([energy_emitted_acc, energy_extinguished_acc, &
-       energy_transmitted_acc, energy_scattered_escaped_acc, &
-       energy_lost_direct_acc, energy_lost_scattered_acc, &
-       energy_path_absorbed_acc], wp)
+    energy_totals = real([pass%energy_emitted, pass%energy_extinguished, &
+       pass%energy_transmitted, pass%energy_scattered_escaped, &
+       pass%energy_lost_direct, pass%energy_lost_scattered, &
+       pass%energy_path_absorbed], wp)
     call MPI_ALLREDUCE(MPI_IN_PLACE, energy_totals, 7, &
                        MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
     energy_emitted = energy_totals(1)
@@ -866,22 +860,83 @@ contains
     energy_lost_scattered = energy_totals(6)
     energy_path_absorbed = energy_totals(7)
     call interaction_totals_reduce()
-    if (reemission_on) call gas_absorbed_power_publish()
-    absorbed_field_valid = reemission_on
     if (par%absorption_ledger) call ledger_reduce()
-    if (par%use_metals) then
-       block
-         use species_mod, only : species_rate_path_reduce
-         call species_rate_path_reduce()
-       end block
-    end if
-    if (par%hei_metastable .or. par%hei_metastable_coupling) then
-       block
-         use hei_metastable_mod, only : hei_metastable_path_reduce
-         call hei_metastable_path_reduce()
-       end block
-    end if
   end subroutine ion_score_reduce
+
+  !=========================================================================
+  ! The reduced path sums of the pass turned into the rates, in place: the
+  ! factor 1/(V D^2) makes Int 4 pi J_nu coeff dnu of Sum(path_lum coeff).
+  ! The dust and gas absorption rows stay sums (the energy reports read
+  ! them).  Call once after each ion_score_reduce: a second call would
+  ! normalize twice.
+  !=========================================================================
+  subroutine rates_from_path_sums()
+    use cellinfo_mod, only : leaf_volume
+    real(kind=wp) :: fac, dust, gas
+    integer :: il
+    if (.not. associated(leaf_rates)) call abort_run('the rates of the leaves are not allocated')
+    dust = 0.0_wp;  gas = 0.0_wp
+    !$omp parallel do schedule(static) firstprivate(dust, gas) private(il, fac)
+    do il = 1, score_nleaf
+       fac = 1.0_wp/(leaf_volume(il)*par%distance2cm**2)
+       if (row_dust > 0) dust = leaf_rates(row_dust,il)
+       if (row_gas > 0)  gas  = leaf_rates(row_gas,il)
+       leaf_rates(:,il) = leaf_rates(:,il)*fac
+       if (row_dust > 0) leaf_rates(row_dust,il) = dust
+       if (row_gas > 0)  leaf_rates(row_gas,il)  = gas
+       if (reemission_on) transported_gamma_HI(il) = leaf_rates(I_GHI,il)
+    end do
+    !$omp end parallel do
+    absorbed_field_valid = reemission_on
+  end subroutine rates_from_path_sums
+
+  !=========================================================================
+  ! Called by every thread at the two ends of a parallel region in which
+  ! packets travel.  The threads add their totals in the order of their
+  ! numbers, so the sums do not depend on their timing.
+  !=========================================================================
+  subroutine ion_score_thread_begin()
+    acc = pass_totals_type()
+  end subroutine ion_score_thread_begin
+
+  subroutine ion_score_thread_end()
+!$  use omp_lib, only : omp_get_thread_num, omp_get_num_threads
+    integer :: it, me, nt
+    me = 0;  nt = 1
+!$  me = omp_get_thread_num();  nt = omp_get_num_threads()
+    do it = 0, nt-1
+       if (it == me) then
+          pass%energy_emitted = pass%energy_emitted + acc%energy_emitted
+          pass%energy_extinguished = pass%energy_extinguished + acc%energy_extinguished
+          pass%energy_transmitted = pass%energy_transmitted + acc%energy_transmitted
+          pass%energy_scattered_escaped = pass%energy_scattered_escaped + acc%energy_scattered_escaped
+          pass%energy_lost_direct = pass%energy_lost_direct + acc%energy_lost_direct
+          pass%energy_lost_scattered = pass%energy_lost_scattered + acc%energy_lost_scattered
+          pass%energy_path_absorbed = pass%energy_path_absorbed + acc%energy_path_absorbed
+          pass%energy_forced = pass%energy_forced + acc%energy_forced
+          pass%energy_deposited = pass%energy_deposited + acc%energy_deposited
+          pass%energy_roulette = pass%energy_roulette + acc%energy_roulette
+          pass%energy_event_gas = pass%energy_event_gas + acc%energy_event_gas
+          pass%energy_event_dust = pass%energy_event_dust + acc%energy_event_dust
+          pass%energy_reemission_expected = pass%energy_reemission_expected + acc%energy_reemission_expected
+          pass%energy_reemitted = pass%energy_reemitted + acc%energy_reemitted
+          pass%root_energy = pass%root_energy + acc%root_energy
+          pass%ledger_emitted = pass%ledger_emitted + acc%ledger_emitted
+          pass%ledger_escaped = pass%ledger_escaped + acc%ledger_escaped
+          pass%ledger_lost = pass%ledger_lost + acc%ledger_lost
+          pass%ledger_roulette = pass%ledger_roulette + acc%ledger_roulette
+          pass%ledger_absorbed = pass%ledger_absorbed + acc%ledger_absorbed
+          pass%direct_segments = pass%direct_segments + acc%direct_segments
+          pass%sampled_segments = pass%sampled_segments + acc%sampled_segments
+          pass%lost_flights = pass%lost_flights + acc%lost_flights
+          pass%interaction_count = pass%interaction_count + acc%interaction_count
+          pass%reemission_count = pass%reemission_count + acc%reemission_count
+          pass%max_continuation = max(pass%max_continuation, acc%max_continuation)
+          pass%max_gain_weight  = max(pass%max_gain_weight, acc%max_gain_weight)
+       end if
+       !$omp barrier
+    end do
+  end subroutine ion_score_thread_end
 
   !--- the interaction totals (c), (d) and the root sums over ranks, in
   !--- double precision (accumulated in the extended kind)
@@ -892,13 +947,13 @@ contains
     real(kind=wp) :: buf(NBUF)
     integer(kind=int64) :: counts(2)
     integer :: ierr, k
-    buf(1:NSCAL) = real([energy_forced_acc, energy_deposited_acc, &
-       energy_roulette_acc, energy_event_gas_acc, energy_event_dust_acc, &
-       energy_reemission_expected_acc], wp)
+    buf(1:NSCAL) = real([pass%energy_forced, pass%energy_deposited, &
+       pass%energy_roulette, pass%energy_event_gas, pass%energy_event_dust, &
+       pass%energy_reemission_expected], wp)
     k = NSCAL
-    buf(k+1:k+NDIFFUSE_CHANNEL) = real(energy_reemitted_acc, wp)
+    buf(k+1:k+NDIFFUSE_CHANNEL) = real(pass%energy_reemitted, wp)
     k = k + NDIFFUSE_CHANNEL
-    buf(k+1:) = reshape(real(root_energy_acc, wp), [NROOT_TERM*LEDGER_NSRC])
+    buf(k+1:) = reshape(real(pass%root_energy, wp), [NROOT_TERM*LEDGER_NSRC])
     call MPI_ALLREDUCE(MPI_IN_PLACE, buf, NBUF, MPI_DOUBLE_PRECISION, &
                        MPI_SUM, MPI_COMM_WORLD, ierr)
     energy_forced = buf(1)
@@ -909,11 +964,13 @@ contains
     energy_reemission_expected = buf(6)
     energy_reemitted = buf(NSCAL+1:NSCAL+NDIFFUSE_CHANNEL)
     root_energy = reshape(buf(k+1:), [NROOT_TERM, LEDGER_NSRC])
-    counts = [interaction_count, reemission_count]
+    counts = [pass%interaction_count, pass%reemission_count]
     call MPI_ALLREDUCE(MPI_IN_PLACE, counts, 2, MPI_INTEGER8, MPI_SUM, &
                        MPI_COMM_WORLD, ierr)
     interaction_count = counts(1)
     reemission_count = counts(2)
+    max_continuation = pass%max_continuation
+    max_gain_weight  = pass%max_gain_weight
     call MPI_ALLREDUCE(MPI_IN_PLACE, max_continuation, 1, MPI_DOUBLE_PRECISION, &
                        MPI_MAX, MPI_COMM_WORLD, ierr)
     call MPI_ALLREDUCE(MPI_IN_PLACE, max_gain_weight, 1, MPI_DOUBLE_PRECISION, &
@@ -924,40 +981,28 @@ contains
     end if
   end subroutine interaction_totals_reduce
 
-  !--- A of this pass: private scores summed directly into the shared
-  !--- gas_absorbed_power result.  A diagnostic (GasAbsorbedPower); the split of the
-  !--- emission is formed from the photoionization counts
-  !--- (previous_photoionizations).
-  subroutine gas_absorbed_power_publish()
-    call sum_into_shared(gas_absorbed_now, absorbed_owner(1))
-    deallocate(gas_absorbed_now)
-  end subroutine gas_absorbed_power_publish
-
-  subroutine gas_absorbed_power_sync()
-    call publish_shared(absorbed_owner)
-  end subroutine gas_absorbed_power_sync
-
   !=========================================================================
   ! N_abs,s of the header for leaf il: the photoionizations [1/s] of H0,
   ! He0 and He+ (nabs(1:3)) in the field of the last reduced pass with the
-  ! densities of the current gas state, D n_s Sum(path_lum sigma_s/(E erg))
-  ! (V Gamma_s, V = (2 half D)^3, Gamma_s = Sum(...)/((2 half)^3 D^2)).
-  ! valid is .false. (and nabs = 0) without the path sums of a reduced pass
+  ! densities of the current gas state, V n_s Gamma_s, of the transported
+  ! radiation (the local 584 A absorption is not counted).
+  ! valid is .false. (and nabs = 0) without the rates of a reduced pass
   ! on the present grid: the first pass, after a restart, after a
   ! re-refinement (absorbed_field_valid).
   !=========================================================================
   subroutine previous_photoionizations(il, nabs, valid)
     use gas_state_mod, only : gas_nH, gas_xHI, gas_xHeI, gas_xHeII
+    use cellinfo_mod,  only : leaf_volume
     integer,       intent(in)  :: il
     real(kind=wp), intent(out) :: nabs(3)
     logical,       intent(out) :: valid
     nabs = 0.0_wp
     valid = absorbed_field_valid .and. il >= 1 .and. il <= score_nleaf
     if (.not. valid) return
-    nabs(1) = gas_nH(il)*gas_xHI(il)*hhe_rate_sum(I_GHI,il)
-    nabs(2) = gas_nH(il)*par%abund_He*gas_xHeI(il)*hhe_rate_sum(I_GHEI,il)
-    nabs(3) = gas_nH(il)*par%abund_He*gas_xHeII(il)*hhe_rate_sum(I_GHEII,il)
-    nabs = nabs*par%distance2cm
+    nabs(1) = gas_nH(il)*gas_xHI(il)*transported_gamma_HI(il)
+    nabs(2) = gas_nH(il)*par%abund_He*gas_xHeI(il)*gamma_HeI(il)
+    nabs(3) = gas_nH(il)*par%abund_He*gas_xHeII(il)*gamma_HeII(il)
+    nabs = nabs*leaf_volume(il)*par%distance2cm**3
   end subroutine previous_photoionizations
 
 
@@ -968,18 +1013,18 @@ contains
     real(kind=wp) :: buf((4 + LEDGER_NABS)*LEDGER_NSRC)
     integer :: ierr, n
     n = LEDGER_NSRC
-    buf(1:n)         = real(ledger_emitted, wp)
-    buf(n+1:2*n)     = real(ledger_escaped, wp)
-    buf(2*n+1:3*n)   = real(ledger_lost, wp)
-    buf(3*n+1:4*n)   = real(ledger_roulette, wp)
-    buf(4*n+1:)      = reshape(real(ledger_absorbed, wp), [LEDGER_NABS*n])
+    buf(1:n)         = real(pass%ledger_emitted, wp)
+    buf(n+1:2*n)     = real(pass%ledger_escaped, wp)
+    buf(2*n+1:3*n)   = real(pass%ledger_lost, wp)
+    buf(3*n+1:4*n)   = real(pass%ledger_roulette, wp)
+    buf(4*n+1:)      = reshape(real(pass%ledger_absorbed, wp), [LEDGER_NABS*n])
     call MPI_ALLREDUCE(MPI_IN_PLACE, buf, size(buf), MPI_DOUBLE_PRECISION, &
                        MPI_SUM, MPI_COMM_WORLD, ierr)
-    ledger_emitted  = real(buf(1:n), ENERGY_ACC_WP)
-    ledger_escaped  = real(buf(n+1:2*n), ENERGY_ACC_WP)
-    ledger_lost     = real(buf(2*n+1:3*n), ENERGY_ACC_WP)
-    ledger_roulette = real(buf(3*n+1:4*n), ENERGY_ACC_WP)
-    ledger_absorbed = real(reshape(buf(4*n+1:), [LEDGER_NABS, n]), ENERGY_ACC_WP)
+    pass%ledger_emitted  = real(buf(1:n), ENERGY_ACC_WP)
+    pass%ledger_escaped  = real(buf(n+1:2*n), ENERGY_ACC_WP)
+    pass%ledger_lost     = real(buf(2*n+1:3*n), ENERGY_ACC_WP)
+    pass%ledger_roulette = real(buf(3*n+1:4*n), ENERGY_ACC_WP)
+    pass%ledger_absorbed = real(reshape(buf(4*n+1:), [LEDGER_NABS, n]), ENERGY_ACC_WP)
     call sum_to_root(ledger_leaf)
   end subroutine ledger_reduce
 
@@ -1014,61 +1059,26 @@ contains
        LEDGER_ABS_NAME, 'escaped  ', 'lost     ', 'roulette ', &
        '(abs+esc+lost)/em-1', '[', trim(label), ']'
     do is = 0, LEDGER_NSRC-1
-       em = real(ledger_emitted(is), wp)
+       em = real(pass%ledger_emitted(is), wp)
        if (em <= 0.0_wp) cycle
-       ab = real(ledger_absorbed(:,is), wp)
-       es = real(ledger_escaped(is), wp)
-       ls = real(ledger_lost(is), wp)
-       rq = real(ledger_roulette(is), wp)
+       ab = real(pass%ledger_absorbed(:,is), wp)
+       es = real(pass%ledger_escaped(is), wp)
+       ls = real(pass%ledger_lost(is), wp)
+       rq = real(pass%ledger_roulette(is), wp)
        write(*,'(a,a8,9es12.4e3,es11.2)') ' LEDGER: ', SRC_NAME(is), em, ab, es, &
           ls, rq, (sum(ab) + es + ls)/em - 1.0_wp
     end do
   end subroutine ion_score_report_ledger
 
-  !--- The H/He rates of the reduced pass: the photoionization rates
-  !--- Gamma [s^-1] into gHI, gHeI, gHeII, and the photoheating rates formed
-  !--- in place in rows I_HHI..I_HHEII of hhe_rate_sum (heat_HI, heat_HeI,
-  !--- heat_HeII).  The node's ranks take disjoint leaves;
-  !--- ion_score_rates_publish publishes the rows once every writer of the
-  !--- node (diffuse_mod::diffuse_apply_hei_584 too) has finished.  Call
-  !--- once after each reduction: a second call would normalize twice.
-  subroutine ion_score_apply_hhe(gHI, gHeI, gHeII)
-    use cellinfo_mod, only : leaf_volume
-    implicit none
-    !--- inout: each rank writes its share of a node-shared array
-    real(kind=wp), intent(inout) :: gHI(:), gHeI(:), gHeII(:)
-    real(kind=wp) :: fac
-    integer :: il
-
-    if (.not. associated(hhe_rate_sum)) &
-       call abort_run('H/He path estimators are not allocated')
-    !--- node-shared output: the node's ranks take disjoint leaves
-    do il = shared_host_rank() + 1, score_nleaf, shared_host_size()
-       fac = 1.0_wp / (leaf_volume(il) * par%distance2cm**2)
-       gHI(il)   = hhe_rate_sum(I_GHI,il)*fac
-       gHeI(il)  = hhe_rate_sum(I_GHEI,il)*fac
-       gHeII(il) = hhe_rate_sum(I_GHEII,il)*fac
-       hhe_rate_sum(I_HHI,il)   = hhe_rate_sum(I_HHI,il)*fac
-       hhe_rate_sum(I_HHEI,il)  = hhe_rate_sum(I_HHEI,il)*fac
-       hhe_rate_sum(I_HHEII,il) = hhe_rate_sum(I_HHEII,il)*fac
-    end do
-  end subroutine ion_score_apply_hhe
-
-  subroutine ion_score_rates_publish()
-    call publish_shared(score_result_owner(1:1))
-  end subroutine ion_score_rates_publish
-
-  !--- Sum(path_lum) [erg/s * code length] of the last reduced pass in
-  !--- leaf il over every band the gas iteration transports (band_path):
-  !--- 4 pi J V integrated over the transported band, up to the factor of
-  !--- ion_score_apply_hhe.  Positive exactly when a packet crossed the leaf.
-  real(kind=wp) function band_path_luminosity(il) result(path)
+  !--- whether a packet of any band the gas iteration transports crossed leaf
+  !--- il in the last reduced pass
+  logical function packet_crossed_leaf(il) result(crossed)
     integer, intent(in) :: il
-    path = band_path_sum(il)
-  end function band_path_luminosity
+    crossed = leaf_crossed(il) /= 0_int8
+  end function packet_crossed_leaf
 
   subroutine ion_score_apply_dust_heat(heat_dust)
-    !--- EUV grain heating [erg/s/cm^3] per leaf.  dust_abs_path
+    !--- EUV/FUV grain heating [erg/s/cm^3] of each leaf.  Row row_dust
     !--- = Sum(path_lum * sigma_abs,dust(E)) with the factor below is the
     !--- transport form of
     !---   heat_dust = 4 pi J_abs rhokap / distance2cm,
@@ -1080,13 +1090,15 @@ contains
     real(kind=wp) :: fac
     integer :: il
 
-    if (.not. allocated(dust_abs_path)) &
+    if (row_dust == 0) &
        call abort_run('dust-absorption path estimator is not allocated')
+    !$omp parallel do schedule(static) private(il, fac)
     do il = 1, score_nleaf
        fac = 1.0_wp / (leaf_volume(il) * par%distance2cm**2)
-       heat_dust(il) = dust_abs_path(il)*fac &
+       heat_dust(il) = leaf_rates(row_dust,il)*fac &
                        * amr_grid%rhokap(il)/par%distance2cm
     end do
+    !$omp end parallel do
   end subroutine ion_score_apply_dust_heat
 
   !--- physical energy totals of the last reduced pass [erg/s]: emitted,
@@ -1133,23 +1145,29 @@ contains
   !=========================================================================
   !--- leaf arrays (absorption_reemission only; size(.) = the leaf count):
   !--- measured = the gas absorption A_i measured in the pass on its own
-  !--- state (GasAbsorbedPower).  The a_i the pass split its emission with
-  !--- is diffuse_mod::diffuse_absorbed_power_leaf.
-  subroutine ion_score_absorbed_power_leaf(measured)
-    real(kind=wp), intent(out) :: measured(:)
+  !--- state (GasAbsorbedPower).  The emission of the pass is split with
+  !--- the photoionizations of the previous pass instead [1/s]
+  !--- (previous_photoionizations).
+  function ion_score_absorbed_power_leaf() result(measured)
+    real(kind=wp), pointer :: measured(:)
     if (.not. reemission_on) call abort_run('ion_score_absorbed_power_leaf: '// &
        'par%diffuse_launch = ''absorption_reemission'' only')
-    measured = gas_absorbed_power(1:size(measured))
-  end subroutine ion_score_absorbed_power_leaf
+    measured => leaf_rates(row_gas,:)
+  end function ion_score_absorbed_power_leaf
 
   !--- reemitted(c, i): sampled re-emission of absorbing leaf i into channel
   !--- c = 1..8 (Sum = Re = L_REEMIT); event_gas(i): Sum G_event of leaf i
-  subroutine ion_score_reemission_leaf(reemitted, event_gas)
+  !--- (of the leaves from first_leaf on, default 1)
+  subroutine ion_score_reemission_leaf(reemitted, event_gas, first_leaf)
     real(kind=wp), intent(out) :: reemitted(:,:), event_gas(:)
+    integer,       intent(in), optional :: first_leaf
+    integer :: before
+    before = 0
+    if (present(first_leaf)) before = first_leaf - 1
     if (.not. reemission_on) call abort_run('ion_score_reemission_leaf: '// &
        'par%diffuse_launch = ''absorption_reemission'' only')
-    reemitted = reemitted_leaf(:,1:size(reemitted,2))
-    event_gas = event_gas_leaf(1:size(event_gas))
+    reemitted = reemitted_leaf(:,before+1:before+size(reemitted,2))
+    event_gas = event_gas_leaf(before+1:before+size(event_gas))
   end subroutine ion_score_reemission_leaf
 
   !--- totals of the pass: sources = launched source luminosity (roots 0
@@ -1185,10 +1203,10 @@ contains
     real(kind=wp), intent(out) :: emitted(0:LEDGER_NSRC-1)
     real(kind=wp), intent(out) :: absorbed(LEDGER_NABS,0:LEDGER_NSRC-1)
     real(kind=wp), intent(out) :: escaped(0:LEDGER_NSRC-1), lost(0:LEDGER_NSRC-1)
-    emitted  = real(ledger_emitted, wp)
-    absorbed = real(ledger_absorbed, wp)
-    escaped  = real(ledger_escaped, wp)
-    lost     = real(ledger_lost, wp)
+    emitted  = real(pass%ledger_emitted, wp)
+    absorbed = real(pass%ledger_absorbed, wp)
+    escaped  = real(pass%ledger_escaped, wp)
+    lost     = real(pass%ledger_lost, wp)
   end subroutine ion_score_ledger_channels
 
   !--- Printed totals of an absorption_reemission pass (rank 0), after
@@ -1207,16 +1225,21 @@ contains
         'dif5HeII', 'dif6 met', 'dif7 ff ', 'dif8 val', 'star FUV']
     real(kind=wp) :: emitted, absorbed, escaped, lost, reem, rem, net
     real(kind=wp) :: path_gas, path_dust, closed
-    integer :: ir
+    integer :: ir, il
     if (.not. reemission_on) return
     call ion_score_reemission_totals(reem, rem, net)
     call ion_score_energy_totals(emitted, absorbed, escaped, lost)
     if (mpar%p_rank /= 0) return
     path_gas = 0.0_wp
-    if (associated(gas_absorbed_power)) path_gas = sum(gas_absorbed_power(1:score_nleaf))
+    do il = 1, score_nleaf
+       path_gas = path_gas + leaf_rates(row_gas,il)
+    end do
     path_dust = 0.0_wp
-    if (allocated(dust_abs_path)) &
-       path_dust = sum(dust_abs_path(1:score_nleaf)*amr_grid%rhokap(1:score_nleaf))
+    if (row_dust > 0) then
+       do il = 1, score_nleaf
+          path_dust = path_dust + leaf_rates(row_dust,il)*amr_grid%rhokap(il)
+       end do
+    end if
     write(*,'(a,8es11.3)') ' REEMIT: state emission L by channel 1-8 [erg/s]    :', &
        state_by_channel
     write(*,'(a,8es11.3)') ' REEMIT: explicit remainder X by channel 1-8 [erg/s]:', &
@@ -1329,29 +1352,6 @@ contains
   end subroutine ion_score_report_energy_closure
 
 
-  subroutine ion_score_apply_sec(edep)
-    !--- Photoelectron energy deposition rate above E_SECONDARY [erg/s per
-    !--- absorber particle], edep(k, a, leaf) for energy node k and absorber
-    !--- a = 1 (H I), 2 (He I), 3 (He II): sec_ion_sum with the factor that
-    !--- turns Sum(path_lum coeff) into Int 4 pi J_nu coeff dnu, as for the
-    !--- photoheating.  Summed over k it is the part of heat_* whose
-    !--- photoelectrons exceed E_SECONDARY.
-    use cellinfo_mod, only : leaf_volume
-    implicit none
-    real(kind=wp), intent(inout) :: edep(:,:,:)   ! node-shared, this rank's share
-    real(kind=wp) :: fac
-    integer :: il
-
-    if (.not. associated(sec_ion_sum)) &
-       call abort_run('secondary-ionization path estimators are not allocated')
-    !--- node-shared output: the node's ranks take disjoint leaves
-    do il = shared_host_rank() + 1, score_nleaf, shared_host_size()
-       fac = 1.0_wp / (leaf_volume(il) * par%distance2cm**2)
-       edep(:,:,il) = reshape(sec_ion_sum(:,il)*fac, [N_EDEP, 3])
-    end do
-  end subroutine ion_score_apply_sec
-
-
   subroutine ion_score_report_metal_rates()
     if (.not. par%use_metals) return
     if (mpar%p_rank == 0) &
@@ -1359,18 +1359,15 @@ contains
   end subroutine ion_score_report_metal_rates
 
   subroutine ion_score_release()
-    call gas_absorbed_power_sync()
-    if (shared_is_live(absorbed_owner(1))) call free_shared(absorbed_owner(1), gas_absorbed_power)
     absorbed_field_valid = .false.
-    call publish_shared(score_result_owner)
-    nullify(heat_HI, heat_HeI, heat_HeII)
-    if (shared_is_live(score_result_owner(1))) call free_shared(score_result_owner(1), hhe_rate_sum)
-    if (shared_is_live(score_result_owner(2))) call free_shared(score_result_owner(2), band_path_sum)
-    if (shared_is_live(score_result_owner(3))) call free_shared(score_result_owner(3), sec_ion_sum)
-    if (allocated(hhe_rate_path)) deallocate(hhe_rate_path)
-    if (allocated(band_path)) deallocate(band_path)
-    if (allocated(sec_ion_path)) deallocate(sec_ion_path)
-    if (allocated(gas_absorbed_now)) deallocate(gas_absorbed_now)
+    nullify(gamma_HI, gamma_HeI, gamma_HeII, heat_HI, heat_HeI, heat_HeII, &
+            photoelectron_deposition)
+    call free_grid_array(leaf_rates)
+    call free_grid_array(leaf_crossed)
+    call free_grid_array(transported_gamma_HI)
+    if (allocated(ledger_leaf)) deallocate(ledger_leaf)
+    if (allocated(reemitted_leaf)) deallocate(reemitted_leaf)
+    if (allocated(event_gas_leaf)) deallocate(event_gas_leaf)
   end subroutine ion_score_release
 
 end module ion_score_mod

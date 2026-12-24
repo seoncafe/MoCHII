@@ -213,6 +213,7 @@ contains
   !=========================================================================
   subroutine transport_dust_emission(heat_dust)
     use mpi
+!$  use omp_lib,         only : omp_get_max_threads, omp_get_thread_num
     use random,           only : rand_number
     use octree_mod,       only : amr_grid
     use cellinfo_mod,     only : leaf_volume
@@ -221,7 +222,9 @@ contains
     use dust_ir_band_mod, only : transported_band, BAND_IONIZING, BAND_DUST_IR, &
                                  dust_ir_band_reset, dust_ir_band_reduce, &
                                  dust_ir_heating, dust_ir_direct_split, &
-                                 dust_ir_energy_budget
+                                 dust_ir_energy_budget, &
+                                 dust_ir_thread_begin, dust_ir_thread_end
+    use cell_blocks_mod, only : cell_block_count, cell_block_limits
     implicit none
     real(kind=wp), intent(inout) :: heat_dust(:)
     real(kind=wp), allocatable :: heat_euv(:), heat_ir(:), lcum(:), pdf(:), cdf(:)
@@ -230,12 +233,14 @@ contains
     real(kind=wp) :: absorbed, escaped, lost
     integer(kind=int64) :: npacket, k_lo, k_hi, ip, nlost
     integer :: il, iter, ierr, nleaf, niter_done, nmine, ndone, nstep
+    integer :: ib, nblock, block_first, block_last
+    integer :: nthread, me
+    real(kind=wp) :: block_sum(2)
     real(kind=wp) :: t_start
     logical :: slab_saved, converged
 
     nleaf = amr_grid%nleaf
     allocate(heat_euv(nleaf), heat_ir(nleaf), lcum(0:nleaf))
-    allocate(pdf(nl_emis), cdf(nl_emis))
     heat_euv = heat_dust(1:nleaf)
 
     npacket = int(max(par%dust_no_photons, 1.0_wp), int64)
@@ -276,18 +281,31 @@ contains
        xi = min(max(xi, 1.0e-12_wp), 1.0_wp - 1.0e-12_wp)
 
        call dust_ir_band_reset()
-       !--- rank 0 reports its own share of the leaf loop every 10%; the
-       !--- stochastic leaf solve dominates the pass and prints nothing.
-       nmine = (nleaf - mpar%p_rank + mpar%nproc - 1)/mpar%nproc
+       !--- The leaves of a rank are given to its threads in turn, so the
+       !--- random numbers of a leaf do not depend on the timing.  Rank 0
+       !--- reports the share of its main thread every 10%; the stochastic
+       !--- leaf solve dominates the pass and prints nothing.
+       nthread = 1
+!$     nthread = omp_get_max_threads()
+       nmine = ((nleaf - mpar%p_rank + mpar%nproc - 1)/mpar%nproc + nthread - 1)/nthread
        nstep = max(nmine/10, 1)
        ndone = 0
        t_start = MPI_Wtime()
+       !$omp parallel num_threads(nthread) default(shared) &
+       !$omp private(il, k_lo, k_hi, ip, pdf, cdf, esum, me)
+       me = 0
+!$     me = omp_get_thread_num()
+       allocate(pdf(nl_emis), cdf(nl_emis))
+       call dust_ir_thread_begin()
+       !$omp do schedule(static, 1)
        do il = mpar%p_rank+1, nleaf, mpar%nproc
-          ndone = ndone + 1
-          if (mpar%p_rank == 0 .and. (mod(ndone, nstep) == 0 .or. ndone == nmine)) &
-             write(*,'(a,i0,a,i0,a,i0,a,i3,a,f10.1,a)') ' DUSTRT: pass ', iter, &
-                ', rank0 leaves ', ndone, '/', nmine, ' (', (100*ndone)/nmine, &
-                '%), ', MPI_Wtime() - t_start, ' s'
+          if (me == 0) then
+             ndone = ndone + 1
+             if (mpar%p_rank == 0 .and. (mod(ndone, nstep) == 0 .or. ndone == nmine)) &
+                write(*,'(a,i0,a,i0,a,i0,a,i3,a,f10.1,a)') ' DUSTRT: pass ', iter, &
+                   ', leaves of the main thread of rank 0 ', ndone, '/', nmine, ' (', &
+                   (100_int64*ndone)/nmine, '%), ', MPI_Wtime() - t_start, ' s'
+          end if
           !--- packets k whose stratified position (k-1+xi)/N falls in this
           !--- leaf's share [C(il-1), C(il)]/L_tot of the cumulative emission.
           !--- The endpoint expressions are shared with the neighboring
@@ -302,6 +320,10 @@ contains
              call launch_and_transport(il, cdf, pdf, Lpacket)
           end do
        end do
+       !$omp end do
+       call dust_ir_thread_end()
+       deallocate(pdf, cdf)
+       !$omp end parallel
        if (from_sedust) then
           block
             use sedust_mod, only : sedust_spectrum_solve_report
@@ -332,11 +354,23 @@ contains
        !--- not enforced.
        L_abs_path = 0.0_wp
        L_new      = 0.0_wp
-       do il = 1, nleaf
-          vol = leaf_volume(il)*par%distance2cm**3
-          L_abs_path = L_abs_path + heat_ir(il)*vol
-          L_new      = L_new + heat_dust(il)*vol
+       nblock = cell_block_count(1, nleaf, 1)
+       !$omp parallel do ordered schedule(static, 1) &
+       !$omp private(ib, block_first, block_last, il, vol, block_sum)
+       do ib = 1, nblock
+          call cell_block_limits(1, nleaf, 1, ib, block_first, block_last)
+          block_sum = 0.0_wp
+          do il = block_first, block_last
+             vol = leaf_volume(il)*par%distance2cm**3
+             block_sum = block_sum + [heat_ir(il), heat_dust(il)]*vol
+          end do
+          !--- the blocks are added in their order, whatever thread formed them
+          !$omp ordered
+          L_abs_path = L_abs_path + block_sum(1)
+          L_new      = L_new + block_sum(2)
+          !$omp end ordered
        end do
+       !$omp end parallel do
        drel = abs(L_new - L_prev)/max(L_new, tinest)
        if (mpar%p_rank == 0) then
           write(*,'(a,i0,a,i0,a,es13.6)') ' DUSTRT: pass ', iter, ': ', &
@@ -405,7 +439,7 @@ contains
     end if
     call dust_ir_write_escaped()
 
-    deallocate(heat_euv, heat_ir, lcum, pdf, cdf)
+    deallocate(heat_euv, heat_ir, lcum)
   end subroutine transport_dust_emission
 
   !=========================================================================
@@ -430,6 +464,7 @@ contains
        esum_full = esum
        pdf(1:nzero_emis) = 0.0_wp
        esum = trapezoid(lam_emis, pdf)
+       !$omp atomic update
        frac_discarded = max(frac_discarded, (esum_full - esum)/esum_full)
     end if
   end subroutine leaf_emission_spectrum

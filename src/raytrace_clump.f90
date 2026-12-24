@@ -75,7 +75,7 @@ module raytrace_clump_mod
   !--- optical-depth walk, returns complete = .false.; the peel-off callers
   !--- then drop the contribution (ion_peel_mod), never use a partial depth.
   integer(int64), parameter :: STEP_SLACK = 64_int64
-  integer :: clump_walk_kills = 0
+  integer(int64) :: clump_walk_kills = 0_int64
   !--- Upper bound imposed on the step limit; huge (no effect) in every run.
   !--- Only the G-C2 driver lowers it, to exercise the failure path, which no
   !--- legitimate ray reaches.
@@ -91,9 +91,10 @@ contains
   subroutine clump_walk_report()
     use mpi
     implicit none
-    integer :: ierr, total
+    integer :: ierr
+    integer(int64) :: total
     integer(int64) :: counts(3), sums(3)
-    call MPI_ALLREDUCE(clump_walk_kills, total, 1, MPI_INTEGER, MPI_SUM, &
+    call MPI_ALLREDUCE(clump_walk_kills, total, 1, MPI_INTEGER8, MPI_SUM, &
                        MPI_COMM_WORLD, ierr)
     if (mpar%p_rank == 0 .and. total > 0) write(*,'(a,i0,a)') &
        ' WARNING: ', total, ' clump walk(s) hit the step limit and ended '// &
@@ -194,7 +195,8 @@ contains
     do
        nstep = nstep + 1_int64
        if (nstep > nmax) then
-          clump_walk_kills = clump_walk_kills + 1
+          !$omp atomic update
+          clump_walk_kills = clump_walk_kills + 1_int64
           flight_end = FLIGHT_LOST
           exit
        end if
@@ -261,7 +263,8 @@ contains
     do
        nstep = nstep + 1_int64
        if (nstep > nmax) then
-          clump_walk_kills = clump_walk_kills + 1
+          !$omp atomic update
+          clump_walk_kills = clump_walk_kills + 1_int64
           photon%inside = .false.
           photon%icell_amr = 0
           flight_end = FLIGHT_LOST
@@ -329,7 +332,8 @@ contains
     do
        nstep = nstep + 1_int64
        if (nstep > nmax) then
-          clump_walk_kills = clump_walk_kills + 1
+          !$omp atomic update
+          clump_walk_kills = clump_walk_kills + 1_int64
           complete = .false.
           exit
        end if

@@ -32,8 +32,6 @@ module previous_state_mod
 !                         the coupling) the first pass takes Phi_3 = 0, as a
 !                         fresh run does, and a restart is not the
 !                         continuation of the run that wrote the file.
-!                         It is held here and set after ion_score_setup
-!                         (restore_hei_phi3), which clears the leaf rates.
 ! Everything else is rebuilt every pass from these: the H/He rates and heat,
 ! the diffuse emission, the metal stage fractions, the PAH survival factor.
 ! All of them are written to the rates file already.
@@ -72,204 +70,112 @@ module previous_state_mod
 ! explicitly, even when the checkpoint contains absorption diagnostics.
 !---------------------------------------------------------------------------
   use define
+  use iso_fortran_env, only : int8
   use mpi
   implicit none
   private
 
-  public :: load_previous_state, restore_hei_phi3
-  !--- Phi_3 on the new leaves, held until restore_hei_phi3
-  real(kind=wp), allocatable :: restart_phi3(:)
+  public :: load_previous_state
 
   integer, parameter :: MAX_SIZES = 32
   integer(kind=int64), parameter :: EMPTY = -1_int64
 
 contains
 
+  !=========================================================================
+  ! World rank 0 reads the file in parts (leaf_part_size), twice: the first
+  ! time for what decides which previous leaf fills a new one (geometry and
+  ! vacuum), the second time to put the values of the matched leaves into the
+  ! arrays of this run.  The other ranks then receive those arrays.  Only one
+  ! byte of vacuum marks is held for each leaf, and where the two grids differ
+  ! the index and the geometry of the previous leaves.
+  !=========================================================================
   subroutine load_previous_state(fname)
     use iofile_mod
+    use leaf_image_mod, only : leaf_part_size
+    use rank_sum_mod,  only : copy_from_root
     use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, &
-                              gas_xHeIII, gas_ne, gas_Te, gas_nleaf, &
-                              gas_state_sync
-    use species_mod,   only : n_elements, elem_name, elem_nstage, &
-                              species_set_photoionization_rates
+                              gas_xHeIII, gas_ne, gas_Te, gas_nleaf
+    use species_mod,   only : n_elements, elem_name, elem_nstage, highest_gas_temperature, stages_left_out, &
+                              species_photoionization_rates, species_set_photoionization_rates, &
+                              species_set_leaf_photoionization_rates
     use utility,       only : abort_run
     use ion_balance_mod, only : NE_FLOOR_PER_H
+    use hei_metastable_mod, only : hei_phi3_rates
     character(len=*), intent(in) :: fname
 
-    type(io_file_type) :: file
-    character(len=64)  :: extname, saved_grid_type
     real(kind=wp) :: saved_distance_cm
-    real(kind=wp), allocatable :: oxyz(:,:), osize(:), ox1(:), ox1p(:), ox2(:), &
-                                  ox3(:), ox4(:), one(:), ote(:), g(:,:), &
-                                  ophi3(:), hx(:,:), hhe1(:,:), hhe3(:,:), onh(:)
-    real(kind=wp), allocatable :: nx1(:), nx1p(:), nx2(:), nx3(:), nx4(:), &
-                                  nne(:), nte(:)
-    type :: rate_block
-       real(kind=wp), allocatable :: g(:,:)
-       character(len=8) :: name = ''
-    end type rate_block
-    type(rate_block), allocatable :: orates(:)
+    real(kind=wp), allocatable :: g(:,:), hx(:,:), hhe1(:,:), hhe3(:,:)
+    real(kind=wp), pointer, contiguous :: phi3(:)
+    !--- the previous leaf that contains the center of each new one, 0 = none;
+    !--- not allocated for the same grid, where it is the leaf itself
     integer, allocatable :: match(:)
-    integer :: nte_replaced
-    integer :: status, n1, n2, nold, il, j, ie, k, nr, nmatched, ngas_new, &
+    !--- what the vacuum rule reads from the previous leaves, one bit each
+    integer(kind=int8), allocatable :: marks(:)
+    integer, parameter :: ZERO_NH = 0, ZERO_NE = 1, POSITIVE_XHII = 2, XHI_BELOW_1 = 3, &
+                          POSITIVE_XHEII = 4, POSITIVE_XHEIII = 5, XHEI_BELOW_1 = 6
+    integer :: nte_replaced, first, n
+    integer :: nold, il, j, ie, nmatched, &
                nunmatched_gas, ierr, nst, nneutral
-    logical :: have(8), have_xhii, have_xheiii, have_phi3, have_nh
+    logical :: have(8), have_xhii, have_xheiii, have_phi3, have_nh, same_grid
     logical :: restored_rates(n_elements)
+    integer :: n_restored(n_elements)     ! transitions taken from the file, -1 = none there
 
-    nold = 0;  nr = 0;  have = .false.;  have_xhii = .false.
+    nold = 0;  have = .false.;  have_xhii = .false.
     have_xheiii = .false.;  have_phi3 = .false.;  have_nh = .false.
-    ! The old run can contain more elements than this run. Read its full
-    ! supported roster so earlier, now-disabled elements do not hide the
-    ! rate block of an active element later in the file.
-    allocate(orates(MAX_METAL_ELEMENTS))
-    restored_rates = .false.
+    n_restored = -1
 
-    !--- world rank 0 reads the previous state
+    if (par%hei_metastable_coupling) phi3 => hei_phi3_rates()
     if (mpar%p_rank == 0) then
-       status = 0
-       call io_open_old(file, trim(fname), status)
-       if (status /= 0) call abort_run('restart_file: cannot open '//trim(fname))
-       ! GRIDTYPE is on the first image, together with DIST_CM. Older
-       ! rates files describe cubes and retain position-based matching.
-       saved_grid_type = ''
-       call io_get_keyword(file, 'GRIDTYPE', saved_grid_type, status)
-       if (status /= 0) saved_grid_type = ''
-       status = 0
-       if ((trim(par%grid_type) == 'clump') .neqv. &
-           (trim(saved_grid_type) == 'clump')) call abort_run( &
-          'restart_file: cube and clump states cannot be interchanged')
-       saved_distance_cm = par%distance2cm
-       if (trim(par%grid_type) == 'clump') then
-          call io_get_keyword(file, 'DIST_CM', saved_distance_cm, status)
-          if (status /= 0 .or. .not. (saved_distance_cm > 0.0_wp)) &
-             call abort_run('restart_file: clump state requires positive DIST_CM')
-       end if
-       status = 0
-       do
-          extname = ''
-          call io_get_keyword(file, 'EXTNAME', extname, status)
-          if (status /= 0) exit
-          n1 = 0;  n2 = 1
-          call io_get_keyword(file, 'NAXIS1', n1, status)
-          if (index(extname, '_stages') > 0 .or. trim(extname) == 'LeafXYZ' &
-              .or. index(extname, 'ConvHist_') == 1) &
-             call io_get_keyword(file, 'NAXIS2', n2, status)
-          select case (trim(extname))
-          case ('LeafXYZ')
-             allocate(oxyz(n1, n2));  call io_read_image(file, oxyz, status)
-             nold = n1;  have(1) = .true.
-          case ('LeafSize')
-             allocate(osize(n1));  call io_read_image(file, osize, status);  have(2) = .true.
-          case ('x_HI')
-             allocate(ox1(n1));  call io_read_image(file, ox1, status);  have(3) = .true.
-          case ('x_HII')
-             allocate(ox1p(n1));  call io_read_image(file, ox1p, status)
-             have_xhii = .true.
-          case ('x_HeI')
-             allocate(ox2(n1));  call io_read_image(file, ox2, status);  have(4) = .true.
-          case ('x_HeII')
-             allocate(ox3(n1));  call io_read_image(file, ox3, status);  have(5) = .true.
-          case ('x_HeIII')
-             allocate(ox4(n1));  call io_read_image(file, ox4, status)
-             have_xheiii = .true.
-          case ('n_H')
-             allocate(onh(n1));  call io_read_image(file, onh, status)
-             have_nh = .true.
-          case ('n_e')
-             allocate(one(n1));  call io_read_image(file, one, status);  have(6) = .true.
-          case ('T_e')
-             allocate(ote(n1));  call io_read_image(file, ote, status);  have(7) = .true.
-          case ('ConvHist_x_HII')
-             allocate(hx(n1, n2));  call io_read_image(file, hx, status)
-          case ('ConvHist_HeI_HeII')
-             allocate(hhe1(n1, n2));  call io_read_image(file, hhe1, status)
-          case ('ConvHist_HeII_HeIII')
-             allocate(hhe3(n1, n2));  call io_read_image(file, hhe3, status)
-          case ('Phi_HeI_23S')
-             allocate(ophi3(n1));  call io_read_image(file, ophi3, status)
-             have_phi3 = .true.
-          case default
-             ! Every other section is not part of the restored state; the
-             ! clump diagnostic Tau_LyEdge, for one, is recomputed on output.
-             if (extname(1:6) == 'Gamma_' .and. index(extname, '_stages') > 0 &
-                 .and. nr < size(orates)) then
-                nr = nr + 1
-                orates(nr)%name = extname(7:index(extname, '_stages')-1)
-                allocate(orates(nr)%g(n1, n2))
-                call io_read_image(file, orates(nr)%g, status)
-             end if
-          end select
-          if (status /= 0) call abort_run('restart_file: cannot read '// &
-                                            trim(extname)//' in '//trim(fname))
-          call io_move_to_next_section(file, status)
-          if (status /= 0) exit
-       end do
-       status = 0
-       call io_close(file, status)
+       call survey_previous_state()
        if (.not. all(have(1:7))) call abort_run('restart_file: '//trim(fname)// &
           ' lacks one of LeafXYZ, LeafSize, x_HI, x_HeI, x_HeII, n_e, T_e')
-       if (.not. have_xhii) then
+       if (.not. have_xhii) &
           !--- a file written before x_HII was stored (2026-09-26)
-          allocate(ox1p(size(ox1)));  ox1p = 1.0_wp - ox1
           write(*,'(a)') ' RESTART: NOTE: '//trim(fname)//' carries no x_HII'// &
              ' (written before 2026-09-26); x_HII = 1 - x_HI, which beyond'// &
              ' the ionization front has lost its digits: the first transport'// &
              ' pass sees that state, the first cell solve recovers x_HII'
-       end if
-       if (.not. have_xheiii) then
+       if (.not. have_xheiii) &
           !--- a file written before x_HeIII was stored (2026-09-26)
-          allocate(ox4(size(ox2)));  ox4 = max(0.0_wp, 1.0_wp - (ox2 + ox3))
           write(*,'(a)') ' RESTART: NOTE: '//trim(fname)//' carries no x_HeIII'// &
              ' (written before 2026-09-26); x_HeIII = max(0, 1 - x_HeI - x_HeII),'// &
              ' which where He2+ is scarce is rounding: the first transport'// &
              ' pass sees that state, the first cell solve recovers x_HeIII'
+       !--- the previous leaf containing the center of each new leaf
+       same_grid = same_grid .and. trim(par%grid_type) /= 'clump'
+       if (.not. same_grid) then
+          allocate(match(gas_nleaf))
+          call match_geometry()
        end if
-    end if
-
-    !--- rank 0 matches every new leaf to the previous leaf containing its
-    !--- center and assembles the new-grid arrays; they are then broadcast.
-    allocate(nx1(gas_nleaf), nx1p(gas_nleaf), nx2(gas_nleaf), nx3(gas_nleaf), &
-             nx4(gas_nleaf), nne(gas_nleaf), nte(gas_nleaf), match(gas_nleaf))
-    if (mpar%p_rank == 0) then
-       if (trim(par%grid_type) == 'clump') then
-          call match_clumps(oxyz, osize, saved_distance_cm, match)
-       else
-          call match_leaves(oxyz, osize, match)
-       end if
-       nmatched = 0;  ngas_new = 0;  nunmatched_gas = 0;  nneutral = 0
+       nmatched = 0;  nunmatched_gas = 0
+       !$omp parallel do schedule(static) private(il, j) reduction(+:nmatched,nunmatched_gas)
        do il = 1, gas_nleaf
-          j = match(il)
-          !--- a previous vacuum leaf carries no state for new gas (see the
-          !--- header: stored n_H = 0, or without n_H, n_e <= 0 with ionized
-          !--- fractions)
-          if (j > 0 .and. gas_nH(il) > 0.0_wp) then
-             if (have_nh) then
-                if (onh(j) <= 0.0_wp) j = 0
-             else if (one(j) <= 0.0_wp) then
-                if (ox1p(j) > 0.0_wp .or. (par%abund_He > 0.0_wp .and. &
-                    ox3(j) + ox4(j) > 0.0_wp)) j = 0
-             end if
-          end if
-          match(il) = j
-          if (gas_nH(il) > 0.0_wp) ngas_new = ngas_new + 1
+          j = previous_leaf(il)
           if (j > 0) then
              nmatched = nmatched + 1
-             nx1(il) = ox1(j);  nx1p(il) = ox1p(j)
-             nx2(il) = ox2(j);  nx3(il) = ox3(j);  nx4(il) = ox4(j)
-             nne(il) = one(j);  nte(il) = ote(j)
-             !--- neutral gas stored with n_e <= 0: the ion balance's floor
-             if (one(j) <= 0.0_wp .and. gas_nH(il) > 0.0_wp) then
-                nne(il) = NE_FLOOR_PER_H*gas_nH(il)
-                nneutral = nneutral + 1
-             end if
-          else
-             if (gas_nH(il) > 0.0_wp) nunmatched_gas = nunmatched_gas + 1
-             nx1(il) = gas_xHI(il);  nx1p(il) = gas_xHII(il)
-             nx2(il) = gas_xHeI(il);  nx3(il) = gas_xHeII(il)
-             nx4(il) = gas_xHeIII(il)
-             nne(il) = gas_ne(il);   nte(il) = gas_Te(il)
+          else if (gas_nH(il) > 0.0_wp) then
+             nunmatched_gas = nunmatched_gas + 1
           end if
        end do
+       !$omp end parallel do
+       !--- unmatched leaves keep the values they have
+       call read_previous_state()
+       nneutral = 0
+       !$omp parallel do schedule(static) private(il) reduction(+:nneutral)
+       do il = 1, gas_nleaf
+          if (previous_leaf(il) <= 0) cycle
+          if (.not. have_xhii)   gas_xHII(il)   = 1.0_wp - gas_xHI(il)
+          if (.not. have_xheiii) gas_xHeIII(il) = max(0.0_wp, 1.0_wp - (gas_xHeI(il) + gas_xHeII(il)))
+          !--- neutral gas stored with n_e <= 0: the ion balance's floor
+          if (gas_ne(il) <= 0.0_wp .and. gas_nH(il) > 0.0_wp) then
+             gas_ne(il) = NE_FLOOR_PER_H*gas_nH(il)
+             nneutral = nneutral + 1
+          end if
+       end do
+       !$omp end parallel do
+       deallocate(marks)
+       if (allocated(match)) deallocate(match)
        write(*,'(a,a)')  ' RESTART: gas state from ', trim(fname)
        if (have_nh) then
           write(*,'(a)') ' RESTART: vacuum test: stored n_H = 0'
@@ -283,49 +189,33 @@ contains
        if (nneutral > 0) write(*,'(a,i10,a)') ' RESTART: ', nneutral, &
           ' neutral gas leaves stored with n_e <= 0 restored (n_e = NE_FLOOR_PER_H n_H)'
     end if
-    call MPI_BCAST(match, gas_nleaf, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
-    call MPI_BCAST(nx1, gas_nleaf, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
-    call MPI_BCAST(nx1p, gas_nleaf, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
-    call MPI_BCAST(nx2, gas_nleaf, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
-    call MPI_BCAST(nx3, gas_nleaf, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
-    call MPI_BCAST(nx4, gas_nleaf, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
-    call MPI_BCAST(nne, gas_nleaf, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
-    call MPI_BCAST(nte, gas_nleaf, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+
+    call copy_from_root(gas_xHI);   call copy_from_root(gas_xHII)
+    call copy_from_root(gas_xHeI);  call copy_from_root(gas_xHeII);  call copy_from_root(gas_xHeIII)
+    call copy_from_root(gas_ne);    call copy_from_root(gas_Te)
     !--- solve_te = .false. holds every leaf at te_fixed for the whole run, a
     !--- restart included: the restored temperatures are replaced, so the ion
     !--- solve (which takes par%te_fixed) and every reader of gas_Te (the
     !--- metal stage cache, the diffuse emission) see one temperature.  With
     !--- solve_te = .true. the restored T_e is the start of the thermal solve.
     if (.not. par%solve_te) then
-       nte_replaced = count(gas_nH(1:gas_nleaf) > 0.0_wp .and. nte /= par%te_fixed)
-       nte = par%te_fixed
+       nte_replaced = 0
+       !$omp parallel do schedule(static) private(il) reduction(+:nte_replaced)
+       do il = 1, gas_nleaf
+          if (gas_nH(il) > 0.0_wp .and. gas_Te(il) /= par%te_fixed) nte_replaced = nte_replaced + 1
+          gas_Te(il) = par%te_fixed
+       end do
+       !$omp end parallel do
        if (mpar%p_rank == 0 .and. nte_replaced > 0) write(*,'(a,i12,a,f10.1,a)') &
           ' RESTART: T_e of ', nte_replaced, ' gas leaves replaced by te_fixed = ', &
           par%te_fixed, ' K (solve_te = F holds every leaf at te_fixed)'
     end if
-    if (mpar%h_rank == 0) then
-       gas_xHI(1:gas_nleaf)   = nx1;  gas_xHII(1:gas_nleaf) = nx1p
-       gas_xHeI(1:gas_nleaf)  = nx2
-       gas_xHeII(1:gas_nleaf) = nx3;  gas_xHeIII(1:gas_nleaf) = nx4
-       gas_ne(1:gas_nleaf)    = nne
-       gas_Te(1:gas_nleaf)    = nte
-    end if
-    call gas_state_sync()
 
     !--- the He I 2^3S photoionization rate (0 on unmatched leaves)
-    call MPI_BCAST(have_phi3, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
     if (par%hei_metastable_coupling) then
-       allocate(restart_phi3(gas_nleaf));  restart_phi3 = 0.0_wp
-       if (have_phi3) then
-          if (mpar%p_rank == 0) then
-             do il = 1, gas_nleaf
-                if (match(il) > 0) restart_phi3(il) = ophi3(match(il))
-             end do
-          end if
-          call MPI_BCAST(restart_phi3, gas_nleaf, MPI_DOUBLE_PRECISION, 0, &
-                         MPI_COMM_WORLD, ierr)
-          if (mpar%p_rank == 0) write(*,'(a)') &
-             ' RESTART: He I 2^3S photoionization rate Phi_3'
+       call copy_from_root(phi3)
+       if (mpar%p_rank == 0 .and. have_phi3) then
+          write(*,'(a)') ' RESTART: He I 2^3S photoionization rate Phi_3'
        else if (mpar%p_rank == 0) then
           write(*,'(a)') ' RESTART: NOTE: '//trim(fname)//' carries no'// &
              ' Phi_HeI_23S; the first pass takes Phi_3 = 0, as a fresh run'// &
@@ -348,33 +238,33 @@ contains
        if (par%restart_iteration_history) call restore_histories()
     end if
 
-    !--- metal photoionization rates, element by element (by name)
-    call MPI_BCAST(nr, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
-    do k = 1, nr
-       call MPI_BCAST(orates(k)%name, 8, MPI_CHARACTER, 0, MPI_COMM_WORLD, ierr)
-       n1 = 0;  n2 = 0
-       if (mpar%p_rank == 0) then
-          n1 = size(orates(k)%g, 1);  n2 = size(orates(k)%g, 2)
-       end if
-       call MPI_BCAST(n1, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
-       ie = 0
-       do j = 1, n_elements
-          if (trim(elem_name(j)) == trim(orates(k)%name)) ie = j
+    !--- without a gas solve the temperature of the file stays (te_fixed has
+    !--- replaced it above without solve_te), and stages can be left out only up
+    !--- to the temperature they were chosen for (the file can hold it rounded,
+    !--- by up to 6e-8 of it: par%round_output)
+    if (mpar%p_rank == 0 .and. par%gas_niter < 1 .and. stages_left_out) then
+       if (maxval(gas_Te, mask=gas_nH > 0.0_wp) > highest_gas_temperature*(1.0_wp+1.0e-7_wp)) &
+          call abort_run('restart_file: gas of '//trim(fname)//' is hotter than'// &
+             ' par%te_max, up to which the metal stages were chosen; with'// &
+             ' par%gas_niter = 0 set par%te_max not below its highest temperature')
+    end if
+
+    !--- metal photoionization rates, element by element (matched by name)
+    call MPI_BCAST(n_restored, n_elements, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+    do ie = 1, n_elements
+       nst = elem_nstage(ie) - 1
+       restored_rates(ie) = n_restored(ie) >= nst
+       if (n_restored(ie) < 0) cycle          ! element not in the file
+       allocate(g(nst, min(leaf_part_size(nst), gas_nleaf)))
+       do first = 1, gas_nleaf, leaf_part_size(nst)
+          n = min(leaf_part_size(nst), gas_nleaf-first+1)
+          if (mpar%p_rank == 0) call species_photoionization_rates(ie, g(:,1:n), first)
+          call MPI_BCAST(g, nst*n, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+          if (mpar%p_rank /= 0) call species_set_photoionization_rates(ie, g(:,1:n), first)
        end do
-       if (ie == 0) cycle                     ! element not in this run
-       nst = min(n1, elem_nstage(ie) - 1)
-       restored_rates(ie) = n1 >= elem_nstage(ie)-1
-       allocate(g(elem_nstage(ie) - 1, gas_nleaf));  g = 0.0_wp
-       if (mpar%p_rank == 0) then
-          do il = 1, gas_nleaf
-             if (match(il) > 0) g(1:nst, il) = orates(k)%g(1:nst, match(il))
-          end do
-       end if
-       call MPI_BCAST(g, size(g), MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
-       call species_set_photoionization_rates(ie, g)
-       if (mpar%p_rank == 0) write(*,'(a,a,a,i0,a)') ' RESTART: ', &
-          trim(orates(k)%name), ' photoionization rates, ', nst, ' transitions'
        deallocate(g)
+       if (mpar%p_rank == 0) write(*,'(a,a,a,i0,a)') ' RESTART: ', &
+          trim(elem_name(ie)), ' photoionization rates, ', n_restored(ie), ' transitions'
     end do
     if (any(.not. restored_rates) .and. mpar%p_rank == 0) then
        write(*,'(a)') ' RESTART: incomplete metal transition rates; added rates start at zero.'
@@ -386,6 +276,374 @@ contains
        par%require_convergence = .true.
     end if
   contains
+
+    subroutine open_previous_file(file)
+      type(io_file_type), intent(out) :: file
+      integer :: status
+      status = 0
+      call io_open_old(file, trim(fname), status)
+      if (status /= 0) call abort_run('restart_file: cannot open '//trim(fname))
+    end subroutine open_previous_file
+
+    !--- name of the current section and the lengths of its two axes; .false.
+    !--- where no section is left
+    logical function section_of_file(file, extname, n1, n2) result(found)
+      type(io_file_type), intent(inout) :: file
+      character(len=*),   intent(out)   :: extname
+      integer,            intent(out)   :: n1, n2
+      integer :: status
+      status = 0;  extname = '';  n1 = 0;  n2 = 1
+      call io_get_keyword(file, 'EXTNAME', extname, status)
+      found = status == 0
+      if (.not. found) return
+      call io_get_keyword(file, 'NAXIS1', n1, status)
+      if (index(extname, '_stages') > 0 .or. trim(extname) == 'LeafXYZ' &
+          .or. index(extname, 'ConvHist_') == 1) &
+         call io_get_keyword(file, 'NAXIS2', n2, status)
+      call check_read(status, extname)
+      if (index(extname, 'ConvHist_') == 1 .and. n2 /= 2) &
+         call abort_run('restart_file: '//trim(extname)//' in '//trim(fname)//' must have two columns')
+      !--- the leaves run along the last axis of the metal rates, along the
+      !--- first of every other array
+      select case (trim(extname))
+      case ('LeafXYZ', 'LeafSize', 'x_HI', 'x_HII', 'x_HeI', 'x_HeII', 'x_HeIII', &
+            'n_H', 'n_e', 'T_e', 'Phi_HeI_23S')
+         if (nold == 0) nold = n1
+         if (n1 /= nold) call abort_run('restart_file: the arrays of '//trim(fname)// &
+            ' differ in their number of leaves ('//trim(extname)//')')
+      end select
+    end function section_of_file
+
+    subroutine check_read(status, extname)
+      integer,          intent(in) :: status
+      character(len=*), intent(in) :: extname
+      if (status /= 0) call abort_run('restart_file: cannot read '// &
+                                      trim(extname)//' in '//trim(fname))
+    end subroutine check_read
+
+    logical function next_section(file)
+      type(io_file_type), intent(inout) :: file
+      integer :: status
+      status = 0
+      call io_move_to_next_section(file, status)
+      next_section = status == 0
+    end function next_section
+
+    !--- First reading: the sections present, the medium, whether the leaves of
+    !--- the file are those of this run, the vacuum marks, the histories.
+    subroutine survey_previous_state()
+      type(io_file_type) :: file
+      character(len=64)  :: extname, saved_grid_type
+      integer :: status, n1, n2
+      call open_previous_file(file)
+      ! GRIDTYPE is on the first image, together with DIST_CM. Older
+      ! rates files describe cubes and retain position-based matching.
+      status = 0
+      saved_grid_type = ''
+      call io_get_keyword(file, 'GRIDTYPE', saved_grid_type, status)
+      if (status /= 0) saved_grid_type = ''
+      status = 0
+      if ((trim(par%grid_type) == 'clump') .neqv. &
+          (trim(saved_grid_type) == 'clump')) call abort_run( &
+         'restart_file: cube and clump states cannot be interchanged')
+      saved_distance_cm = par%distance2cm
+      if (trim(par%grid_type) == 'clump') then
+         call io_get_keyword(file, 'DIST_CM', saved_distance_cm, status)
+         if (status /= 0 .or. .not. (saved_distance_cm > 0.0_wp)) &
+            call abort_run('restart_file: clump state requires positive DIST_CM')
+      end if
+      same_grid = .true.
+      do while (section_of_file(file, extname, n1, n2))
+         if (nold > 0 .and. .not. allocated(marks)) then
+            allocate(marks(nold));  marks = 0_int8
+         end if
+         status = 0
+         select case (trim(extname))
+         case ('LeafXYZ')
+            have(1) = .true.
+            call compare_geometry(file, 3)
+         case ('LeafSize')
+            have(2) = .true.
+            call compare_geometry(file, 1)
+         case ('x_HI')
+            have(3) = .true.
+            call mark_leaves(file, extname, XHI_BELOW_1)
+         case ('x_HII')
+            have_xhii = .true.
+            call mark_leaves(file, extname, POSITIVE_XHII)
+         case ('x_HeI')
+            have(4) = .true.
+            call mark_leaves(file, extname, XHEI_BELOW_1)
+         case ('x_HeII')
+            have(5) = .true.
+            call mark_leaves(file, extname, POSITIVE_XHEII)
+         case ('x_HeIII')
+            have_xheiii = .true.
+            call mark_leaves(file, extname, POSITIVE_XHEIII)
+         case ('n_H')
+            have_nh = .true.
+            call mark_leaves(file, extname, ZERO_NH)
+         case ('n_e')
+            have(6) = .true.
+            call mark_leaves(file, extname, ZERO_NE)
+         case ('T_e')
+            have(7) = .true.
+         case ('Phi_HeI_23S')
+            have_phi3 = .true.
+         case ('ConvHist_x_HII')
+            allocate(hx(n1, n2));  call io_read_image(file, hx, status)
+         case ('ConvHist_HeI_HeII')
+            allocate(hhe1(n1, n2));  call io_read_image(file, hhe1, status)
+         case ('ConvHist_HeII_HeIII')
+            allocate(hhe3(n1, n2));  call io_read_image(file, hhe3, status)
+         end select
+         call check_read(status, extname)
+         if (.not. next_section(file)) exit
+      end do
+      status = 0
+      call io_close(file, status)
+    end subroutine survey_previous_state
+
+    !--- same_grid: every leaf of the file has the center (naxis = 3) or the
+    !--- size (naxis = 1) of the leaf of this run with the same index, to 1e-6
+    !--- of the size
+    subroutine compare_geometry(file, naxis)
+      use octree_mod,   only : leaf_cx, leaf_cy, leaf_cz
+      use cellinfo_mod, only : leaf_extent
+      type(io_file_type), intent(in) :: file
+      integer,            intent(in) :: naxis
+      real(kind=wp), allocatable :: part(:,:)
+      real(kind=wp) :: here(3)
+      integer :: start, m, i, status
+      logical :: same
+      if (nold /= gas_nleaf) same_grid = .false.
+      if (.not. same_grid) return
+      do start = 1, nold, leaf_part_size(naxis)
+         m = min(leaf_part_size(naxis), nold-start+1)
+         call read_geometry(file, naxis, start, m, part)
+         same = .true.
+         !$omp parallel do schedule(static) private(i, here) reduction(.and.:same)
+         do i = 1, m
+            if (naxis == 3) then
+               here = [leaf_cx(start+i-1), leaf_cy(start+i-1), leaf_cz(start+i-1)]
+            else
+               here = leaf_extent(start+i-1)
+            end if
+            same = same .and. all(abs(part(i,:) - here(1:naxis)) <= 1.0e-6_wp*leaf_extent(start+i-1))
+         end do
+         !$omp end parallel do
+         same_grid = same
+         if (.not. same_grid) return
+      end do
+    end subroutine compare_geometry
+
+    !--- the values of m leaves from start on, part(leaf, axis)
+    subroutine read_geometry(file, naxis, start, m, part)
+      type(io_file_type),         intent(in)    :: file
+      integer,                    intent(in)    :: naxis, start, m
+      real(kind=wp), allocatable, intent(inout) :: part(:,:)
+      integer :: status
+      if (allocated(part)) deallocate(part)
+      allocate(part(m, naxis))
+      status = 0
+      if (naxis == 1) then
+         call io_read_image_part(file, [nold], [start], [m], part, status)
+      else
+         call io_read_image_part(file, [nold, naxis], [start, 1], [m, naxis], part, status)
+      end if
+      call check_read(status, 'the leaf geometry')
+    end subroutine read_geometry
+
+    !--- set one bit of the marks of the leaves that fulfil its condition
+    subroutine mark_leaves(file, extname, bit)
+      type(io_file_type), intent(in) :: file
+      character(len=*),   intent(in) :: extname
+      integer,            intent(in) :: bit
+      real(kind=wp), allocatable :: part(:)
+      integer :: start, m, i, status
+      logical :: fulfilled
+      allocate(part(min(leaf_part_size(1), nold)))
+      do start = 1, nold, leaf_part_size(1)
+         m = min(leaf_part_size(1), nold-start+1)
+         status = 0
+         call io_read_image_part(file, [nold], [start], [m], part, status)
+         call check_read(status, extname)
+         !$omp parallel do schedule(static) private(i, fulfilled)
+         do i = 1, m
+            select case (bit)
+            case (ZERO_NH, ZERO_NE);          fulfilled = part(i) <= 0.0_wp
+            case (XHI_BELOW_1, XHEI_BELOW_1); fulfilled = part(i) < 1.0_wp
+            case default;                     fulfilled = part(i) > 0.0_wp
+            end select
+            if (fulfilled) marks(start+i-1) = ibset(marks(start+i-1), bit)
+         end do
+         !$omp end parallel do
+      end do
+    end subroutine mark_leaves
+
+    !--- the previous leaf whose state new leaf il takes, or 0.  A previous
+    !--- vacuum leaf carries no state for new gas (see the header: stored
+    !--- n_H = 0, or without n_H, n_e <= 0 with ionized fractions)
+    integer function previous_leaf(il) result(j)
+      integer, intent(in) :: il
+      if (same_grid) then
+         j = il
+      else
+         j = match(il)
+      end if
+      if (j > 0 .and. gas_nH(il) > 0.0_wp) then
+         if (previous_vacuum(marks(j))) j = 0
+      end if
+    end function previous_leaf
+
+    !--- Is the previous leaf vacuum?  See the header.  Without x_HII or
+    !--- x_HeIII in the file they are 1 - x_HI and 1 - x_HeI - x_HeII.
+    pure logical function previous_vacuum(mark) result(vacuum)
+      integer(kind=int8), intent(in) :: mark
+      if (have_nh) then
+         vacuum = btest(mark, ZERO_NH)
+      else
+         vacuum = btest(mark, ZERO_NE) .and. &
+            (btest(mark, merge(POSITIVE_XHII, XHI_BELOW_1, have_xhii)) .or. &
+             (par%abund_He > 0.0_wp .and. (btest(mark, POSITIVE_XHEII) .or. &
+              btest(mark, merge(POSITIVE_XHEIII, XHEI_BELOW_1, have_xheiii)))))
+      end if
+    end function previous_vacuum
+
+    !--- match for a clump medium, or for a grid that is not the previous one:
+    !--- these need the geometry of all previous leaves at once
+    subroutine match_geometry()
+      type(io_file_type) :: file
+      character(len=64)  :: extname
+      real(kind=wp), allocatable :: oxyz(:,:), osize(:), part(:,:)
+      integer :: status, n1, n2, start, m, naxis
+      allocate(oxyz(nold, 3), osize(nold))
+      call open_previous_file(file)
+      do while (section_of_file(file, extname, n1, n2))
+         naxis = 0
+         if (trim(extname) == 'LeafXYZ')  naxis = 3
+         if (trim(extname) == 'LeafSize') naxis = 1
+         if (naxis > 0) then
+            do start = 1, nold, leaf_part_size(naxis)
+               m = min(leaf_part_size(naxis), nold-start+1)
+               call read_geometry(file, naxis, start, m, part)
+               if (naxis == 3) oxyz(start:start+m-1,:) = part
+               if (naxis == 1) osize(start:start+m-1)  = part(:,1)
+            end do
+         end if
+         if (.not. next_section(file)) exit
+      end do
+      status = 0
+      call io_close(file, status)
+      if (trim(par%grid_type) == 'clump') then
+         call match_clumps(oxyz, osize, saved_distance_cm, match)
+      else
+         call match_leaves(oxyz, osize, match)
+      end if
+    end subroutine match_geometry
+
+    !--- Second reading: the state of the matched leaves.
+    subroutine read_previous_state()
+      type(io_file_type) :: file
+      character(len=64)  :: extname
+      integer :: status, n1, n2, k
+      call open_previous_file(file)
+      do while (section_of_file(file, extname, n1, n2))
+         select case (trim(extname))
+         case ('x_HI');    call restore_leaves(file, extname, gas_xHI)
+         case ('x_HII');   call restore_leaves(file, extname, gas_xHII)
+         case ('x_HeI');   call restore_leaves(file, extname, gas_xHeI)
+         case ('x_HeII');  call restore_leaves(file, extname, gas_xHeII)
+         case ('x_HeIII'); call restore_leaves(file, extname, gas_xHeIII)
+         case ('n_e');     call restore_leaves(file, extname, gas_ne)
+         case ('T_e');     call restore_leaves(file, extname, gas_Te)
+         case ('Phi_HeI_23S')
+            if (par%hei_metastable_coupling) call restore_leaves(file, extname, phi3)
+         case default
+            ! Every other section is not part of the restored state; the
+            ! clump diagnostic Tau_LyEdge, for one, is recomputed on output.
+            ! The file can hold elements that this run does not have.
+            if (extname(1:6) == 'Gamma_' .and. index(extname, '_stages') > 0) then
+               do k = 1, n_elements
+                  if (extname(7:index(extname, '_stages')-1) == trim(elem_name(k))) &
+                     call restore_metal_rates(file, extname, k, n1, n2)
+               end do
+            end if
+         end select
+         if (.not. next_section(file)) exit
+      end do
+      status = 0
+      call io_close(file, status)
+    end subroutine read_previous_state
+
+    !--- the new leaves that a part of the previous ones (start, m leaves) can
+    !--- fill: the same ones for the same grid, else any
+    pure subroutine leaves_to_fill(start, m, il1, il2)
+      integer, intent(in)  :: start, m
+      integer, intent(out) :: il1, il2
+      il1 = 1;  il2 = gas_nleaf
+      if (same_grid) then
+         il1 = start;  il2 = start+m-1
+      end if
+    end subroutine leaves_to_fill
+
+    subroutine restore_leaves(file, extname, values)
+      type(io_file_type), intent(in)    :: file
+      character(len=*),   intent(in)    :: extname
+      real(kind=wp),      intent(inout) :: values(:)
+      real(kind=wp), allocatable :: part(:)
+      integer :: start, m, i, k, il1, il2, status
+      allocate(part(min(leaf_part_size(1), nold)))
+      do start = 1, nold, leaf_part_size(1)
+         m = min(leaf_part_size(1), nold-start+1)
+         status = 0
+         call io_read_image_part(file, [nold], [start], [m], part, status)
+         call check_read(status, extname)
+         call leaves_to_fill(start, m, il1, il2)
+         !$omp parallel do schedule(static) private(i, k)
+         do i = il1, il2
+            k = previous_leaf(i) - start + 1
+            if (k >= 1 .and. k <= m) values(i) = part(k)
+         end do
+         !$omp end parallel do
+      end do
+    end subroutine restore_leaves
+
+    !--- the rates of element ke, n1 transitions in the file
+    subroutine restore_metal_rates(file, extname, ke, n1, n2)
+      type(io_file_type), intent(in) :: file
+      character(len=*),   intent(in) :: extname
+      integer,            intent(in) :: ke, n1, n2
+      real(kind=wp), allocatable :: part(:,:)
+      integer :: start, m, i, k, il1, il2, status
+      logical :: left_out
+      if (n2 /= nold) call abort_run('restart_file: the arrays of '//trim(fname)// &
+         ' differ in their number of leaves ('//trim(extname)//')')
+      n_restored(ke) = min(n1, elem_nstage(ke) - 1)
+      allocate(part(n1, min(leaf_part_size(n1), nold)))
+      left_out = .false.
+      do start = 1, nold, leaf_part_size(n1)
+         m = min(leaf_part_size(n1), nold-start+1)
+         status = 0
+         call io_read_image_part(file, [n1, nold], [1, start], [n1, m], part, status)
+         call check_read(status, extname)
+         call leaves_to_fill(start, m, il1, il2)
+         !$omp parallel do schedule(static) private(i, k) reduction(.or.:left_out)
+         do i = il1, il2
+            k = previous_leaf(i) - start + 1
+            if (k < 1 .or. k > m) cycle
+            call species_set_leaf_photoionization_rates(ke, i, part(:,k))
+            if (gas_nH(i) > 0.0_wp) left_out = left_out .or. any(part(elem_nstage(ke):n1,k) > 0.0_wp)
+         end do
+         !$omp end parallel do
+      end do
+      !--- without a gas solve a stage that the rates of the file fill cannot
+      !--- be left out
+      if (left_out .and. par%gas_niter < 1) &
+         call abort_run('restart_file: '//trim(fname)//' has ionization of '// &
+            trim(elem_name(ke))//' into stages that this run leaves out; with'// &
+            ' par%gas_niter = 0 set par%eion_max not below that of the file')
+    end subroutine restore_metal_rates
 
     subroutine restore_histories()
       use fixed_point_distance_mod, only : history_set, hist_dx, hist_dhe1, hist_dhe3
@@ -418,18 +676,6 @@ contains
     end subroutine bcast_history
 
   end subroutine load_previous_state
-
-  !--- set the restored Phi_3 on the leaves once ion_score_setup has
-  !--- allocated (and cleared) the transport estimators; its heating is
-  !--- read only after the next transport, which replaces both.
-  subroutine restore_hei_phi3()
-    use hei_metastable_mod, only : hei_phi3_assign
-    real(kind=wp), allocatable :: zero(:)
-    if (.not. allocated(restart_phi3)) return
-    allocate(zero(size(restart_phi3)));  zero = 0.0_wp
-    call hei_phi3_assign(restart_phi3, zero)
-    deallocate(restart_phi3, zero)
-  end subroutine restore_hei_phi3
 
   ! A clump state belongs to the indexed population, not to containing
   ! volumes. Compare the saved diameter and centers in physical units;
@@ -474,7 +720,8 @@ contains
     real(kind=wp), intent(in)  :: oxyz(:,:), osize(:)
     integer,       intent(out) :: match(:)
     real(kind=wp) :: sizes(MAX_SIZES), org(3), p(3)
-    integer :: nsize, nold, j, c, il, ijk(3), slot, nslot
+    integer :: nsize, nold, j, c, il, ijk(3)
+    integer(kind=int64) :: slot, nslot
     integer(kind=int64), allocatable :: keys(:)
     integer, allocatable :: vals(:)
     integer(kind=int64) :: key
@@ -490,8 +737,8 @@ contains
            minval(oxyz(:,3) - 0.5_wp*osize)]
 
     !--- open-addressing hash table, load factor <= 1/2
-    nslot = 1
-    do while (nslot < 2*nold)
+    nslot = 1_int64
+    do while (nslot < 2_int64*nold)
        nslot = 2*nslot
     end do
     allocate(keys(0:nslot-1), vals(0:nslot-1));  keys = EMPTY;  vals = 0
@@ -499,9 +746,9 @@ contains
        c = size_class(osize(j))
        ijk = floor((oxyz(j,:) - org)/osize(j))
        key = pack_key(c, ijk)
-       slot = int(modulo(hash(key), int(nslot, int64)))
+       slot = modulo(hash(key), nslot)
        do while (keys(slot) /= EMPTY)
-          slot = modulo(slot + 1, nslot)
+          slot = modulo(slot + 1_int64, nslot)
        end do
        keys(slot) = key;  vals(slot) = j
     end do
@@ -514,12 +761,12 @@ contains
           ijk = floor((p - org)/sizes(c))
           if (any(ijk >= 2**19)) cycle
           key = pack_key(c, ijk)
-          slot = int(modulo(hash(key), int(nslot, int64)))
+          slot = modulo(hash(key), nslot)
           do while (keys(slot) /= EMPTY)
              if (keys(slot) == key) then
                 match(il) = vals(slot);  exit
              end if
-             slot = modulo(slot + 1, nslot)
+             slot = modulo(slot + 1_int64, nslot)
           end do
           if (match(il) > 0) exit
        end do

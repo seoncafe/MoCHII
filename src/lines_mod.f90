@@ -1,9 +1,11 @@
 module lines_mod
 ! Line luminosities and optically thin emissivities on the written gas state.
-! The selected radiative branches use populations from the complete atom.
+! The selected radiative branches use populations from the complete atom:
+! solved in each cell, or interpolated in a table of such solutions when the
+! cells outnumber its points (metal_lines_write).
   use define
-  use octree_mod, only : leaf_cx, leaf_cy, leaf_cz
-  use cellinfo_mod, only : leaf_volume, write_leaf_size, write_medium_keywords
+  use cellinfo_mod, only : leaf_volume, write_leaf_size, write_leaf_centers, write_medium_keywords
+  use leaf_image_mod, only : leaf_part_size, write_leaf_array
   use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, &
                             gas_xHeIII, gas_ne, gas_Te, gas_nleaf, &
                             gas_leaf_owner_first, gas_leaf_owner_stride
@@ -11,15 +13,19 @@ module lines_mod
   use species_mod, only : n_elements, elem_name, elem_nstage, elem_abund, &
                           species_stage_fraction, species_write
   use nlevel_mod
+  use level_population_table_mod, only : level_population_table_type, level_population_table_points, &
+                                         level_population_table_build, level_populations_from_table
   use sh95_mod
   use hydrogenic_recombination_mod, only : lyman_line_case
   use utility, only : abort_run
+  use cell_blocks_mod, only : cell_block_count, cell_block_limits
   use iofile_mod
   use, intrinsic :: ieee_arithmetic, only : ieee_value, ieee_quiet_nan
   use, intrinsic :: iso_fortran_env, only : iostat_end
   implicit none
   private
-  public :: lines_write, line_selection_setup
+  public :: lines_write, line_selection_read, line_selection_setup
+  public :: highest_line_stage
 
   type line_request
      character(len=8) :: ion
@@ -39,6 +45,38 @@ module lines_mod
 
 contains
 
+  !=========================================================================
+  ! The lines named by par%line_selection.  They are read before the elements
+  ! (species_mod::species_setup keeps every stage that has a requested line)
+  ! and found in the atoms of the run after them (line_selection_setup).
+  !=========================================================================
+  subroutine line_selection_read()
+    all_lines = par%line_selection == 'all'
+    file_lines = index(par%line_selection, 'file:') == 1
+    if (all_lines) return
+    if (file_lines) then
+       call line_list_read(trim(par%line_selection(6:)))
+    else
+       call diagnostic_transitions()
+    end if
+  end subroutine line_selection_read
+
+  !--- the highest stage of an element with a requested line; 0 without one,
+  !--- and with line_selection = 'all', which takes the stages of the run
+  integer function highest_line_stage(element) result(highest)
+    character(len=*), intent(in) :: element
+    integer :: k, bar, stage, ios
+    highest = 0
+    if (all_lines) return
+    do k = 1, size(requested)
+       bar = index(requested(k)%ion, '_')
+       if (bar < 2) cycle
+       if (requested(k)%ion(:bar-1) /= element) cycle
+       read(requested(k)%ion(bar+1:),*,iostat=ios) stage
+       if (ios == 0) highest = max(highest, stage)
+    end do
+  end function highest_line_stage
+
   subroutine line_selection_setup()
     type(nlevel_atom_type) :: atom
     character(len=8) :: ion
@@ -49,12 +87,9 @@ contains
     integer :: ie, stage, k, series
     logical :: ok
 
-    all_lines = par%line_selection == 'all'
-    file_lines = index(par%line_selection, 'file:') == 1
     if (all_lines) return
 
     if (file_lines) then
-       call line_list_read(trim(par%line_selection(6:)))
        if (any(requested%ion == 'h_1' .or. requested%ion == 'he_1' .or. requested%ion == 'he_2')) then
           call sh95_setup()
           do series = 1, size(RECOMB_ION)
@@ -74,7 +109,6 @@ contains
           if (ok) call resolve_transitions('hc_1', [2, 2, 2], [3, 4, 5], BALMER_WL)
        end if
     else
-       call diagnostic_transitions()
        absent = ''
        if (par%abund_He <= 0.0_wp) absent = ' he'
        do k = 1, size(requested)
@@ -290,9 +324,10 @@ contains
     integer, intent(inout) :: status
     integer, intent(in) :: unit
     real(kind=wp), intent(inout) :: LHb
-    integer :: series, n, il, j, k, hb, stage
+    integer :: series, n, il, j, k, hb, stage, ib, nblock, block_first, block_last
+    integer :: first, last, nmap
     integer, allocatable :: chosen(:), evaluate(:)
-    real(kind=wp), allocatable :: maps(:,:), luminosity(:), wavelengths(:)
+    real(kind=wp), allocatable :: maps(:,:), luminosity(:), part(:), wavelengths(:)
     real(kind=wp) :: ne, nH, T, density, volume, em
     character(len=2) :: el
 
@@ -310,30 +345,53 @@ contains
           if (.not. any(chosen == hb)) evaluate = [chosen, hb]
        end if
        if (size(evaluate) == 0) cycle
-       allocate(luminosity(n), source=0.0_wp)
-       if (par%emis_output .and. size(chosen) > 0) allocate(maps(size(chosen),gas_nleaf), source=0.0_wp)
-       do il = 1, gas_nleaf
-          nH = gas_nH(il)
-          if (nH <= 0.0_wp) cycle
-          ne = gas_ne(il)
-          T = gas_Te(il)
-          volume = leaf_volume(il)*par%distance2cm**3
-          select case (series)
-          case (1)
-             density = ne*nH*gas_xHII(il)
-          case (2)
-             if (gas_xHeIII(il) <= 1.0e-30_wp) cycle
-             density = ne*nH*par%abund_He*gas_xHeIII(il)
-          case (3)
-             if (gas_xHeII(il) <= 1.0e-30_wp) cycle
-             density = ne*nH*par%abund_He*gas_xHeII(il)
-          end select
-          do j = 1, size(evaluate)
-             k = evaluate(j)
-             em = density*sh95_emis(k, T, ne, series)
-             luminosity(k) = luminosity(k) + em*volume
-             if (allocated(maps) .and. j <= size(chosen)) maps(j, il) = em
+       allocate(luminosity(n), part(n), source=0.0_wp)
+       nmap = 0
+       if (par%emis_output) nmap = size(chosen)
+       if (nmap > 0) then
+          allocate(maps(nmap, min(leaf_part_size(nmap), gas_nleaf)))
+          call io_create_image(efile, [nmap, gas_nleaf], status)
+       end if
+       do first = 1, gas_nleaf, leaf_part_size(nmap)
+       last = min(first+leaf_part_size(nmap)-1, gas_nleaf)
+       if (nmap > 0) maps = 0.0_wp
+       nblock = cell_block_count(first, last, 1)
+       !$omp parallel do ordered schedule(dynamic, 1) &
+       !$omp private(ib, block_first, block_last, part, il, j, k, nH, ne, T, volume, density, em)
+       do ib = 1, nblock
+          call cell_block_limits(first, last, 1, ib, block_first, block_last)
+          part = 0.0_wp
+          do il = block_first, block_last
+             nH = gas_nH(il)
+             if (nH <= 0.0_wp) cycle
+             ne = gas_ne(il)
+             T = gas_Te(il)
+             volume = leaf_volume(il)*par%distance2cm**3
+             select case (series)
+             case (1)
+                density = ne*nH*gas_xHII(il)
+             case (2)
+                if (gas_xHeIII(il) <= 1.0e-30_wp) cycle
+                density = ne*nH*par%abund_He*gas_xHeIII(il)
+             case (3)
+                if (gas_xHeII(il) <= 1.0e-30_wp) cycle
+                density = ne*nH*par%abund_He*gas_xHeII(il)
+             end select
+             do j = 1, size(evaluate)
+                k = evaluate(j)
+                em = density*sh95_emis(k, T, ne, series)
+                part(k) = part(k) + em*volume
+                if (j <= nmap) maps(j, il-first+1) = em
+             end do
           end do
+          !--- the blocks are added in their order, whatever thread formed them
+          !$omp ordered
+          luminosity = luminosity + part
+          !$omp end ordered
+       end do
+       !$omp end parallel do
+       if (nmap > 0) call io_write_image_part(efile, [nmap, gas_nleaf], [1, first], &
+                                              [nmap, last-first+1], maps, status)
        end do
        if (series == 1) then
           LHb = luminosity(hb)
@@ -350,11 +408,11 @@ contains
           write(unit,'(a4,i4,f12.2,2es15.5e3,2x,a)') trim(el), stage, wavelengths(j), &
                luminosity(k), hbeta_ratio(luminosity(k), LHb), trim(sh95_label(k, series))
        end do
-       if (allocated(maps)) then
-          call emissivity_block_write(efile, status, trim(RECOMB_BLOCK(series)), maps, wavelengths)
+       if (nmap > 0) then
+          call emissivity_image_close(efile, status, trim(RECOMB_BLOCK(series)), wavelengths)
           deallocate(maps)
        end if
-       deallocate(luminosity)
+       deallocate(luminosity, part)
     end do
   end subroutine recombination_lines_write
 
@@ -363,15 +421,16 @@ contains
     integer, intent(inout) :: status
     integer, intent(in) :: unit
     real(kind=wp), intent(in) :: LHb
-    type(nlevel_atom_type) :: atom
+    type(nlevel_atom_type), allocatable :: atom       ! on the heap, as in metal_lines_write
     real(kind=wp), allocatable :: emc(:,:), emis(:)
-    real(kind=wp) :: Lc(3), gemis(3), wlk, nHI, volume
+    real(kind=wp) :: Lc(3), Lc_block(3), gemis(3), wlk, nHI, volume
     integer, allocatable :: chosen(:), blend(:)
-    integer :: il, k, j
+    integer :: il, k, j, ib, nblock, block_first, block_last, first, last, nmap
     logical :: ok
 
     chosen = selected_transitions('hc_1', size(BALMER_WL), .true.)
     if (size(chosen) == 0) return
+    allocate(atom)
     call nlevel_load(trim(par%atomic_dir)//'/nlevel_h_1.txt', atom, ok)
     if (.not. ok) then
        write(*,'(a)') ' LINE: nlevel_h_1.txt unavailable; skipping collisional Balmer lines.'
@@ -386,20 +445,43 @@ contains
        if (wlk >= 4320.0_wp .and. wlk <= 4360.0_wp) blend(k) = 3
     end do
     Lc = 0.0_wp
-    if (par%emis_output) allocate(emc(size(chosen),gas_nleaf), source=0.0_wp)
-    do il = 1, gas_nleaf
-       nHI = gas_nH(il)*gas_xHI(il)
-       if (nHI <= 1.0e-30_wp) cycle
-       volume = leaf_volume(il)*par%distance2cm**3
-       ! The optically thin atomic cascade supplies the existing blend groups.
-       call nlevel_emissivities(atom, gas_Te(il), gas_ne(il), emis)
-       gemis = 0.0_wp
-       do k = 1, atom%nrad
-          j = blend(k)
-          if (j > 0) gemis(j) = gemis(j) + emis(k)
+    nmap = 0
+    if (par%emis_output) then
+       nmap = size(chosen)
+       allocate(emc(nmap, min(leaf_part_size(nmap), gas_nleaf)))
+       call io_create_image(efile, [nmap, gas_nleaf], status)
+    end if
+    do first = 1, gas_nleaf, leaf_part_size(nmap)
+    last = min(first+leaf_part_size(nmap)-1, gas_nleaf)
+    if (nmap > 0) emc = 0.0_wp
+    nblock = cell_block_count(first, last, 1)
+    !$omp parallel do ordered schedule(dynamic, 1) &
+    !$omp private(ib, block_first, block_last, Lc_block, il, j, k, nHI, volume, emis, gemis)
+    do ib = 1, nblock
+       call cell_block_limits(first, last, 1, ib, block_first, block_last)
+       Lc_block = 0.0_wp
+       do il = block_first, block_last
+          nHI = gas_nH(il)*gas_xHI(il)
+          if (nHI <= 1.0e-30_wp) cycle
+          volume = leaf_volume(il)*par%distance2cm**3
+          ! The optically thin atomic cascade supplies the existing blend groups.
+          call nlevel_emissivities(atom, gas_Te(il), gas_ne(il), emis)
+          gemis = 0.0_wp
+          do k = 1, atom%nrad
+             j = blend(k)
+             if (j > 0) gemis(j) = gemis(j) + emis(k)
+          end do
+          Lc_block = Lc_block + nHI*gemis*volume
+          if (nmap > 0) emc(:, il-first+1) = nHI*gemis(chosen)
        end do
-       Lc = Lc + nHI*gemis*volume
-       if (allocated(emc)) emc(:, il) = nHI*gemis(chosen)
+       !--- the blocks are added in their order, whatever thread formed them
+       !$omp ordered
+       Lc = Lc + Lc_block
+       !$omp end ordered
+    end do
+    !$omp end parallel do
+    if (nmap > 0) call io_write_image_part(efile, [nmap, gas_nleaf], [1, first], &
+                                           [nmap, last-first+1], emc, status)
     end do
     write(unit,'(a)') '# hc: collisional H I Balmer component'// &
          ' (excitation of neutral H from the ground level; separate from H I recombination)'
@@ -408,31 +490,44 @@ contains
        write(unit,'(a4,i4,f12.2,2es15.5e3,2x,a)') 'hc', 1, BALMER_WL(k), Lc(k), &
             hbeta_ratio(Lc(k), LHb), trim(BALMER_LABEL(k))
     end do
-    if (allocated(emc)) call emissivity_block_write(efile, status, 'hc', emc, BALMER_WL(chosen))
+    if (nmap > 0) call emissivity_image_close(efile, status, 'hc', BALMER_WL(chosen))
   end subroutine collisional_balmer_write
 
+  !=========================================================================
+  ! Luminosities of the selected lines of one ion and, with par%emis_output,
+  ! their emissivities in every leaf, (line, leaf).  The leaves are taken in
+  ! parts: a part is solved by all ranks, collected on rank 0 and written, so
+  ! that no array of all leaves is kept.  Only line_selection = 'all' keeps
+  ! the populations of the emitting levels and the ion density of the whole
+  ! grid: the luminosities decide there which lines have a map.
+  !=========================================================================
   subroutine metal_lines_write(ie, ist, efile, status, unit, LHb)
     integer, intent(in) :: ie, ist, unit
     type(io_file_type), intent(inout) :: efile
     integer, intent(inout) :: status
     real(kind=wp), intent(in) :: LHb
-    type(nlevel_atom_type) :: atom
+    ! All threads read the atom together, so it is kept on the heap.  On the stack
+    ! of the first thread the time of these reads changed with the address, which
+    ! differs from run to run: O I in 128^3 cells took 0.2 to 26 s with 72 threads.
+    type(nlevel_atom_type), allocatable :: atom
     character(len=8) :: ion
-    real(kind=wp), allocatable :: luminosity(:), wavelength(:), einstein(:), energy(:), pop(:), emis(:)
-    real(kind=wp), allocatable :: upper_pop(:,:), ion_density(:), maps(:,:), packed(:,:), received(:,:)
+    real(kind=wp), allocatable :: luminosity(:), part(:), wavelength(:), einstein(:), energy(:), pop(:), emis(:)
+    real(kind=wp), allocatable :: used_pop(:), upper_pop(:,:), ion_density(:), packed(:,:)
     real(kind=wp), allocatable :: electron_rates(:,:), radiative_rates(:,:)
-    real(kind=wp) :: nH, nHI, nion, T, ne, volume, ignored(1), rates_T
+    real(kind=wp) :: nH, nHI, nion, T, ne, volume, rates_T
     integer, allocatable :: chosen(:), mapped(:), upper(:), slot(:), used_levels(:), level_slot(:)
-    integer, allocatable :: counts(:), offsets(:)
-    integer :: n, i, k, lower, il, rank_first, stride, nowned, owned, start, count_leaf, chunk_size, ierr
-    integer :: rank, first_leaf, last_leaf, leaf_count
-    integer, parameter :: EMIS_CHUNK_VALUES = 2**24
-    logical :: ok, save_maps
+    integer :: n, i, k, lower, il, rank_first, stride, owned, ierr
+    integer :: first, last, first_leaf, nowned, part_size, ib, nblock, block_first, block_last
+    logical :: ok, save_maps, keep_populations, tabulated
+    type(level_population_table_type), allocatable :: population_table
+    real(kind=wp) :: T_low, T_high, ne_low, ne_high
+    integer :: ncell
 
     write(ion,'(a,"_",i0)') trim(elem_name(ie)), ist
     if (.not. all_lines) then
        if (.not. any(requested%ion == ion)) return
     end if
+    allocate(atom, population_table)
     call nlevel_load(metal_excitation_data_file('nlevel', trim(elem_name(ie)), ist), atom, ok)
     if (.not. ok) return
     chosen = selected_transitions(ion, atom%nrad, .false.)
@@ -450,53 +545,96 @@ contains
 
     rank_first = gas_leaf_owner_first()
     stride = gas_leaf_owner_stride()
-    nowned = (gas_nleaf + stride - rank_first)/stride
     save_maps = par%emis_output .and. (.not. all_lines .or. LHb > 0.0_wp)
-    if (save_maps) then
-       ! Save the emitting-level populations and the ion density of each
-       ! owned leaf for this ion only. In 'all' the integrated flux determines
-       ! which branches to map, after the population solve has finished.
-       allocate(level_slot(atom%nlev), source=0)
-       do i = 1, n
-          level_slot(upper(i)) = 1
-       end do
-       used_levels = pack([(i, i = 1, atom%nlev)], level_slot /= 0)
-       do i = 1, size(used_levels)
-          level_slot(used_levels(i)) = i
-       end do
-       slot = level_slot(upper)
+    keep_populations = save_maps .and. all_lines
+    !--- the distinct upper levels of the lines, and the one of each line
+    allocate(level_slot(atom%nlev), source=0)
+    do i = 1, n
+       level_slot(upper(i)) = 1
+    end do
+    used_levels = pack([(i, i = 1, atom%nlev)], level_slot /= 0)
+    do i = 1, size(used_levels)
+       level_slot(used_levels(i)) = i
+    end do
+    slot = level_slot(upper)
+    allocate(used_pop(size(used_levels)))
+    if (keep_populations) then
+       nowned = (gas_nleaf + stride - rank_first)/stride
        allocate(upper_pop(size(used_levels), nowned))
        allocate(ion_density(nowned), source=0.0_wp)
     end if
     allocate(electron_rates(atom%nlev,atom%nlev), radiative_rates(atom%nlev,atom%nlev))
-    rates_T = -1.0_wp
-    do owned = 1, nowned
-       il = rank_first + (owned-1)*stride
-       nH = gas_nH(il)
-       if (nH <= 0.0_wp) cycle
-       T = gas_Te(il)
-       ne = gas_ne(il)
-       nHI = 0.0_wp
-       if (par%neutral_hydrogen_excitation) nHI = nH*gas_xHI(il)
-       nion = elem_abund(ie)*nH*species_stage_fraction(ie, ist, il)
-       if (nion <= 1.0e-30_wp) cycle
-       volume = leaf_volume(il)*par%distance2cm**3
-       ! The electron-collision and radiative rate matrices depend on T
-       ! alone: rebuild them only when T differs from the last leaf's.  Runs
-       ! of equal T are common (most neutral leaves sit exactly at te_min; a
-       ! fixed-temperature model has one T), and the 196-level O II matrix is
-       ! most of the cost of its solve.
-       if (T /= rates_T) then
-          call nlevel_cooling_prepT(atom, T, electron_rates, radiative_rates)
-          rates_T = T
-       end if
-       call nlevel_line_populations(atom, T, ne, pop, nHI, electron_rates, radiative_rates)
-       emis = pop(upper)*einstein*energy*nion
-       luminosity = luminosity + emis*volume
-       if (save_maps) then
-          upper_pop(:,owned) = pop(used_levels)
-          ion_density(owned) = nion
-       end if
+    allocate(part(n))
+    !--- Electrons alone excite this atom (no hydrogen impact): its populations
+    !--- are functions of T and n_e.  When the cells outnumber the points of a
+    !--- table over their range of T and n_e, the atom is solved at the points
+    !--- and interpolated (level_population_table_mod), otherwise in every cell.
+    tabulated = .false.
+    if (atom%nhc == 0 .or. .not. par%neutral_hydrogen_excitation) then
+       call gas_range(ncell, T_low, T_high, ne_low, ne_high)
+       if (ncell > 0) tabulated = level_population_table_points(T_low, T_high, ne_low, ne_high) < ncell
+       if (tabulated) call level_population_table_build(population_table, atom, used_levels, &
+                                                        T_low, T_high, ne_low, ne_high)
+    end if
+    part_size = leaf_part_size(n)
+    if (save_maps .and. .not. keep_populations) then
+       allocate(packed(n, 1+(min(part_size, gas_nleaf)-1)/stride))
+       if (mpar%p_rank == 0) call io_create_image(efile, [n, gas_nleaf], status)
+    end if
+    do first = 1, gas_nleaf, part_size
+       last = min(first+part_size-1, gas_nleaf)
+       call owned_leaves(rank_first, first_leaf, nowned)
+       if (allocated(packed)) packed = 0.0_wp
+       rates_T = -1.0_wp
+       nblock = cell_block_count(1, nowned, 1)
+       !$omp parallel do ordered schedule(dynamic, 1) firstprivate(rates_T) &
+       !$omp private(ib, block_first, block_last, part, owned, il, nH, T, ne, nHI, nion, &
+       !$omp         volume, electron_rates, radiative_rates, pop, used_pop, emis)
+       do ib = 1, nblock
+          call cell_block_limits(1, nowned, 1, ib, block_first, block_last)
+          part = 0.0_wp
+          do owned = block_first, block_last
+             il = first_leaf + (owned-1)*stride
+             nH = gas_nH(il)
+             if (nH <= 0.0_wp) cycle
+             T = gas_Te(il)
+             ne = gas_ne(il)
+             nHI = 0.0_wp
+             if (par%neutral_hydrogen_excitation) nHI = nH*gas_xHI(il)
+             nion = elem_abund(ie)*nH*species_stage_fraction(ie, ist, il)
+             if (nion <= 1.0e-30_wp) cycle
+             volume = leaf_volume(il)*par%distance2cm**3
+             ! The electron-collision and radiative rate matrices depend on T
+             ! alone: rebuild them only when T differs from the last leaf's.  Runs
+             ! of equal T are common (most neutral leaves sit exactly at te_min; a
+             ! fixed-temperature model has one T), and filling the matrix is most
+             ! of the cost of a solution.
+             if (tabulated) then
+                call level_populations_from_table(population_table, T, ne, used_pop)
+             else
+                if (T /= rates_T) then
+                   call nlevel_cooling_prepT(atom, T, electron_rates, radiative_rates)
+                   rates_T = T
+                end if
+                call nlevel_line_populations(atom, T, ne, pop, nHI, electron_rates, radiative_rates)
+                used_pop = pop(used_levels)
+             end if
+             emis = used_pop(slot)*einstein*energy*nion
+             part = part + emis*volume
+             if (keep_populations) then
+                upper_pop(:,(il-rank_first)/stride+1) = used_pop
+                ion_density((il-rank_first)/stride+1) = nion
+             else if (save_maps) then
+                packed(:,owned) = emis
+             end if
+          end do
+          !--- the blocks are added in their order, whatever thread formed them
+          !$omp ordered
+          luminosity = luminosity + part
+          !$omp end ordered
+       end do
+       !$omp end parallel do
+       if (save_maps .and. .not. keep_populations) call collect_and_write_part()
     end do
     call MPI_ALLREDUCE(MPI_IN_PLACE, luminosity, n, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
     if (mpar%p_rank == 0) then
@@ -508,110 +646,131 @@ contains
 
     if (.not. save_maps) return
     mapped = [(i, i = 1, n)]
-    if (all_lines) mapped = pack(mapped, luminosity >= par%emis_line_floor*LHb .and. luminosity > 0.0_wp)
-    n = size(mapped)
-    if (n == 0) return
-    chunk_size = max(1, min(gas_nleaf, EMIS_CHUNK_VALUES/n))
-    allocate(packed(n, 1+(chunk_size-1)/stride), counts(stride), offsets(stride))
-    if (mpar%p_rank == 0) allocate(maps(n,gas_nleaf), received(n,chunk_size))
-    do start = 1, gas_nleaf, chunk_size
-       count_leaf = min(chunk_size, gas_nleaf - start + 1)
-       last_leaf = start + count_leaf - 1
-       first_leaf = start + modulo(rank_first - start, stride)
-       leaf_count = (last_leaf - first_leaf + stride)/stride
-       packed(:,1:leaf_count) = 0.0_wp
-       do il = first_leaf, last_leaf, stride
-          owned = (il-rank_first)/stride + 1
-          if (ion_density(owned) <= 0.0_wp) cycle
-          i = (il-first_leaf)/stride + 1
-          packed(:,i) = upper_pop(slot(mapped),owned)*einstein(mapped)*energy(mapped)*ion_density(owned)
+    if (keep_populations) then
+       mapped = pack(mapped, luminosity >= par%emis_line_floor*LHb .and. luminosity > 0.0_wp)
+       n = size(mapped)
+       if (n == 0) return
+       part_size = leaf_part_size(n)
+       allocate(packed(n, 1+(min(part_size, gas_nleaf)-1)/stride))
+       if (mpar%p_rank == 0) call io_create_image(efile, [n, gas_nleaf], status)
+       do first = 1, gas_nleaf, part_size
+          last = min(first+part_size-1, gas_nleaf)
+          call owned_leaves(rank_first, first_leaf, nowned)
+          packed = 0.0_wp
+          !$omp parallel do schedule(static) private(i, owned)
+          do i = 1, nowned
+             owned = (first_leaf-rank_first)/stride + i
+             if (ion_density(owned) <= 0.0_wp) cycle
+             packed(:,i) = upper_pop(slot(mapped),owned)*einstein(mapped)*energy(mapped)*ion_density(owned)
+          end do
+          !$omp end parallel do
+          call collect_and_write_part()
        end do
-       ! Pack just the leaves owned by each world rank. Restore the original
-       ! leaf order at the writer, without sending zero copies from other ranks.
-       if (mpar%p_rank == 0) then
-          offsets(1) = 0
-          do rank = 1, stride
-             first_leaf = start + modulo(rank - start, stride)
-             counts(rank) = n*((last_leaf - first_leaf + stride)/stride)
-             if (rank < stride) offsets(rank+1) = offsets(rank) + counts(rank)
-          end do
-          call MPI_GATHERV(packed, n*leaf_count, MPI_DOUBLE_PRECISION, received, counts, offsets, &
-                           MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
-          do rank = 1, stride
-             first_leaf = start + modulo(rank - start, stride)
-             i = offsets(rank)/n
-             do il = first_leaf, last_leaf, stride
-                i = i + 1
-                maps(:,il) = received(:,i)
-             end do
-          end do
-       else
-          call MPI_GATHERV(packed, n*leaf_count, MPI_DOUBLE_PRECISION, ignored, counts, offsets, &
-                           MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
-       end if
-    end do
-    if (mpar%p_rank == 0) call emissivity_block_write(efile, status, trim(ion), maps, wavelength(mapped))
+    end if
+    if (mpar%p_rank == 0) call emissivity_image_close(efile, status, trim(ion), wavelength(mapped))
+
+  contains
+
+    !--- number of leaves with gas and electrons, and the range of their T and
+    !--- n_e (every process holds the whole grid)
+    subroutine gas_range(number, T_min, T_max, ne_min, ne_max)
+      integer, intent(out) :: number
+      real(kind=wp), intent(out) :: T_min, T_max, ne_min, ne_max
+      integer :: leaf
+      number = 0
+      T_min = huge(1.0_wp);  T_max = 0.0_wp;  ne_min = huge(1.0_wp);  ne_max = 0.0_wp
+      !$omp parallel do schedule(static) reduction(+:number) reduction(min:T_min, ne_min) &
+      !$omp reduction(max:T_max, ne_max)
+      do leaf = 1, gas_nleaf
+         if (gas_nH(leaf) <= 0.0_wp .or. gas_ne(leaf) <= 0.0_wp) cycle
+         number = number + 1
+         T_min = min(T_min, gas_Te(leaf));   T_max = max(T_max, gas_Te(leaf))
+         ne_min = min(ne_min, gas_ne(leaf)); ne_max = max(ne_max, gas_ne(leaf))
+      end do
+      !$omp end parallel do
+    end subroutine gas_range
+
+    !--- the leaves of the part first..last that belong to the rank whose
+    !--- first leaf is owner: its first one there, and their number
+    subroutine owned_leaves(owner, leaf, number)
+      integer, intent(in)  :: owner
+      integer, intent(out) :: leaf, number
+      leaf = first + modulo(owner - first, stride)
+      number = (last - leaf + stride)/stride
+    end subroutine owned_leaves
+
+    !--- packed(line, owned leaf) of every rank, put in the order of the leaves
+    !--- on rank 0 and written
+    subroutine collect_and_write_part()
+      real(kind=wp), allocatable :: maps(:,:), received(:,:)
+      real(kind=wp) :: ignored(1)
+      integer :: counts(stride), offsets(stride), rank, leaf, number, j
+      if (mpar%p_rank /= 0) then
+         call MPI_GATHERV(packed, n*nowned, MPI_DOUBLE_PRECISION, ignored, counts, offsets, &
+                          MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+         return
+      end if
+      if (stride == 1) then
+         call io_write_image_part(efile, [n, gas_nleaf], [1, first], [n, last-first+1], packed, status)
+         return
+      end if
+      do rank = 1, stride
+         call owned_leaves(rank, leaf, number)
+         counts(rank) = n*number
+         offsets(rank) = 0
+         if (rank > 1) offsets(rank) = offsets(rank-1) + counts(rank-1)
+      end do
+      allocate(maps(n, last-first+1), received(n, last-first+1))
+      call MPI_GATHERV(packed, n*nowned, MPI_DOUBLE_PRECISION, received, counts, offsets, &
+                       MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+      do rank = 1, stride
+         call owned_leaves(rank, leaf, number)
+         do j = 1, number
+            maps(:,leaf-first+1+(j-1)*stride) = received(:,offsets(rank)/n+j)
+         end do
+      end do
+      call io_write_image_part(efile, [n, gas_nleaf], [1, first], [n, last-first+1], maps, status)
+    end subroutine collect_and_write_part
+
   end subroutine metal_lines_write
 
-  subroutine emissivity_block_write(efile, status, ion, maps, wavelengths)
+  !--- name and wavelengths of an emissivity image whose values are written
+  subroutine emissivity_image_close(efile, status, ion, wavelengths)
     type(io_file_type), intent(inout) :: efile
     integer, intent(inout) :: status
     character(len=*), intent(in) :: ion
-    real(kind=wp), intent(in) :: maps(:,:), wavelengths(:)
-    call io_append_image(efile, maps, status, bitpix=-64)
+    real(kind=wp), intent(in) :: wavelengths(:)
     call io_put_keyword(efile,'EXTNAME','emis_'//ion, 'emissivities [erg/s/cm^3]; sum(emis*V)=L',status)
     call io_append_image(efile, wavelengths, status, bitpix=-64)
     call io_put_keyword(efile,'EXTNAME','wl_'//ion, 'vacuum wavelengths [A]',status)
-  end subroutine emissivity_block_write
+  end subroutine emissivity_image_close
 
   subroutine emis_write_state(efile, status)
     use iofile_mod
     implicit none
     type(io_file_type), intent(inout) :: efile
     integer, intent(inout) :: status
-    real(kind=wp), allocatable :: tmp(:), lxyz(:,:)
-    integer :: il
 
     if (status /= 0) return
-    allocate(lxyz(gas_nleaf,3))
-    do il = 1, gas_nleaf
-       lxyz(il,1) = leaf_cx(il)
-       lxyz(il,2) = leaf_cy(il)
-       lxyz(il,3) = leaf_cz(il)
-    end do
-    call io_append_image(efile, lxyz, status, bitpix=-64)
-    call io_put_keyword(efile,'EXTNAME','LeafXYZ', &
-         'leaf center x,y,z (code units)',status)
+    call write_leaf_centers(efile, status)
     call write_medium_keywords(efile, status)
-    deallocate(lxyz)
-
     call write_leaf_size(efile, status)
-    allocate(tmp(gas_nleaf))
-    tmp = gas_nH(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, gas_nH(1:gas_nleaf), status)
     call io_put_keyword(efile,'EXTNAME','n_H','H density [cm^-3]',status)
-    tmp = gas_ne(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, gas_ne(1:gas_nleaf), status)
     call io_put_keyword(efile,'EXTNAME','n_e','electron density [cm^-3]',status)
-    tmp = gas_Te(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, gas_Te(1:gas_nleaf), status)
     call io_put_keyword(efile,'EXTNAME','T_e','electron temperature [K]',status)
-    tmp = gas_xHI(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, gas_xHI(1:gas_nleaf), status)
     call io_put_keyword(efile,'EXTNAME','x_HI','n_HI/n_H',status)
-    tmp = gas_xHII(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, gas_xHII(1:gas_nleaf), status)
     call io_put_keyword(efile,'EXTNAME','x_HII','n_HII/n_H',status)
-    tmp = gas_xHeI(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, gas_xHeI(1:gas_nleaf), status)
     call io_put_keyword(efile,'EXTNAME','x_HeI','n_HeI/n_He',status)
-    tmp = gas_xHeII(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, gas_xHeII(1:gas_nleaf), status)
     call io_put_keyword(efile,'EXTNAME','x_HeII','n_HeII/n_He',status)
-    tmp = gas_xHeIII(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, gas_xHeIII(1:gas_nleaf), status)
     call io_put_keyword(efile,'EXTNAME','x_HeIII','n_HeIII/n_He',status)
-    deallocate(tmp)
 
     !--- metal stage fractions (same blocks as the rates file).
     if (par%use_metals) call species_write(efile, status, include_rates=.false.)

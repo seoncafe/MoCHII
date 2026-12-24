@@ -270,16 +270,20 @@ contains
           contrib = photon%Lpacket*photon%wgt/(fourpi*r2)   ! geometric only
        end if
        !--- unattenuated direct (direc0): tau-independent, always added.
-       if (par%save_direc0) &
+       if (par%save_direc0) then
+          !$omp atomic update
           img_dir0(ix, iy, ch, k) = img_dir0(ix, iy, ch, k) + contrib
+       end if
        call build_ion_packet_physics(pobs)
        call raytrace_ion_tau_only_amr(pobs, tau, complete)
        if (.not. complete) then
+          !$omp atomic update
           peel_walk_dropped = peel_walk_dropped + 1_int64
           cycle
        end if
        if (tau > 500.0_wp) cycle      ! e^-tau = 0 to any precision
        contrib = contrib*exp(-tau)
+       !$omp atomic update
        img_dir(ix, iy, ch, k) = img_dir(ix, iy, ch, k) + contrib
     end do
   end subroutine ion_peel_direct
@@ -306,7 +310,7 @@ contains
     implicit none
     type(photon_type), intent(in) :: photon
     type(photon_type) :: pobs
-    real(kind=wp) :: r2, r, vdet(3), tau, cosa, gg, peel, contrib
+    real(kind=wp) :: r2, r, vdet(3), tau, cosa, gg, peel, contrib, pixel
     real(kind=wp) :: knorm2, hg_den, hg_den_min, sabs
     integer :: ix, iy, i, k, ch
     logical :: complete
@@ -339,6 +343,7 @@ contains
            iy < 1 .or. iy > observer(k)%nyim) cycle
        call raytrace_ion_tau_only_amr(pobs, tau, complete)
        if (.not. complete) then
+          !$omp atomic update
           peel_walk_dropped = peel_walk_dropped + 1_int64
           cycle
        end if
@@ -364,13 +369,18 @@ contains
              nonfinite(peel), nonfinite(cosa)
           cycle
        end if
+       ! Capture this addition for the finite-value check. A subsequent
+       ! load could race with another packet in the same pixel.
+       !$omp atomic capture
        img_sca(ix, iy, ch, k) = img_sca(ix, iy, ch, k) + contrib
+       pixel = img_sca(ix, iy, ch, k)
+       !$omp end atomic
        !--- event trap: the pixel must stay finite if every added
        !--- contrib is finite; firing here with a finite contrib means
        !--- the += chain itself (or another writer) is at fault.
-       if (nonfinite(img_sca(ix, iy, ch, k))) &
+       if (nonfinite(pixel)) &
           write(*,'(a,2i5,2es13.5)') ' PEEL: pixel went non-finite at', &
-             ix, iy, contrib, img_sca(ix, iy, ch, k)
+             ix, iy, contrib, pixel
     end do
   end subroutine ion_peel_scatter
 
@@ -393,7 +403,7 @@ contains
   !=========================================================================
   subroutine ion_peel_write()
     use mpi
-    use memory_mod, only : sum_to_root
+    use rank_sum_mod, only : sum_to_root
     use iofile_mod
     use utility, only : abort_run
     implicit none

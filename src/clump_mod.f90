@@ -1,27 +1,27 @@
 ! Origin: MoCafe_v2.00/src/clump_mod.f90, CSR search and sphere geometry.
-! Ported to MoCHII on 2026-12-04; geometry resides in amr_grid and each
-! CSR allocation has its own shared_owner. Population creation is separate.
+! Ported to MoCHII on 2026-12-04; geometry resides in amr_grid.
+! Population creation is separate.
 module clump_mod
   use define, only : wp, int64, par
   use octree_mod, only : amr_grid
-  use memory_mod, only : shared_owner, allocate_shared, free_shared, publish_shared, shared_host_rank
+  use grid_array_mod, only : allocate_grid_array, free_grid_array
   use utility, only : abort_run
   implicit none
   private
   public :: clump_search_build, clump_release, ray_sphere_isect, clump_exit_dist, sphere_exit_dist
   public :: find_next_clump, next_clump_on_ray, active_set_at_point, clump_at_point, clump_root_counts
-  type(shared_owner) :: search_owner(2)
-  integer, pointer :: cg_start(:) => null(), cg_list(:) => null()
+  integer, pointer, contiguous :: cg_start(:) => null(), cg_list(:) => null()
   integer :: cg_n = 0
   real(wp) :: cg_min = 0.0_wp, cg_width = 0.0_wp, cg_inverse = 0.0_wp
   integer(int64) :: root_calls = 0_int64, root_calls_accurate = 0_int64, root_calls_residual = 0_int64
+  !$omp threadprivate(root_calls, root_calls_accurate, root_calls_residual)
 contains
   pure integer function cg_cell_idx(i, j, k) result(icell)
     integer, intent(in) :: i, j, k
     icell = 1 + i + cg_n*(j + cg_n*k)
   end function cg_cell_idx
 
-  ! Collectively build the shared spatial index from sphere centers and radii in code length.
+  ! Build the spatial index from sphere centers and radii in code length.
   subroutine clump_search_build()
     integer :: ncells, total, icl, i, j, k, cell, lo(3), hi(3)
     integer, allocatable :: counts(:)
@@ -40,50 +40,44 @@ contains
     cg_min = -(par%rmax + maxval(amr_grid%ch))
     cg_width = -2.0_wp*cg_min/real(cg_n,wp)
     cg_inverse = 1.0_wp/cg_width
-    call allocate_shared(search_owner(1), cg_start, [ncells+1])
-    if (shared_host_rank() == 0) then
-       allocate(counts(ncells), source=0)
-       registrations = 0_int64
-       do icl = 1, amr_grid%nleaf
-          call clump_cell_range(icl, lo, hi)
-          registrations = registrations + product(int(hi-lo+1,int64))
-          ! The CSR offsets and the shared integer arrays use 32-bit indices.
-          if (registrations >= int(huge(total),int64)) &
-              call abort_run('clump search registrations exceed integer index range')
-          do k = lo(3), hi(3)
-             do j = lo(2), hi(2)
-                do i = lo(1), hi(1)
-                   cell = cg_cell_idx(i,j,k)
-                   counts(cell) = counts(cell) + 1
-                end do
+    call allocate_grid_array(cg_start, [ncells+1])
+    allocate(counts(ncells), source=0)
+    registrations = 0_int64
+    do icl = 1, amr_grid%nleaf
+       call clump_cell_range(icl, lo, hi)
+       registrations = registrations + product(int(hi-lo+1,int64))
+       ! The CSR offsets and the integer arrays use 32-bit indices.
+       if (registrations >= int(huge(total),int64)) &
+           call abort_run('clump search registrations exceed integer index range')
+       do k = lo(3), hi(3)
+          do j = lo(2), hi(2)
+             do i = lo(1), hi(1)
+                cell = cg_cell_idx(i,j,k)
+                counts(cell) = counts(cell) + 1
              end do
           end do
        end do
-       cg_start(1) = 1
-       do cell = 1, ncells
-          cg_start(cell+1) = cg_start(cell) + counts(cell)
-       end do
-    end if
-    call publish_shared(search_owner(1:1))
+    end do
+    cg_start(1) = 1
+    do cell = 1, ncells
+       cg_start(cell+1) = cg_start(cell) + counts(cell)
+    end do
     total = cg_start(ncells+1)-1
-    call allocate_shared(search_owner(2), cg_list, [total])
-    if (shared_host_rank() == 0) then
-       counts = 0
-       do icl = 1, amr_grid%nleaf
-          call clump_cell_range(icl, lo, hi)
-          do k = lo(3), hi(3)
-             do j = lo(2), hi(2)
-                do i = lo(1), hi(1)
-                   cell = cg_cell_idx(i,j,k)
-                   cg_list(cg_start(cell)+counts(cell)) = icl
-                   counts(cell) = counts(cell)+1
-                end do
+    call allocate_grid_array(cg_list, [total])
+    counts = 0
+    do icl = 1, amr_grid%nleaf
+       call clump_cell_range(icl, lo, hi)
+       do k = lo(3), hi(3)
+          do j = lo(2), hi(2)
+             do i = lo(1), hi(1)
+                cell = cg_cell_idx(i,j,k)
+                cg_list(cg_start(cell)+counts(cell)) = icl
+                counts(cell) = counts(cell)+1
              end do
           end do
        end do
-       deallocate(counts)
-    end if
-    call publish_shared(search_owner(2:2))
+    end do
+    deallocate(counts)
   end subroutine clump_search_build
 
   pure subroutine clump_cell_range(icl, lo, hi)
@@ -265,7 +259,14 @@ contains
   ! real128, and of those that took the full real128 branch.
   subroutine clump_root_counts(total, accurate, residual)
     integer(int64), intent(out) :: total, accurate, residual
-    total = root_calls;  accurate = root_calls_accurate;  residual = root_calls_residual
+    ! The transport team is fixed at setup. Count roots locally throughout
+    ! the run and add the thread totals only when the rank reports them.
+    total = 0;  accurate = 0;  residual = 0
+    !$omp parallel reduction(+:total, accurate, residual)
+    total = total + root_calls
+    accurate = accurate + root_calls_accurate
+    residual = residual + root_calls_residual
+    !$omp end parallel
   end subroutine clump_root_counts
 
   ! Intersect the ray from (ox,oy,oz) with the sphere centered at (cx,cy,cz) of radius ch(icl).
@@ -428,10 +429,10 @@ contains
     end do
   end function clump_at_point
 
-  ! Collectively release both shared search arrays before releasing the sphere geometry.
+  ! Release both search arrays before releasing the sphere geometry.
   subroutine clump_release()
-    call free_shared(search_owner(2),cg_list)
-    call free_shared(search_owner(1),cg_start)
+    call free_grid_array(cg_list)
+    call free_grid_array(cg_start)
     cg_n = 0; cg_min = 0.0_wp; cg_width = 0.0_wp; cg_inverse = 0.0_wp
   end subroutine clump_release
 end module clump_mod

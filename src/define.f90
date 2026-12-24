@@ -216,7 +216,7 @@ private :: c_expm1, c_log1p
 ! input parameters
   type params_type
      integer(kind=int64) :: nphotons   = 1e5
-     integer             :: nprint     = 1e7
+     integer(kind=int64) :: nprint     = 10000000_int64
      real(kind=wp)       :: no_photons = 1e5
      !--- FUV packets launched per transport pass when par%add_fuv and
      !--- par%fuv_sampling = 'separate' (below); nphotons_fuv is its 64-bit
@@ -329,6 +329,12 @@ private :: c_expm1, c_log1p
      integer            :: out_bitpix      = -32
      logical            :: out_bitpix_force = .false.   ! .true. = keep out_bitpix, skip the float32->float64 auto-promote
      character(len=8)   :: file_format     = 'hdf5'
+     !--- .true.: the arrays over the leaves of an HDF5 output file are stored
+     !--- with 24 significant bits (relative error <= 6e-8, about half the
+     !--- file size); a restart then continues with the rounded state.
+     !--- .false.: all bits are stored.  Leaf positions and sizes are always
+     !--- stored exactly, and FITS files keep all bits.
+     logical            :: round_output    = .true.
      !--- location of a point source.
      real(kind=wp) :: xs_point = 0.0_wp
      real(kind=wp) :: ys_point = 0.0_wp
@@ -389,24 +395,14 @@ private :: c_expm1, c_log1p
      real(kind=wp)      :: slab_top_source = 0.0_wp ! I [erg/s/cm^2/sr] (iso) or F_n [erg/s/cm^2] (beam)
      real(kind=wp)      :: slab_bot_source = 0.0_wp
      integer            :: slab_nmu       = 20      ! emergent I(mu) boundary bins
-     !--- master-slave algorithm.  There is deliberately no shared-memory switch
-     !--- here.  A global one was tried and dropped: ranks accumulate into the
-     !--- tally arrays, so placing those in one MPI shared window races.  Which
-     !--- arrays are shared is therefore fixed at the allocation site, where the
-     !--- read-only structure (octree connectivity, Cartesian face and opacity
-     !--- arrays) calls allocate_shared directly for one copy per node.
-     !--- use_master_slave selects how the ionizing-band photon indices are
-     !--- split over the ranks (photon_schedule_mod): .false. = static cyclic,
-     !--- .true. = rank 0 serves batches of num_send_at_once on demand.  On
-     !--- hii40_bench at 70 ranks that takes the transport pass from a median
-     !--- 52.1 s to 43.4 s (+20%), against the +29% upper bound the harmonic
-     !--- mean predicts in md/MPI_LOAD_BALANCE_2026-08-02.md.
-     !--- MoCafe defaults it .true.; MoCHII keeps .false. because under
-     !--- launch_sequence = 'random' (which the recorded gates pin) the
-     !--- schedule also selects which rank draws which packet, i.e. the
-     !--- realization, so those gates would move.  Under 'sobol' (the default)
-     !--- the two schedules transport the same packet set and differ only by
-     !--- summation order.
+     !--- The ionizing-band photon indices are divided cyclically over the
+     !--- ranks; use_master_slave selects how a rank divides its share over
+     !--- its threads (photon_schedule_mod): .false. = cyclic, .true. = a
+     !--- thread that is free claims the next num_send_at_once of them, which
+     !--- keeps the threads busy when the packets cost unequal time.  Which
+     !--- thread carries a packet then depends on the timing, and with it the
+     !--- random numbers of its interactions (and, under launch_sequence =
+     !--- 'random', of its launch), so such a run is not repeatable.
      integer       :: num_send_at_once   = 10000
      logical       :: use_master_slave   = .false.
      logical       :: use_reduced_wgt    = .true.
@@ -1021,9 +1017,14 @@ private :: c_expm1, c_log1p
      logical            :: emis_output  = .false.
      character(len=PATH_LEN) :: line_selection = 'diagnostic'
      real(kind=wp)      :: emis_line_floor = 1.0e-4_wp
+     !--- .true.: a run with solve_te writes the nebular continuum summed over
+     !--- the grid -> '<base>_nebcont.txt'.  It goes over all leaves and
+     !--- frequencies and can take longer than an iteration of a large grid;
+     !--- nothing else depends on it.
+     logical            :: nebcont_output = .true.
      !--- write the ionizing-band mean intensity J_nu(nu, leaf) into
      !--- '<base>_rates' (dataset J_nu).  The binned tally behind it,
-     !--- private transport scores and their node-shared result are kept when
+     !--- its transport scores and their sum over the ranks are kept when
      !--- something needs it: this output, the SEDust emission
      !--- (ion_add_dust with dust_sed), whose leaf spectrum reads it, or
      !--- grain_pe, whose grain charge distribution reads it.  The
@@ -1492,20 +1493,10 @@ private :: c_expm1, c_log1p
   end type scattering_matrix_type
 
   type params_mpi
-     !--- p_rank    = process (thread) rank
-     !--- h_rank    = host rank (rank defined for each process of a node)
-     !--- nproc     = number of total processes
-     !--- h_size    = number of processes sharing the node
-     !--- hostcomm  = communicator for host
-     !--- SAME_HRANK_COMM  = communicator for processes with the same h_rank
-     !--- SAME_HRANK_NPROC = number of processes with the same h_rank
+     !--- p_rank    = rank of the process in MPI_COMM_WORLD
+     !--- nproc     = number of processes
      integer :: p_rank
-     integer :: h_rank
      integer :: nproc
-     integer :: h_size
-     integer :: hostcomm
-     integer :: SAME_HRANK_COMM
-     integer :: SAME_HRANK_NPROC
   end type params_mpi
 
   ! globar parameters
@@ -1586,7 +1577,7 @@ contains
   ! (gas_rates_mod) are allocated only then.  Every reader of the leaf
   ! opacity is under par%ion_add_dust: the packet opacity and the dust
   ! scattering (ion_packet_mod, raytrace_amr), the absorption ledger and the
-  ! EUV grain heating (ion_score_mod, gas_rates_mod), the dust temperature,
+  ! EUV/FUV grain heating (ion_score_mod, gas_rates_mod), the dust temperature,
   ! the infrared transport and the SED (dust_temp_mod, dust_ir_band_mod,
   ! dust_emis_transport_mod, sedust_mod), and the grain terms of the thermal
   ! balance (par%grain_pe, par%gas_grain_energy_exchange, which setup refuses

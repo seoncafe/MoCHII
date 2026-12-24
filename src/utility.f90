@@ -392,8 +392,13 @@ contains
    ! ranks only ends ABORT_GRACE_SECONDS later than an immediate abort.
    ! Without MPI (not yet initialized, or already finalized) the reason is
    ! written as "ERROR: <message>" and the process stops with status 1.
+   ! The same is done inside an OpenMP parallel region (a cell solve): only
+   ! the main thread may call MPI there (MPI_THREAD_FUNNELED), so the first
+   ! thread that gets here writes the reason and ends its process, and mpirun
+   ! ends the other ranks when it sees that status.
    subroutine abort_run(message)
    use mpi
+!$ use omp_lib, only : omp_in_parallel
    use, intrinsic :: iso_fortran_env, only : output_unit, error_unit
    implicit none
    character(len=*), intent(in) :: message
@@ -401,6 +406,14 @@ contains
    logical :: initialized, finalized
    integer :: rank, ierr
    real(kind=real64) :: t0
+!$ if (omp_in_parallel()) then
+!$omp critical (abort_message)
+!$    write(output_unit,'(2a)') ' ERROR: ', trim(message)
+!$    flush(output_unit)
+!$    flush(error_unit)
+!$    error stop 1, quiet=.true.
+!$omp end critical (abort_message)
+!$ end if
    call MPI_INITIALIZED(initialized, ierr)
    call MPI_FINALIZED(finalized, ierr)
    if (.not. initialized .or. finalized) then

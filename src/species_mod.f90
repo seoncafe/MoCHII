@@ -34,8 +34,7 @@ module species_mod
 ! to the thermal balance (metal_cooling).
 !---------------------------------------------------------------------------
   use define
-  use memory_mod, only : shared_owner, allocate_shared, free_shared, publish_shared, shared_is_live, &
-                        shared_host_rank, shared_host_size
+  use grid_array_mod, only : allocate_grid_array, free_grid_array
   use metal_ionization_potential_mod, only: metal_ionization_potential
   use ion_stage_equilibrium_mod, only : adjacent_ion_fractions
   use utility, only : abort_run
@@ -46,13 +45,14 @@ module species_mod
   use nlevel_cooling_mod, only : nlevel_cooling_add, nlevel_cooling_apply, &
                                 nlevel_cooling_lam_se
   use nlevel_mod, only : nlevel_atom_type, nlevel_load, nlevel_has_hcoll, &
-                         nlevel_hcoll_cooling, metal_excitation_data_file
+                         metal_excitation_data_file
+  use metal_h_impact_mod, only : metal_h_impact_table, tabulate_metal_h_impact, metal_h_impact_power
   implicit none
   private
 
   public :: species_release
 
-  public :: species_setup, species_gamma_compute, species_fractions
+  public :: species_setup, species_fractions
   public :: metal_cooling, metal_freefree, species_write, species_resize
   public :: species_ne, metal_heating, metal_ionization_cooling
   public :: metal_cooling_H
@@ -63,9 +63,9 @@ module species_mod
   public :: n_elements, elem_name, elem_nstage, elem_abund, elem_eth
   public :: elem_atomic_number
   public :: elem_cx_form
-  public :: species_rate_path_setup, species_rate_path_reset
-  public :: species_rate_path_score, species_rate_path_reduce
+  public :: species_rate_rows, species_attach_rates, species_rate_path_terms
   public :: species_stage_cache_refresh, species_set_photoionization_rates
+  public :: species_set_leaf_photoionization_rates
   public :: species_stage_start_as_hydrogen
   public :: species_photoionization_rates
   public :: species_packet_cross_sections, species_cached_opacity
@@ -77,6 +77,28 @@ module species_mod
   public :: species_photo_table_node_energy
 
   integer, parameter :: MAX_EL = MAX_METAL_ELEMENTS, MAX_ST = MAX_ION_STAGES
+  !--- the highest temperature of the gas in this run [K], for the stages it
+  !--- needs: te_max, or the start (te_start, or the TE column of a clump
+  !--- table) where it is higher; te_fixed without solve_te.  A higher
+  !--- temperature of a previous run lasts only until the first solve, and
+  !--- without a solve load_previous_state refuses it.
+  real(kind=wp), public, protected :: highest_gas_temperature = 0.0_wp
+  !--- an element of the run has fewer stages than its file
+  logical, public, protected :: stages_left_out = .false.
+  !--- a stage is left out when its density and its line cooling stay below
+  !--- this fraction of those of the stage before it (last_stage_needed)
+  real(kind=wp), parameter :: STAGE_LIMIT = 0.001_wp
+  !--- the rates of the adjacent-stage equilibrium of every element at one
+  !--- electron density that do not depend on hydrogen's state [s^-1], and
+  !--- the reverse charge-exchange coefficients there [cm^3 s^-1]
+  !--- (metal_rates_at_electron_density)
+  type, public :: metal_rates_type
+     real(kind=wp) :: ne
+     real(kind=wp) :: ionization(MAX_ION_STAGES-1, MAX_METAL_ELEMENTS)
+     real(kind=wp) :: recombination(MAX_ION_STAGES-1, MAX_METAL_ELEMENTS)
+     real(kind=wp) :: k_cxr(MAX_ION_STAGES-1, MAX_METAL_ELEMENTS)
+  end type metal_rates_type
+  public :: metal_rates_at_electron_density, species_stage_fractions
   !--- subshells of a ground-state ion in phfit2 (1s 2s 2p 3s 3p 3d 4s)
   integer, parameter :: MAX_SHELL = 7
   !--- points of a tabulated charge-exchange rate coefficient (CXRTAB)
@@ -145,21 +167,22 @@ module species_mod
      integer       :: cxr_form(MAX_ST) = 0
      real(kind=wp) :: cxr(6,MAX_ST)    = 0.0_wp
      !--- cxr_form 8: tabulated recombination rate coefficient (CXRTAB row),
-     !--- interpolated log-log in T and clamped to the table's range.
+     !--- interpolated log-log in T and clamped to the table's range; ln T
+     !--- [K] and ln k [cm^3 s^-1] of its nodes.
      integer       :: ncxr_tab(MAX_ST) = 0
-     real(kind=wp) :: cxr_tab_T(MAX_CXR_TAB,MAX_ST) = 0.0_wp
-     real(kind=wp) :: cxr_tab_k(MAX_CXR_TAB,MAX_ST) = 0.0_wp
+     real(kind=wp) :: cxr_tab_lnT(MAX_CXR_TAB,MAX_ST) = 0.0_wp
+     real(kind=wp) :: cxr_tab_lnk(MAX_CXR_TAB,MAX_ST) = 0.0_wp
      !--- cxi_form = cxr_form = 9: charge exchange resolved by the product
      !--- term of the ion X^(it+1) (CXSTATE rows; Zhao et al. 2005 for S).
-     !--- cxs_k(:,j) is the forward rate X^it + H+ -> X^(it+1)(term j) + H
-     !--- on the grid cxs_T; cxs_g, cxs_E the term's weight and energy [eV];
+     !--- cxs_lnk(:,j) is ln of the forward rate X^it + H+ -> X^(it+1)(term j)
+     !--- + H on the grid cxs_lnT = ln T; cxs_g, cxs_E the term's weight and energy [eV];
      !--- cxs_lev the first and last level of the term in the ion's n-level
      !--- atom; cxs_greact the weight of the X^it reactant; cxs_dip =
      !--- IP(H) - IP(X^it) [eV], the energy released into the ground term.
      integer       :: ncxs_term(MAX_ST) = 0, ncxs_T(MAX_ST) = 0
      real(kind=wp) :: cxs_greact(MAX_ST) = 0.0_wp, cxs_dip(MAX_ST) = 0.0_wp
-     real(kind=wp) :: cxs_T(MAX_CXS_T,MAX_ST) = 0.0_wp
-     real(kind=wp) :: cxs_k(MAX_CXS_T,MAX_CXS_TERM,MAX_ST) = 0.0_wp
+     real(kind=wp) :: cxs_lnT(MAX_CXS_T,MAX_ST) = 0.0_wp
+     real(kind=wp) :: cxs_lnk(MAX_CXS_T,MAX_CXS_TERM,MAX_ST) = 0.0_wp
      real(kind=wp) :: cxs_g(MAX_CXS_TERM,MAX_ST) = 0.0_wp
      real(kind=wp) :: cxs_E(MAX_CXS_TERM,MAX_ST) = 0.0_wp
      integer       :: cxs_lev(2,MAX_CXS_TERM,MAX_ST) = 0
@@ -193,58 +216,50 @@ module species_mod
   !--- C II, O I); allocated only for those stages.
   type hcoll_atom_box
      type(nlevel_atom_type), allocatable :: a
+     type(metal_h_impact_table) :: cooling
   end type hcoll_atom_box
   type(hcoll_atom_box) :: hatom(MAX_EL, MAX_ST)
 
-  !--- Gamma_i(transition, leaf) per element [s^-1]; filled each iteration.
-  !--- egam, eheat and stage_frac hold the same values on every rank, so
-  !--- they live in node-shared windows (one copy per node, 2026-10-12;
-  !--- they were one copy per rank, 3.5 GB each at 2.1M leaves with the 77
-  !--- stages).  Each node's ranks fill disjoint leaves (h_rank + 1, step
-  !--- h_size) and species_shared_sync publishes them; the transport path
-  !--- scores metal_rate_path%raw below are accumulated privately by each
-  !--- rank. Their reduced values occupy distinct node-shared allocations.
-  type gamma_block
-     real(kind=wp), pointer, contiguous :: g(:,:) => null()
-     type(shared_owner) :: owner
-  end type gamma_block
-  type(gamma_block) :: egam(MAX_EL)
-  !--- photoheating per particle [erg/s] (transition, leaf); filled with
-  !--- the Gamma's, consumed by metal_heating (par%metal_heat).
-  type(gamma_block) :: eheat(MAX_EL)
-  !--- Metal photoionization/photoheating path estimators: unnormalized
-  !--- Sum(path_lum * coeff(E)) accumulated at each packet's exact energy,
-  !--- raw(1,:,:) for sigma/(h nu) and raw(2,:,:) for the heating coefficient
-  !--- sum_s sigma_s (1 - E_th,s/E) (species_cross_section).
-  !--- species_gamma_compute converts the shared reduced values into egam/eheat.
-  type metal_rate_path_block
-     real(kind=wp), allocatable :: raw(:,:,:)    ! (2,ntransition,nleaf), private scores
-     real(kind=wp), pointer, contiguous :: reduced(:,:,:) => null()
-     type(shared_owner) :: reduced_owner
-  end type metal_rate_path_block
-  type(metal_rate_path_block) :: metal_rate_path(MAX_EL)
-  type(gamma_block) :: stage_frac(MAX_EL)  ! (stage,leaf), refreshed per gas state
+  !--- Photoionization rate [s^-1] and photoheating rate [erg/s] of an ion,
+  !--- two rows for each transition: rows of ion_score_mod::leaf_rates
+  !--- (species_attach_rates), the same on every rank.  During a pass they are
+  !--- the path sums Sum(path_lum * coeff(E)) at each packet's exact energy,
+  !--- with sigma/(h nu) and with the heating coefficient
+  !--- sum_s sigma_s (1 - E_th,s/E) (species_cross_section).  Row
+  !--- ionization_row(it,ie) is the rate of transition it of element ie, the
+  !--- next one its heating.
+  real(kind=wp), pointer :: metal_rate(:,:) => null()
+  integer :: ionization_row(MAX_ST-1,MAX_EL) = 0
+  !--- stage fractions (stage, leaf) of the current gas state for the packet
+  !--- opacity, the metal emission and the output.  They are formed in real64
+  !--- and kept in real32 (relative rounding 6e-8); a fraction below 1e-38
+  !--- becomes 0.  The gas solve does not read them.
+  type stage_block
+     real(kind=sp), pointer, contiguous :: g(:,:) => null()
+  end type stage_block
+  type(stage_block) :: stage_frac(MAX_EL)
   integer :: flat_ntransition = 0
   integer :: flat_ie(MAX_METAL_TRANSITIONS) = 0
   integer :: flat_it(MAX_METAL_TRANSITIONS) = 0
   real(kind=wp) :: flat_eth(MAX_METAL_TRANSITIONS) = 0.0_wp
 
-  !--- rate cache for the n_e fixed point at one (leaf, T): all the
-  !--- transition coefficients are functions of T (and the leaf Gammas)
-  !--- only, so species_ne_prepare evaluates them ONCE and
-  !--- species_metal_sums reduces each fixed-point iteration to
-  !--- multiply-adds.  Without this, solve_ion_cell with par%metal_ne
-  !--- re-evaluated every Badnell/Voronov/CX fit up to 200 times per
-  !--- trial temperature (the 185-minute L6 PDR run).
+  !--- the coefficients of every metal transition that depend on T alone
+  !--- (cch_ci, cch_rec, cch_cxi, cch_cxr, cch_cxs), at the T they were last
+  !--- evaluated for (cch_T; metal_rate_coefficients), and the
+  !--- photoionization rates of the leaf of the n_e fixed point (cch_gam;
+  !--- species_ne_prepare).  The ionization balance, its n_e passes and the
+  !--- heating and cooling terms of one trial temperature use one evaluation.
   real(kind=wp) :: cch_gam(MAX_ST, MAX_EL), cch_ci(MAX_ST, MAX_EL)
   real(kind=wp) :: cch_rec(MAX_ST, MAX_EL), cch_cxi(MAX_ST, MAX_EL)
   real(kind=wp) :: cch_cxr(MAX_ST, MAX_EL)
   !--- form 9: the reverse rate of each product term at the cached T (its
   !--- population, which depends on n_e, is applied in species_metal_sums)
   real(kind=wp) :: cch_cxs(MAX_CXS_TERM, MAX_ST, MAX_EL), cch_T = 0.0_wp
-  !--- the leaf of the cache; species_fractions reuses the cached
-  !--- coefficients at the same (leaf, T) and photoionization rates
-  integer :: cch_il = 0
+  !--- the options they were evaluated with (metal_collisional_ionization,
+  !--- langevin_charge_exchange, ci_model = 'dere_hybrid')
+  logical :: cch_options(3) = .false.
+  !--- each thread solves its own leaf, with its own cache
+  !$omp threadprivate(cch_gam, cch_ci, cch_rec, cch_cxi, cch_cxr, cch_cxs, cch_T, cch_options)
 
   !--- form 9: term populations of the product ion on the (log T, log n_e)
   !--- grid, from its n-level atom at setup
@@ -322,15 +337,25 @@ contains
   end subroutine species_terminal_photoionization_check
 
   !=========================================================================
-  subroutine species_setup(nleaf)
+  ! Read the elements of the run and prepare their rates.  Of the stages in an
+  ! element's file only those the run needs are kept (last_stage_needed);
+  ! highest_line_stage(element) is the highest stage of a requested line.
+  !=========================================================================
+  subroutine species_setup(nleaf, highest_line_stage)
+    use gas_state_mod, only : gas_Te
     implicit none
     integer, intent(in) :: nleaf
+    interface
+       integer function highest_line_stage(element)
+         character(len=*), intent(in) :: element
+       end function highest_line_stage
+    end interface
     character(len=8)   :: names(11)
     integer, parameter :: atomic_numbers(MAX_EL) = [6,7,8,10,16,18,12,26,14,17,20]
     real(kind=wp)      :: abunds(11)
     character(len=PATH_LEN) :: fname
     logical :: exists
-    integer :: k, ie, i, j, ie_tmp, it_tmp
+    integer :: k, ie, i, j, ie_tmp, it_tmp, nfile
     real(kind=wp) :: eth_tmp
 
     names  = [character(len=8) :: 'c', 'n', 'o', 'ne', 's', 'ar', 'mg', &
@@ -339,7 +364,14 @@ contains
               par%abund_S, par%abund_Ar, par%abund_Mg, par%abund_Fe, &
               par%abund_Si, par%abund_Cl, par%abund_Ca]
 
+    highest_gas_temperature = par%te_fixed
+    if (par%solve_te) highest_gas_temperature = max(par%te_max, maxval(gas_Te))
     n_elements = 0
+    !--- no coefficients of the new elements yet (every thread's own)
+    !$omp parallel
+    cch_T = 0.0_wp
+    !$omp end parallel
+    stages_left_out = .false.
     do k = 1, size(names)
        if (abunds(k) <= 0.0_wp) cycle
        n_elements = n_elements + 1
@@ -349,15 +381,19 @@ contains
        if (trim(elems(ie)%name) /= trim(names(k)) .or. elems(ie)%Z /= atomic_numbers(k)) &
           call abort_run('element name or atomic number disagrees with registered species '//trim(names(k)))
        elems(ie)%abund = abunds(k)
-       call cx_state_setup(ie, trim(names(k)))
        !--- cooling fits for each stage where a file exists.
        do i = 1, elems(ie)%nstage
           fname=metal_excitation_data_file('cooling',trim(names(k)),i)
-          inquire(file=trim(fname), exist=exists)
-          if (exists) then
-             call cooling_load(trim(fname), elems(ie)%cool(i))
-             elems(ie)%has_cool(i) = .true.
-          else
+          inquire(file=trim(fname), exist=elems(ie)%has_cool(i))
+          if (elems(ie)%has_cool(i)) call cooling_load(trim(fname), elems(ie)%cool(i))
+       end do
+       nfile = elems(ie)%nstage
+       elems(ie)%nstage = last_stage_needed(elems(ie), highest_line_stage(trim(names(k))))
+       elems(ie)%has_cool(elems(ie)%nstage+1:) = .false.
+       call cx_state_setup(ie, trim(names(k)))
+       do i = 1, elems(ie)%nstage
+          exists = elems(ie)%has_cool(i)
+          if (.not. exists) then
              if (mpar%p_rank == 0) write(*,'(3a,i0,a)') &
                 ' SPEC: ', trim(names(k)), ' stage ', i, ' has no line-cooling coefficient file'
           end if
@@ -383,12 +419,20 @@ contains
             end if
           end block
        end do
-       call species_shared_create(ie, nleaf)
-       if (mpar%p_rank == 0) write(*,'(3a,es10.3,a,i2,a,i2,a)') &
+       call species_allocate(ie, nleaf)
+       if (mpar%p_rank == 0) write(*,'(3a,es10.3,3(a,i0),a)') &
           ' SPEC: ', trim(names(k)), ' loaded (abund=', elems(ie)%abund, &
-          ', ', elems(ie)%nstage, ' stages, ', &
+          ', stages 1 to ', elems(ie)%nstage, ' of ', nfile, ', ', &
           count(elems(ie)%has_cool(1:elems(ie)%nstage)), ' cooling fits)'
+       if (elems(ie)%nstage < nfile) stages_left_out = .true.
     end do
+    if (stages_left_out .and. mpar%p_rank == 0) then
+       write(*,'(a,f8.3,a,es10.3,a,f6.3,a)') ' SPEC: higher stages are left out: no photon up to ', &
+          par%eion_max, ' eV and no electron up to ', highest_gas_temperature, &
+          ' K fills them above ', STAGE_LIMIT, ' of the last stage kept'
+       if (trim(par%line_selection) == 'all') write(*,'(a)') &
+          ' SPEC: line_selection = ''all'' has no lines of the stages left out'
+    end if
     flat_ntransition = 0
     do ie = 1, n_elements
        do i = 1, elems(ie)%nstage-1
@@ -426,65 +470,170 @@ contains
        flat_it(j+1) = it_tmp
        flat_eth(j+1) = eth_tmp
     end do
+    do i = 1, flat_ntransition
+       ionization_row(flat_it(i), flat_ie(i)) = 2*i - 1
+    end do
+
+    ! Fixed-temperature runs never evaluate the thermal balance.
+    if (par%solve_te .and. par%neutral_hydrogen_excitation) then
+       block
+         use iso_fortran_env, only : int64
+         use mpi, only : MPI_WTIME
+         real(wp) :: start
+         integer(int64) :: bytes
+         character(len=8) :: ion
+         character(len=8*MAX_EL*MAX_ST) :: ions
+
+         start = MPI_WTIME()
+         bytes = 0_int64
+         ions = ''
+         do ie = 1, n_elements
+            do i = 1, elems(ie)%nstage
+               if (.not. elems(ie)%has_hcoll(i)) cycle
+               associate (atom => hatom(ie,i))
+                 call tabulate_metal_h_impact(atom%a, atom%cooling)
+                 bytes = bytes + size(atom%cooling%q, kind=int64)*(storage_size(0.0_wp)/8)
+               end associate
+               write(ion,'(1x,a,"_",i0)') trim(elems(ie)%name), i
+               ions = trim(ions)//ion
+            end do
+         end do
+         if (mpar%p_rank == 0 .and. bytes > 0) write(*,'(2a,f10.3,a,f10.3,a)') &
+              ' SPEC: metal cooling by H impact', trim(ions), real(bytes,wp)/1048576.0_wp, &
+              ' MiB in ', MPI_WTIME()-start, ' s'
+       end block
+    end if
   end subroutine species_setup
 
   !=========================================================================
-  !--- resize the Gamma blocks after octree re-refinement.
+  ! The last ionization stage of element el that the run needs: the first
+  ! stage that neither photons, protons nor electrons ionize further to an
+  ! extent that matters, and not below the stage of a requested line.
+  !   photons    its ionization potential is not below the upper end of the
+  !              band, par%eion_max (an inner-shell absorption of a lower
+  !              stage advances it by one stage only);
+  !   protons    it has no charge exchange with H+;
+  !   electrons  in balance without photons,
+  !                n(last+1)/n(last) = C / (RR + DR + n(H I) k_cx/n_e)
+  !                                 <= C / (RR + DR) < STAGE_LIMIT
+  !              at every temperature the run can reach, and this ratio times
+  !              that of the line cooling coefficients, the cooling of the
+  !              stage left out over that of the last stage, is also below
+  !              STAGE_LIMIT.  The coefficients are the fits for low density: in
+  !              gas above the critical densities of the last stage the ratio of
+  !              the cooling can be larger.  A next stage with a level atom but
+  !              no fit is kept, since its coefficient is not known here.
+  ! Each further stage is smaller again by a ratio of the same kind.  All
+  ! stages of the file are kept when no stage satisfies this, and at least two.
+  !=========================================================================
+  integer function last_stage_needed(el, line_stage) result(last)
+    type(element_type), intent(in) :: el
+    integer,            intent(in) :: line_stage
+    real(kind=wp), parameter :: DLOGT = 0.02_wp            ! dex
+    real(kind=wp) :: T, ratio, cooling_last, cooling_next
+    integer :: i, n
+    logical :: negligible, has_atom
+
+    n = 0
+    if (par%solve_te) n = ceiling(log10(highest_gas_temperature/par%te_min)/DLOGT)
+    do last = 2, el%nstage-1
+       if (last < line_stage) cycle
+       if (min(el%eth(last), metal_ionization_potential(el%Z, last)) < par%eion_max) cycle
+       if (el%cxi_form(last) > 0) cycle
+       inquire(file=trim(metal_excitation_data_file('nlevel', trim(el%name), last+1)), exist=has_atom)
+       if (has_atom .and. .not. el%has_cool(last+1)) cycle
+       negligible = .true.
+       do i = 0, n
+          T = highest_gas_temperature*10.0_wp**(-i*DLOGT)
+          ratio = metal_electron_impact_ionization(el, last, T)/alpha_rec(el, last, T)
+          cooling_last = 0.0_wp;  cooling_next = 0.0_wp
+          if (el%has_cool(last))   cooling_last = cooling_eval(el%cool(last), T)
+          if (el%has_cool(last+1)) cooling_next = cooling_eval(el%cool(last+1), T)
+          if (ratio >= STAGE_LIMIT .or. (cooling_next > 0.0_wp .and. &
+              ratio*cooling_next >= STAGE_LIMIT*cooling_last)) negligible = .false.
+       end do
+       if (negligible) return
+    end do
+    last = el%nstage
+  end function last_stage_needed
+
+  !=========================================================================
+  !--- resize the stage fractions after octree re-refinement.
   subroutine species_resize(nleaf)
     implicit none
     integer, intent(in) :: nleaf
     integer :: ie
-    call species_shared_sync()
     do ie = 1, n_elements
-       call free_shared(egam(ie)%owner, egam(ie)%g)
-       call free_shared(eheat(ie)%owner, eheat(ie)%g)
-       call free_shared(stage_frac(ie)%owner, stage_frac(ie)%g)
-       call species_shared_create(ie, nleaf)
+       call free_grid_array(stage_frac(ie)%g)
+       call species_allocate(ie, nleaf)
     end do
   end subroutine species_resize
 
-  !--- the node-shared windows of element ie (initialized by allocate_shared)
-  subroutine species_shared_create(ie, nleaf)
+  !--- the stage fractions of element ie (allocate_grid_array sets them to zero)
+  subroutine species_allocate(ie, nleaf)
     integer, intent(in) :: ie, nleaf
-    call allocate_shared(egam(ie)%owner, egam(ie)%g, [elems(ie)%nstage-1, nleaf])
-    call allocate_shared(eheat(ie)%owner, eheat(ie)%g, [elems(ie)%nstage-1, nleaf])
-    call allocate_shared(stage_frac(ie)%owner, stage_frac(ie)%g, [elems(ie)%nstage, nleaf])
-  end subroutine species_shared_create
-
-  !--- publish direct stores to the shared windows (collective on the node,
-  !--- the gas_state_sync pattern)
-  subroutine species_shared_sync()
-    type(shared_owner) :: owners(3*MAX_EL)
-    integer :: ie
-    do ie = 1, MAX_EL
-       owners(3*ie-2) = egam(ie)%owner
-       owners(3*ie-1) = eheat(ie)%owner
-       owners(3*ie) = stage_frac(ie)%owner
-    end do
-    call publish_shared(owners)
-  end subroutine species_shared_sync
+    call allocate_grid_array(stage_frac(ie)%g, [elems(ie)%nstage, nleaf])
+  end subroutine species_allocate
 
   !--- Metal photoionization rates of element ie on every leaf, g(transition,
   !--- leaf) [s^-1], as a previous run wrote them (previous_state_mod) or
   !--- carried onto a re-refined grid (amr_refine_mod); the
   !--- next stage-cache refresh builds the fractions the opacity uses from
-  !--- them.  Overwritten by the first transport pass.  Collective on the
-  !--- node; every rank passes the same g, the node's rank 0 stores it.
-  subroutine species_set_photoionization_rates(ie, g)
-    integer,       intent(in) :: ie
-    real(kind=wp), intent(in) :: g(:,:)
-    call publish_shared([egam(ie)%owner])
-    if (shared_host_rank() == 0) egam(ie)%g(:,:) = g
-    call publish_shared([egam(ie)%owner])
+  !--- them.  Overwritten by the first transport pass.  Every rank passes the
+  !--- same g.  With first_leaf: the leaves from it on, size(g,2) of them.
+  subroutine species_set_photoionization_rates(ie, g, first_leaf)
+    integer,           intent(in) :: ie
+    real(kind=wp),     intent(in) :: g(:,:)
+    integer, optional, intent(in) :: first_leaf
+    integer :: il, it, before
+    before = 0
+    if (present(first_leaf)) before = first_leaf - 1
+    !$omp parallel do schedule(static) private(il, it)
+    do il = 1, size(g, 2)
+       do it = 1, elems(ie)%nstage-1
+          metal_rate(ionization_row(it,ie),before+il) = g(it,il)
+       end do
+    end do
+    !$omp end parallel do
   end subroutine species_set_photoionization_rates
 
-  !--- the same rates as they stand (amr_refine_mod carries them onto a
-  !--- re-refined grid)
-  subroutine species_photoionization_rates(ie, g)
-    integer,       intent(in)  :: ie
-    real(kind=wp), intent(out) :: g(:,:)
-    g = egam(ie)%g(:,:)
+  !--- the same rates of one leaf; g may hold fewer or more transitions than
+  !--- the element has here (a file of a previous run)
+  subroutine species_set_leaf_photoionization_rates(ie, il, g)
+    integer,       intent(in) :: ie, il
+    real(kind=wp), intent(in) :: g(:)
+    integer :: it
+    do it = 1, min(size(g), elems(ie)%nstage-1)
+       metal_rate(ionization_row(it,ie),il) = g(it)
+    end do
+  end subroutine species_set_leaf_photoionization_rates
+
+  !--- the same rates as they stand, of the leaves from first_leaf (default 1)
+  !--- on (amr_refine_mod carries them onto a re-refined grid)
+  subroutine species_photoionization_rates(ie, g, first_leaf)
+    integer,           intent(in)  :: ie
+    real(kind=wp),     intent(out) :: g(:,:)
+    integer, optional, intent(in)  :: first_leaf
+    integer :: first
+    first = 1
+    if (present(first_leaf)) first = first_leaf
+    call copy_metal_rate(ie, 0, first, g)
   end subroutine species_photoionization_rates
+
+  !--- the photoionization (offset 0) or photoheating (offset 1) rates of
+  !--- element ie, g(transition, leaf), of the leaves from first_leaf on
+  subroutine copy_metal_rate(ie, offset, first_leaf, g)
+    integer,       intent(in)  :: ie, offset, first_leaf
+    real(kind=wp), intent(out) :: g(:,:)
+    integer :: il, it
+    !$omp parallel do schedule(static) private(il, it)
+    do il = 1, size(g, 2)
+       do it = 1, elems(ie)%nstage-1
+          g(it,il) = metal_rate(ionization_row(it,ie)+offset,first_leaf+il-1)
+       end do
+    end do
+    !$omp end parallel do
+  end subroutine copy_metal_rate
 
   !--- Stage fractions read by the packet opacity.  A vacuum leaf (n_H = 0)
   !--- carries the same convention as the written state (all in the first
@@ -508,9 +657,9 @@ contains
     implicit none
     real(kind=wp) :: frac(MAX_ST), nHI, nHII
     integer :: ie, il
-    call species_shared_sync()
     do ie = 1, n_elements
-       do il = shared_host_rank() + 1, size(stage_frac(ie)%g,2), shared_host_size()
+       !$omp parallel do schedule(dynamic, 64) private(il, nHI, nHII, frac)
+       do il = 1, size(stage_frac(ie)%g,2)
           if (gas_nH(il) > 0.0_wp) then
              nHI = gas_nH(il)*gas_xHI(il)
              nHII = gas_nH(il)*gas_xHII(il)
@@ -519,10 +668,11 @@ contains
           else
              frac = 0.0_wp;  frac(1) = 1.0_wp
           end if
-          stage_frac(ie)%g(:,il) = frac(1:elems(ie)%nstage)
+          where (frac < tiny(1.0_sp)) frac = 0.0_wp
+          stage_frac(ie)%g(:,il) = real(frac(1:elems(ie)%nstage), sp)
        end do
+       !$omp end parallel do
     end do
-    call species_shared_sync()
   end subroutine species_stage_cache_refresh
 
   !--- MOCASSIN's metal start (grid_mod.f90 setMotherGrid: the neutral stage of
@@ -541,18 +691,18 @@ contains
     implicit none
     integer :: ie, il
     if (n_elements == 0) return
-    call species_shared_sync()
     do ie = 1, n_elements
-       do il = shared_host_rank() + 1, size(stage_frac(ie)%g,2), shared_host_size()
-          stage_frac(ie)%g(:,il) = 0.0_wp
+       !$omp parallel do schedule(static) private(il)
+       do il = 1, size(stage_frac(ie)%g,2)
+          stage_frac(ie)%g(:,il) = 0.0_sp
           if (gas_nH(il) > 0.0_wp) then
-             stage_frac(ie)%g(1,il) = gas_xHI(il)
+             stage_frac(ie)%g(1,il) = real(gas_xHI(il), sp)
           else
-             stage_frac(ie)%g(1,il) = 1.0_wp
+             stage_frac(ie)%g(1,il) = 1.0_sp
           end if
        end do
+       !$omp end parallel do
     end do
-    call species_shared_sync()
     if (mpar%p_rank == 0) then
        if (all(gas_xHI(1:gas_nleaf) == par%xHI_init)) then
           write(*,'(a,es13.6,a)') ' METALS: stage I fraction initialized to ', &
@@ -614,64 +764,38 @@ contains
   end function species_cached_opacity
 
   !=========================================================================
-  ! Metal photoionization/photoheating path estimators.  These routines
-  ! intentionally live in species_mod so they can use the private registry and
-  ! fill egam/eheat without exposing implementation storage.
+  ! Metal photoionization and photoheating: rows of ion_score_mod's record of
+  ! each leaf.  These routines live in species_mod because they use the
+  ! private registry of the transitions.
   !=========================================================================
-  subroutine species_rate_path_setup(nleaf)
-    implicit none
-    integer, intent(in) :: nleaf
-    integer :: ie, nt
+  !--- number of rows the metals take
+  integer function species_rate_rows() result(n)
+    n = 2*flat_ntransition
+  end function species_rate_rows
 
-    do ie = 1, n_elements
-       if (allocated(metal_rate_path(ie)%raw)) deallocate(metal_rate_path(ie)%raw)
-       if (shared_is_live(metal_rate_path(ie)%reduced_owner)) &
-          call free_shared(metal_rate_path(ie)%reduced_owner, metal_rate_path(ie)%reduced)
-       nt = elems(ie)%nstage - 1
-       allocate(metal_rate_path(ie)%raw(2,nt,nleaf))
-       call allocate_shared(metal_rate_path(ie)%reduced_owner, metal_rate_path(ie)%reduced, [2,nt,nleaf])
-       metal_rate_path(ie)%raw = 0.0_wp
-    end do
-  end subroutine species_rate_path_setup
+  !--- the metal rows start at first_row of leaf_rates (row, leaf)
+  subroutine species_attach_rates(leaf_rates, first_row)
+    real(kind=wp), pointer, contiguous, intent(in) :: leaf_rates(:,:)
+    integer, intent(in) :: first_row
+    metal_rate => leaf_rates(first_row:first_row+2*flat_ntransition-1,:)
+  end subroutine species_attach_rates
 
-  subroutine species_rate_path_reset()
-    integer :: ie
-    do ie = 1, n_elements
-       if (.not. associated(metal_rate_path(ie)%reduced)) cycle
-       if (.not. allocated(metal_rate_path(ie)%raw)) &
-          allocate(metal_rate_path(ie)%raw, mold=metal_rate_path(ie)%reduced)
-       metal_rate_path(ie)%raw = 0.0_wp
-    end do
-  end subroutine species_rate_path_reset
-
-
-  subroutine species_rate_path_score(energy, sigma, heat, ntransition, il, path_lum)
+  !--- the contributions of one path to those rows: for transition k, row
+  !--- 2k-1 the photoionizations and row 2k the photoheating
+  subroutine species_rate_path_terms(energy, sigma, heat, ntransition, path_lum, add)
     real(kind=wp), intent(in) :: energy
     real(kind=wp), intent(in) :: sigma(MAX_METAL_TRANSITIONS)
     real(kind=wp), intent(in) :: heat(MAX_METAL_TRANSITIONS)
-    integer,       intent(in) :: ntransition, il
+    integer,       intent(in) :: ntransition
     real(kind=wp), intent(in) :: path_lum
-    integer :: k, ie, it
+    real(kind=wp), intent(out) :: add(2*flat_ntransition)
+    integer :: k
+    add(2*ntransition+1:) = 0.0_wp
     do k = 1, ntransition
-       ie = flat_ie(k)
-       it = flat_it(k)
-       metal_rate_path(ie)%raw(1,it,il) = metal_rate_path(ie)%raw(1,it,il) &
-          + path_lum*sigma(k)/(energy*ev2erg)
-       metal_rate_path(ie)%raw(2,it,il) = metal_rate_path(ie)%raw(2,it,il) &
-          + path_lum*heat(k)
+       add(2*k-1) = path_lum*sigma(k)/(energy*ev2erg)
+       add(2*k)   = path_lum*heat(k)
     end do
-  end subroutine species_rate_path_score
-
-  subroutine species_rate_path_reduce()
-    use memory_mod, only : sum_into_shared
-    implicit none
-    integer :: ie
-    do ie = 1, n_elements
-       call sum_into_shared(metal_rate_path(ie)%raw, metal_rate_path(ie)%reduced_owner)
-       deallocate(metal_rate_path(ie)%raw)
-    end do
-  end subroutine species_rate_path_reduce
-
+  end subroutine species_rate_path_terms
 
   !=========================================================================
   subroutine read_element(fname, el)
@@ -684,6 +808,9 @@ contains
     character(len=8)   :: label
     integer :: unit, ios, it, n, k, ncxs_seen, next_transition, record_column
     logical :: declared, required(7,MAX_ST)
+    logical :: cxs_grid(MAX_ST)          ! CXSTATET row read
+    integer :: cxs_rows(MAX_ST)          ! CXSTATEK rows read
+    real(kind=wp) :: tab_T(MAX_CXR_TAB), tab_k(MAX_CXR_TAB)
 
     open(newunit=unit, file=fname, status='old', iostat=ios)
     if (ios /= 0) then
@@ -693,6 +820,9 @@ contains
     next_transition = 1
     declared = .false.
     required = .false.
+    cxs_rows = 0
+    cxs_grid = .false.
+    ncxs_seen = 0
     do
        read(unit,'(a)',iostat=ios) line
        if (ios /= 0) exit
@@ -806,34 +936,67 @@ contains
              call abort_run('CXRTAB size out of range in '//trim(fname))
           el%ncxr_tab(it) = n
           backspace(unit)
-          read(unit,*) key, n, el%cxr_tab_T(1:n,it), el%cxr_tab_k(1:n,it)
-          if (.not. all(ieee_is_finite(el%cxr_tab_T(1:n,it))) .or. &
-              .not. all(ieee_is_finite(el%cxr_tab_k(1:n,it)))) &
+          !--- a row ended early by '/' leaves zeros, which are refused
+          tab_T = 0.0_wp;  tab_k = 0.0_wp
+          read(unit,*) key, n, tab_T(1:n), tab_k(1:n)
+          if (.not. all(ieee_is_finite(tab_T(1:n))) .or. &
+              .not. all(ieee_is_finite(tab_k(1:n)))) &
                call abort_run('nonfinite CXRTAB values in '//trim(fname))
-          if (any(el%cxr_tab_T(1:n,it) <= 0.0_wp) .or. &
-              any(el%cxr_tab_k(1:n,it) <= 0.0_wp)) &
+          if (any(tab_T(1:n) <= 0.0_wp) .or. any(tab_k(1:n) <= 0.0_wp)) &
                call abort_run('nonpositive CXRTAB values in '//trim(fname))
-          if (any(el%cxr_tab_T(2:n,it) <= el%cxr_tab_T(1:n-1,it))) &
+          if (any(tab_T(2:n) <= tab_T(1:n-1))) &
                call abort_run('nonincreasing CXRTAB temperature in '//trim(fname))
+          el%cxr_tab_lnT(1:n,it) = log(tab_T(1:n))
+          el%cxr_tab_lnk(1:n,it) = log(tab_k(1:n))
        case ('CXSTATE')
+          if (el%ncxs_term(it) > 0) call abort_run('duplicate CXSTATE in '//trim(fname))
           read(line,*) key, el%ncxs_term(it), el%ncxs_T(it), &
                        el%cxs_greact(it), el%cxs_dip(it)
           if (el%ncxs_term(it) < 1 .or. el%ncxs_term(it) > MAX_CXS_TERM .or. &
               el%ncxs_T(it) < 2 .or. el%ncxs_T(it) > MAX_CXS_T) &
              call abort_run('CXSTATE size out of range in '//trim(fname))
+          if (.not. ieee_is_finite(el%cxs_greact(it)) .or. &
+              .not. ieee_is_finite(el%cxs_dip(it)) .or. el%cxs_greact(it) <= 0.0_wp) &
+             call abort_run('invalid CXSTATE weight or energy in '//trim(fname))
           ncxs_seen = 0
        case ('CXSTATET')
+          n = el%ncxs_T(it)
+          if (n < 2 .or. cxs_grid(it)) &
+             call abort_run('CXSTATET without its CXSTATE or repeated in '//trim(fname))
           backspace(unit)
-          read(unit,*) key, el%cxs_T(1:el%ncxs_T(it),it)
+          tab_T = 0.0_wp
+          read(unit,*) key, tab_T(1:n)
+          if (.not. all(ieee_is_finite(tab_T(1:n))) .or. any(tab_T(1:n) <= 0.0_wp)) &
+             call abort_run('nonpositive or nonfinite CXSTATET temperature in '//trim(fname))
+          if (any(tab_T(2:n) <= tab_T(1:n-1))) &
+             call abort_run('nonincreasing CXSTATET temperature in '//trim(fname))
+          cxs_grid(it) = .true.
+          el%cxs_lnT(1:n,it) = log(tab_T(1:n))
        case ('CXSTATEK')
           ncxs_seen = ncxs_seen + 1
           if (ncxs_seen > el%ncxs_term(it)) &
              call abort_run('more CXSTATEK rows than CXSTATE terms in '// &
                               trim(fname))
           backspace(unit)
+          tab_k = 0.0_wp
           read(unit,*) key, label, el%cxs_lev(1:2,ncxs_seen,it), &
                        el%cxs_g(ncxs_seen,it), el%cxs_E(ncxs_seen,it), &
-                       el%cxs_k(1:el%ncxs_T(it),ncxs_seen,it)
+                       tab_k(1:el%ncxs_T(it))
+          if (.not. all(ieee_is_finite(tab_k(1:el%ncxs_T(it)))) .or. &
+              any(tab_k(1:el%ncxs_T(it)) <= 0.0_wp)) &
+             call abort_run('nonpositive or nonfinite CXSTATEK rate in '//trim(fname))
+          if (.not. ieee_is_finite(el%cxs_g(ncxs_seen,it)) .or. &
+              .not. ieee_is_finite(el%cxs_E(ncxs_seen,it)) .or. &
+              el%cxs_g(ncxs_seen,it) <= 0.0_wp) &
+             call abort_run('invalid CXSTATEK weight or energy in '//trim(fname))
+          !--- the terms are rows of distinct levels, in increasing order
+          n = 0
+          if (ncxs_seen > 1) n = el%cxs_lev(2,ncxs_seen-1,it)
+          if (el%cxs_lev(1,ncxs_seen,it) <= n .or. &
+              el%cxs_lev(2,ncxs_seen,it) < el%cxs_lev(1,ncxs_seen,it)) &
+             call abort_run('CXSTATEK terms overlap or are out of order in '//trim(fname))
+          el%cxs_lnk(1:el%ncxs_T(it),ncxs_seen,it) = log(tab_k(1:el%ncxs_T(it)))
+          cxs_rows(it) = ncxs_seen
        case ('CXHEAT')
           read(line,*) key, el%cxheat(1:3,it)
           el%has_cxheat(it) = .true.
@@ -899,7 +1062,7 @@ contains
           call abort_run(trim(fname)//': CXR form 8 without a CXRTAB row')
        if ((el%cxi_form(it) == 9 .or. el%cxr_form(it) == 9) .and. &
            (el%cxi_form(it) /= el%cxr_form(it) .or. el%ncxs_term(it) < 1 .or. &
-            any(el%cxs_k(1:el%ncxs_T(it),1:el%ncxs_term(it),it) <= 0.0_wp))) &
+            cxs_rows(it) /= el%ncxs_term(it) .or. .not. cxs_grid(it))) &
           call abort_run(trim(fname)//': CX form 9 needs both directions '// &
                            'and complete CXSTATE rows')
        !--- charge-exchange heating needs the energy of every carried
@@ -968,7 +1131,7 @@ contains
     real(kind=wp), intent(in) :: T
     real(kind=wp), intent(in), optional :: ne
     real(kind=wp) :: lt, w, kr(MAX_CXS_TERM), f(MAX_CXS_TERM)
-    integer :: n, j
+    integer :: n, j, jhi, jmid
     k = 0.0_wp
     if (it >= 5 .and. .not. par%langevin_charge_exchange) return
     if (elems(ie)%cxr_form(it) == 9) then
@@ -992,14 +1155,20 @@ contains
        return
     end if
     n = elems(ie)%ncxr_tab(it)
-    associate (tt => elems(ie)%cxr_tab_T(1:n,it), kk => elems(ie)%cxr_tab_k(1:n,it))
-      lt = log(min(max(T, tt(1)), tt(n)))
-      j = 1
-      do while (j < n-1 .and. lt > log(tt(j+1)))
-         j = j + 1
+    associate (lnT => elems(ie)%cxr_tab_lnT(1:n,it), lnk => elems(ie)%cxr_tab_lnk(1:n,it))
+      lt = min(max(log(T), lnT(1)), lnT(n))
+      !--- the interval j: ln T_j < lt <= ln T_(j+1), the first one at T_1
+      j = 1;  jhi = n
+      do while (jhi - j > 1)
+         jmid = (j + jhi)/2
+         if (lt > lnT(jmid)) then
+            j = jmid
+         else
+            jhi = jmid
+         end if
       end do
-      w = (lt - log(tt(j)))/(log(tt(j+1)) - log(tt(j)))
-      k = exp(log(kk(j)) + w*(log(kk(j+1)) - log(kk(j))))
+      w = (lt - lnT(j))/(lnT(j+1) - lnT(j))
+      k = exp(lnk(j) + w*(lnk(j+1) - lnk(j)))
     end associate
   end function cxr_rate
 
@@ -1024,18 +1193,19 @@ contains
     real(kind=wp) :: lt, w
     integer :: n, j, i
     kf = 0.0_wp
+    if (it >= 5 .and. .not. par%langevin_charge_exchange) return
     n = elems(ie)%ncxs_T(it)
-    associate (tt => elems(ie)%cxs_T(1:n,it))
-      lt = log(min(max(T, tt(1)), tt(n)))
+    associate (lnT => elems(ie)%cxs_lnT(1:n,it))
+      lt = min(max(log(T), lnT(1)), lnT(n))
       i = 1
-      do while (i < n-1 .and. lt > log(tt(i+1)))
+      do while (i < n-1 .and. lt > lnT(i+1))
          i = i + 1
       end do
-      w = (lt - log(tt(i)))/(log(tt(i+1)) - log(tt(i)))
+      w = (lt - lnT(i))/(lnT(i+1) - lnT(i))
     end associate
     do j = 1, elems(ie)%ncxs_term(it)
-       kf(j) = exp(log(elems(ie)%cxs_k(i,j,it)) &
-                   + w*(log(elems(ie)%cxs_k(i+1,j,it)) - log(elems(ie)%cxs_k(i,j,it))))
+       kf(j) = exp(elems(ie)%cxs_lnk(i,j,it) &
+                   + w*(elems(ie)%cxs_lnk(i+1,j,it) - elems(ie)%cxs_lnk(i,j,it)))
     end do
   end subroutine cxs_forward_terms
 
@@ -1190,36 +1360,12 @@ contains
   end function cx_rate
 
   !=========================================================================
-  ! Metal photoionization rate and photoheating integrals per leaf, from the
-  ! reduced transport-path estimators (all elements, all stages); call after
-  ! ion_score_reduce each iteration.
-  !=========================================================================
-  subroutine species_gamma_compute()
-    use octree_mod, only : amr_grid
-    use cellinfo_mod, only : leaf_volume
-    implicit none
-    integer :: ie, it, il, nleaf
-    real(kind=wp) :: vol, fac
-
-    call species_shared_sync()
-    nleaf = amr_grid%nleaf
-    do ie = 1, n_elements
-       if (.not. associated(metal_rate_path(ie)%reduced)) &
-          call abort_run('reduced metal path estimators are not allocated')
-       do il = shared_host_rank() + 1, nleaf, shared_host_size()
-          vol = leaf_volume(il)
-          fac = 1.0_wp/(vol*par%distance2cm**2)
-          do it = 1, elems(ie)%nstage-1
-             egam(ie)%g(it,il) = metal_rate_path(ie)%reduced(1,it,il)*fac
-             eheat(ie)%g(it,il) = metal_rate_path(ie)%reduced(2,it,il)*fac
-          end do
-       end do
-    end do
-    call species_shared_sync()
-  end subroutine species_gamma_compute
-
-  !=========================================================================
-  ! Fill the (leaf, T) rate cache for the n_e fixed point.
+  ! The metal rates of leaf il at T for the n_e fixed point: its
+  ! photoionization rates and the coefficients at T.  The coefficients are
+  ! those of the last temperature asked for: a call of species_fractions,
+  ! metal_charge_exchange_heating or metal_ionization_cooling at another T
+  ! replaces them, and this routine is then called again before the fixed
+  ! point is continued.
   !=========================================================================
   subroutine species_ne_prepare(il, T)
     implicit none
@@ -1228,27 +1374,77 @@ contains
     integer :: ie, it
     do ie = 1, n_elements
        do it = 1, elems(ie)%nstage-1
-          cch_gam(it,ie) = egam(ie)%g(it,il)
-          cch_ci(it,ie) = metal_electron_impact_ionization(elems(ie), it, T)
-          cch_rec(it,ie) = alpha_rec(elems(ie), it, T)
-          cch_cxi(it,ie) = 0.0_wp
-          cch_cxr(it,ie) = 0.0_wp
-          if (elems(ie)%cxi_form(it) > 0) cch_cxi(it,ie) = &
-             cxi_rate(ie, it, T)
-          if (elems(ie)%cxr_form(it) > 0 .and. elems(ie)%cxr_form(it) /= 9) &
-             cch_cxr(it,ie) = cxr_rate(ie, it, T)
-          if (elems(ie)%cxr_form(it) == 9) &
-             call cxs_reverse_terms(ie, it, T, cch_cxs(:,it,ie))
+          cch_gam(it,ie) = metal_rate(ionization_row(it,ie),il)
        end do
     end do
-    cch_T = T
-    cch_il = il
+    call metal_rate_coefficients(T)
   end subroutine species_ne_prepare
 
   !=========================================================================
+  ! The coefficients of every metal transition that depend on T alone:
+  ! electron-impact ionization, recombination and both directions of charge
+  ! exchange (a form-9 reverse by product term, its populations at n_e being
+  ! applied where n_e is known).  Nothing is done when they are those of T
+  ! and of the options already; species_setup discards them (cch_T = 0).
+  !=========================================================================
+  subroutine metal_rate_coefficients(T)
+    implicit none
+    real(kind=wp), intent(in) :: T
+    logical :: options(3)
+    integer :: ie, it
+    options = [par%metal_collisional_ionization, par%langevin_charge_exchange, &
+               trim(par%ci_model) == 'dere_hybrid']
+    if (T == cch_T .and. all(options .eqv. cch_options)) return
+    do ie = 1, n_elements
+       do it = 1, elems(ie)%nstage-1
+          cch_ci(it,ie)  = metal_electron_impact_ionization(elems(ie), it, T)
+          cch_rec(it,ie) = alpha_rec(elems(ie), it, T)
+          cch_cxi(it,ie) = 0.0_wp
+          cch_cxr(it,ie) = 0.0_wp
+          if (elems(ie)%cxi_form(it) > 0) cch_cxi(it,ie) = cxi_rate(ie, it, T)
+          if (elems(ie)%cxr_form(it) == 9) then
+             call cxs_reverse_terms(ie, it, T, cch_cxs(:,it,ie))
+          else if (elems(ie)%cxr_form(it) > 0) then
+             cch_cxr(it,ie) = cxr_rate(ie, it, T)
+          end if
+       end do
+    end do
+    cch_T = T
+    cch_options = options
+  end subroutine metal_rate_coefficients
+
+  !=========================================================================
+  ! The part of the cascade's rates that hydrogen's balance finds unchanged
+  ! at every trial of n_HII/n_HI at this n_e: photoionization plus electron
+  ! impact, recombination, and the reverse charge-exchange coefficients,
+  ! those of a form-9 transition through its product-term populations at n_e.
+  !=========================================================================
+  subroutine metal_rates_at_electron_density(ne, rates)
+    implicit none
+    real(kind=wp),          intent(in)  :: ne
+    type(metal_rates_type), intent(out) :: rates
+    real(kind=wp) :: fpop(MAX_CXS_TERM)
+    integer :: ie, it, nt
+    rates%ne = ne
+    do ie = 1, n_elements
+       do it = 1, elems(ie)%nstage-1
+          rates%ionization(it,ie)    = cch_gam(it,ie) + ne*cch_ci(it,ie)
+          rates%recombination(it,ie) = ne*cch_rec(it,ie)
+          rates%k_cxr(it,ie)         = cch_cxr(it,ie)
+          if (elems(ie)%cxr_form(it) == 9) then
+             nt = elems(ie)%ncxs_term(it)
+             call cxs_populations(ie, it, cch_T, ne, fpop)
+             rates%k_cxr(it,ie) = sum(fpop(1:nt)*cch_cxs(1:nt,it,ie))
+          end if
+       end do
+    end do
+  end subroutine metal_rates_at_electron_density
+
+  !=========================================================================
   ! The three sums over the metal cascade that hydrogen's balance and the
-  ! n_e closure need, from the same normalized adjacent-stage equilibrium
-  ! calculation as species_fractions:
+  ! n_e closure need, at the n_e of rates (metal_rates_at_electron_density),
+  ! from the same normalized adjacent-stage equilibrium calculation as
+  ! species_fractions:
   !
   !   nem      = sum_el n_H A_el sum_i (i-1) f_i          [cm^-3]
   !              electrons released by the cascade (par%metal_ne);
@@ -1271,41 +1467,48 @@ contains
   ! cx_out_stage(it,ie) = k_CXR(it,ie) n(X_el^(it+1)) [s^-1]: which reaction
   ! moves the charge, and the form the conservation gate compares against the
   ! cascade's own side (tests/charge_exchange).
+  !
+  ! r_net_in / r_net_out optionally return the two sums without the exchanges
+  ! that the reverse reaction undoes [s^-1].  For the transition it with the
+  ! other rates I (photons and electrons) and R (electrons), the metal's own
+  ! balance
+  !     n(X^it) (I + n_HII k_CXI) = n(X^(it+1)) (R + n_HI k_CXR)
+  ! turns the net exchange n_HII k_CXI n(X^it) - n_HI k_CXR n(X^(it+1)) into
+  !     n_HII k_CXI n(X^it) R/(R + n_HI k_CXR)
+  !   - n_HI k_CXR n(X^(it+1)) I/(I + n_HII k_CXI) ,
+  ! each exchange times the share of the rate back between the two stages
+  ! that is not the reverse exchange.  The difference is the same, but it is
+  ! no longer one of two almost equal numbers where the exchange is far faster
+  ! than I and R (O0 + H+ in neutral gas), nor does the form suffer where I
+  ! and R are far faster than the exchange (C0 in the FUV).
   !=========================================================================
-  subroutine species_metal_sums(nH, ne, nHI, nHII, nem, r_cx_in, r_cx_out, &
-                                cx_in_stage, cx_out_stage)
+  subroutine species_metal_sums(nH, nHI, nHII, rates, nem, r_cx_in, r_cx_out, &
+                                cx_in_stage, cx_out_stage, r_net_in, r_net_out)
     implicit none
-    real(kind=wp), intent(in)  :: nH, ne, nHI, nHII
+    real(kind=wp), intent(in)  :: nH, nHI, nHII
+    type(metal_rates_type), intent(in) :: rates
     real(kind=wp), intent(out) :: nem, r_cx_in, r_cx_out
     real(kind=wp), intent(out), optional :: cx_in_stage(MAX_ST, MAX_EL)
     real(kind=wp), intent(out), optional :: cx_out_stage(MAX_ST, MAX_EL)
+    real(kind=wp), intent(out), optional :: r_net_in, r_net_out
     real(kind=wp) :: ionization(MAX_ST-1), recombination(MAX_ST-1)
-    real(kind=wp) :: frac(MAX_ST), fr, nX, kcr(MAX_ST)
-    real(kind=wp) :: fpop(MAX_CXS_TERM)
-    integer :: ie, it, i, ns, nt, status
+    real(kind=wp) :: net_in, net_out
+    real(kind=wp) :: frac(MAX_ST), fr, nX
+    integer :: ie, it, i, ns, status
     nem = 0.0_wp
     r_cx_in  = 0.0_wp
     r_cx_out = 0.0_wp
+    net_in   = 0.0_wp
+    net_out  = 0.0_wp
     if (present(cx_in_stage)) cx_in_stage = 0.0_wp
     if (present(cx_out_stage)) cx_out_stage = 0.0_wp
     do ie = 1, n_elements
        ns = elems(ie)%nstage
-       !--- reverse charge-exchange rates; a form-9 transition's depends on
-       !--- n_e through the product-term populations, applied here
-       kcr(1:ns-1) = cch_cxr(1:ns-1,ie)
        do it = 1, ns-1
-          if (elems(ie)%cxr_form(it) == 9) then
-             nt = elems(ie)%ncxs_term(it)
-             call cxs_populations(ie, it, cch_T, ne, fpop)
-             kcr(it) = sum(fpop(1:nt)*cch_cxs(1:nt,it,ie))
-          end if
+          ionization(it)    = rates%ionization(it,ie) + nHII*cch_cxi(it,ie)
+          recombination(it) = rates%recombination(it,ie) + nHI*rates%k_cxr(it,ie)
        end do
-       do it = 1, ns-1
-          ionization(it) = cch_gam(it,ie) + ne*cch_ci(it,ie) &
-                           + nHII*cch_cxi(it,ie)
-          recombination(it) = ne*cch_rec(it,ie) + nHI*kcr(it)
-       end do
-       if (ne == 0.0_wp .and. nHII == 0.0_wp .and. &
+       if (rates%ne == 0.0_wp .and. nHII == 0.0_wp .and. &
            all(cch_gam(1:ns-1,ie) == 0.0_wp)) then
           ! The same electron-free neutral limit as species_fractions.
           frac = 0.0_wp; frac(1) = 1.0_wp
@@ -1326,12 +1529,24 @@ contains
           nem = nem + elems(ie)%abund*nH*fr*real(i-1, wp)
           !--- stage i is the recombining partner of transition i-1 and the
           !--- ionized partner of transition i.
-          r_cx_out = r_cx_out + kcr(i-1)*nX*fr
+          r_cx_out = r_cx_out + rates%k_cxr(i-1,ie)*nX*fr
           if (i < ns) r_cx_in = r_cx_in + cch_cxi(i,ie)*nX*fr
-          if (present(cx_out_stage)) cx_out_stage(i-1,ie) = kcr(i-1)*nX*fr
+          if (present(cx_out_stage)) cx_out_stage(i-1,ie) = rates%k_cxr(i-1,ie)*nX*fr
           if (present(cx_in_stage) .and. i < ns) cx_in_stage(i,ie) = cch_cxi(i,ie)*nX*fr
        end do
+       if (present(r_net_in) .or. present(r_net_out)) then
+          do it = 1, ns-1
+             !--- a total rate of zero holds a zero electron rate: the share is
+             !--- then 0, and the lower bound keeps the division finite
+             net_in  = net_in  + cch_cxi(it,ie)*nX*frac(it) &
+                                 *(rates%recombination(it,ie)/max(recombination(it), tinest))
+             net_out = net_out + rates%k_cxr(it,ie)*nX*frac(it+1) &
+                                 *(rates%ionization(it,ie)/max(ionization(it), tinest))
+          end do
+       end if
     end do
+    if (present(r_net_in))  r_net_in  = net_in
+    if (present(r_net_out)) r_net_out = net_out
   end subroutine species_metal_sums
 
   !=========================================================================
@@ -1411,7 +1626,9 @@ contains
     implicit none
     real(kind=wp), intent(in) :: nH, ne, nHI, nHII
     real(kind=wp) :: r_cx_in, r_cx_out
-    call species_metal_sums(nH, ne, nHI, nHII, nem, r_cx_in, r_cx_out)
+    type(metal_rates_type) :: rates
+    call metal_rates_at_electron_density(ne, rates)
+    call species_metal_sums(nH, nHI, nHII, rates, nem, r_cx_in, r_cx_out)
   end function species_ne_cached
 
   !=========================================================================
@@ -1443,7 +1660,7 @@ contains
   ! the (T, n_e) table; this adds, for every stage whose n-level atom has
   ! hydrogen rates (data/atomic/hcoll_<el>_<stage>.txt), n_ion times the
   ! increment of the radiated power when n_HI q^H joins n_e q^e in one
-  ! statistical equilibrium (nlevel_mod::nlevel_hcoll_cooling).  Both
+  ! statistical equilibrium (metal_h_impact_mod).  Both
   ! colliders therefore saturate the populations together, all ground-term
   ! transitions are included, and the level energies, A-values and
   ! populations are those of the atom that writes the line list.
@@ -1451,27 +1668,27 @@ contains
   ! al. (2005) for C II (make_hcoll_fine_structure.py).  Called from the
   ! par%use_metals cooling path whatever heats the gas.
   !=========================================================================
-  real(kind=wp) function metal_cooling_H(il, T, nH, ne, nHI, nHII) result(cool)
+  real(kind=wp) function metal_cooling_H(il, T, nH, ne, nHI, frac) result(cool)
     use gas_state_mod, only : gas_Te
     implicit none
     integer,       intent(in) :: il
-    real(kind=wp), intent(in) :: T, nH, ne, nHI, nHII
-    real(kind=wp) :: frac(MAX_ST), nion
+    real(kind=wp), intent(in) :: T, nH, ne, nHI
+    real(kind=wp), intent(in) :: frac(MAX_ST,MAX_EL)   ! species_stage_fractions
+    real(kind=wp) :: nion
     integer :: ie, i
     cool = 0.0_wp
     if (.not. par%neutral_hydrogen_excitation) return
     if (nHI <= 0.0_wp) return
     do ie = 1, n_elements
        if (.not. any(elems(ie)%has_hcoll(1:elems(ie)%nstage))) cycle
-       call species_fractions(ie, il, T, ne, nHI, nHII, frac)
        do i = 1, elems(ie)%nstage
           if (.not. elems(ie)%has_hcoll(i)) cycle
-          nion = elems(ie)%abund*nH*frac(i)
+          nion = elems(ie)%abund*nH*frac(i,ie)
           if (nion <= 0.0_wp) cycle
-          !--- level set fixed for the leaf's whole root find: twice the leaf
-          !--- temperature at the start of the gas update
-          cool = cool + nion*nlevel_hcoll_cooling(hatom(ie,i)%a, T, ne, nHI, &
-                                                  2.0_wp*gas_Te(il))
+          ! Only the direct solve uses twice the initial leaf temperature
+          ! to select a fixed set of levels throughout the root search.
+          cool = cool + nion*metal_h_impact_power(hatom(ie,i)%a, hatom(ie,i)%cooling, &
+                                                 T, ne, nHI, 2.0_wp*gas_Te(il))
        end do
     end do
   end function metal_cooling_H
@@ -1481,17 +1698,16 @@ contains
   ! integrals accumulated with the Gamma's, weighted by the cascade
   ! stage fractions.
   !=========================================================================
-  real(kind=wp) function metal_heating(il, T, nH, ne, nHI, nHII) result(heat)
+  real(kind=wp) function metal_heating(il, nH, frac) result(heat)
     implicit none
     integer,       intent(in) :: il
-    real(kind=wp), intent(in) :: T, nH, ne, nHI, nHII
-    real(kind=wp) :: frac(MAX_ST)
+    real(kind=wp), intent(in) :: nH
+    real(kind=wp), intent(in) :: frac(MAX_ST,MAX_EL)   ! species_stage_fractions
     integer :: ie, i
     heat = 0.0_wp
     do ie = 1, n_elements
-       call species_fractions(ie, il, T, ne, nHI, nHII, frac)
        do i = 1, elems(ie)%nstage-1
-          heat = heat + elems(ie)%abund*nH*frac(i)*eheat(ie)%g(i,il)
+          heat = heat + elems(ie)%abund*nH*frac(i,ie)*metal_rate(ionization_row(i,ie)+1,il)
        end do
     end do
   end function metal_heating
@@ -1523,20 +1739,20 @@ contains
   ! so the pair deposits nothing when the two reactions balance.  Stage
   ! fractions and rate coefficients are those of the cascade.
   !=========================================================================
-  real(kind=wp) function metal_charge_exchange_heating(il, T, nH, ne, nHI, nHII) &
+  real(kind=wp) function metal_charge_exchange_heating(T, nH, ne, nHI, nHII, frac) &
                                                        result(heat)
     implicit none
-    integer,       intent(in) :: il
     real(kind=wp), intent(in) :: T, nH, ne, nHI, nHII
-    real(kind=wp) :: frac(MAX_ST), nel, k_ion, k_rec
-    real(kind=wp) :: kf(MAX_CXS_TERM), kr(MAX_CXS_TERM), fpop(MAX_CXS_TERM)
+    real(kind=wp), intent(in) :: frac(MAX_ST,MAX_EL)   ! species_stage_fractions
+    real(kind=wp) :: nel, k_ion, k_rec
+    real(kind=wp) :: kf(MAX_CXS_TERM), fpop(MAX_CXS_TERM)
     real(kind=wp) :: de(MAX_CXS_TERM)
     integer :: ie, it, nt
     heat = 0.0_wp
+    call metal_rate_coefficients(T)
     do ie = 1, n_elements
        if (all(elems(ie)%cxi_form(1:elems(ie)%nstage-1) <= 0) .and. &
            all(elems(ie)%cxr_form(1:elems(ie)%nstage-1) <= 0)) cycle
-       call species_fractions(ie, il, T, ne, nHI, nHII, frac)
        nel = elems(ie)%abund*nH
        do it = 1, elems(ie)%nstage-1
           if (elems(ie)%cxi_form(it) == 9) then
@@ -1544,22 +1760,19 @@ contains
              !--- dIP - E_j (the term's excitation radiated, as for the
              !--- CXHEAT products), and the reverse from j takes it back
              call cxs_forward_terms(ie, it, T, kf)
-             call cxs_reverse_terms(ie, it, T, kr)
              call cxs_populations(ie, it, T, ne, fpop)
              nt = elems(ie)%ncxs_term(it)
              de(1:nt) = elems(ie)%cxs_dip(it) - elems(ie)%cxs_E(1:nt,it)
-             heat = heat + nel*( frac(it)*nHII*sum(kf(1:nt)*de(1:nt)) &
-                               - frac(it+1)*nHI*sum(fpop(1:nt)*kr(1:nt)*de(1:nt)) )
+             heat = heat + nel*( frac(it,ie)*nHII*sum(kf(1:nt)*de(1:nt)) &
+                               - frac(it+1,ie)*nHI*sum(fpop(1:nt)*cch_cxs(1:nt,it,ie)*de(1:nt)) )
              cycle
           end if
-          k_ion = 0.0_wp;  k_rec = 0.0_wp
-          if (elems(ie)%cxi_form(it) > 0) k_ion = cxi_rate(ie, it, T)
-          if (elems(ie)%cxr_form(it) > 0) k_rec = cxr_rate(ie, it, T)
+          k_ion = cch_cxi(it,ie);  k_rec = cch_cxr(it,ie)
           if (elems(ie)%cxheat(3,it) > 0.0_wp) &
              k_ion = min(k_ion, elems(ie)%cxheat(3,it)*k_rec &
                      *exp(min(elems(ie)%cxheat(1,it)*ev2erg/(kboltz_cgs*T), 600.0_wp)))
-          heat = heat + nel*( frac(it)*nHII*k_ion*cx_ionization_defect(ie, it, T) &
-                            + frac(it+1)*nHI*k_rec*elems(ie)%cxheat(2,it) )
+          heat = heat + nel*( frac(it,ie)*nHII*k_ion*cx_ionization_defect(ie, it, T) &
+                            + frac(it+1,ie)*nHI*k_rec*elems(ie)%cxheat(2,it) )
        end do
     end do
     heat = heat*ev2erg
@@ -1606,25 +1819,24 @@ contains
   ! The kinetic energy the charge-exchange reactions exchange with the gas is
   ! metal_charge_exchange_heating (par%charge_exchange_heating).
   !=========================================================================
-  real(kind=wp) function metal_ionization_cooling(il, T, nH, ne, nHI, nHII) &
+  real(kind=wp) function metal_ionization_cooling(T, nH, ne, frac) &
                                                   result(cool)
     implicit none
-    integer,       intent(in) :: il
-    real(kind=wp), intent(in) :: T, nH, ne, nHI, nHII
+    real(kind=wp), intent(in) :: T, nH, ne
+    real(kind=wp), intent(in) :: frac(MAX_ST,MAX_EL)   ! species_stage_fractions
     real(kind=wp), parameter :: H = 1.0e-4_wp       ! ln T step of d alpha/d ln T
-    real(kind=wp) :: frac(MAX_ST), nel, a0, beta, cci
+    real(kind=wp) :: nel, a0, beta
     integer :: ie, it
     cool = 0.0_wp
+    call metal_rate_coefficients(T)
     do ie = 1, n_elements
-       call species_fractions(ie, il, T, ne, nHI, nHII, frac)
        nel = elems(ie)%abund*nH
        do it = 1, elems(ie)%nstage-1
-          a0   = alpha_rec(elems(ie), it, T)
+          a0   = cch_rec(it,ie)
           beta = kboltz_cgs*T*(1.5_wp*a0 + (alpha_rec(elems(ie), it, T*exp(H)) &
                  - alpha_rec(elems(ie), it, T*exp(-H)))/(2.0_wp*H))
-          cci = metal_electron_impact_ionization(elems(ie), it, T)
-          cool = cool + ne*nel*( frac(it+1)*beta &
-                 + frac(it)*cci*elems(ie)%eth(it)*ev2erg )
+          cool = cool + ne*nel*( frac(it+1,ie)*beta &
+                 + frac(it,ie)*cch_ci(it,ie)*elems(ie)%eth(it)*ev2erg )
        end do
     end do
   end function metal_ionization_cooling
@@ -1892,7 +2104,7 @@ contains
   !--- (species_stage_cache_refresh)
   real(kind=wp) function species_stage_fraction(ie, istage, il) result(f)
     integer, intent(in) :: ie, istage, il
-    f = stage_frac(ie)%g(istage, il)
+    f = real(stage_frac(ie)%g(istage, il), wp)
   end function species_stage_fraction
 
   !--- total (RR + DR) recombination coefficient of transition it [cm^3/s]
@@ -1922,13 +2134,17 @@ contains
     integer,       intent(in)  :: ie, il
     real(kind=wp), intent(in)  :: T, ne, nHI, nHII
     real(kind=wp), intent(out) :: frac(MAX_ST)
-    real(kind=wp) :: ionization(MAX_ST-1), recombination(MAX_ST-1)
+    real(kind=wp) :: ionization(MAX_ST-1), recombination(MAX_ST-1), gam(MAX_ST-1)
     integer :: it, ns, status
+    real(kind=wp) :: fpop(MAX_CXS_TERM)
+    integer :: nt
 
     frac = 0.0_wp
     ns = elems(ie)%nstage
-    if (ne == 0.0_wp .and. nHII == 0.0_wp .and. &
-        all(egam(ie)%g(:,il) == 0.0_wp)) then
+    do it = 1, ns-1
+       gam(it) = metal_rate(ionization_row(it,ie),il)
+    end do
+    if (ne == 0.0_wp .and. nHII == 0.0_wp .and. all(gam(1:ns-1) == 0.0_wp)) then
        ! In unilluminated gas with no electrons or protons, charge
        ! neutrality requires neutral metals: negative ions are not included
        ! in this model. No upward reaction can populate a higher stage.
@@ -1937,40 +2153,37 @@ contains
        frac(1) = 1.0_wp
        return
     end if
-    !--- The thermal balance asks for the fractions of every element several
-    !--- times at one trial (leaf, T) (metal_cooling, metal_cooling_H,
-    !--- metal_freefree, metal_heating, ...): reuse the T-dependent
-    !--- coefficients species_ne_prepare evaluated for that (leaf, T) -- the
-    !--- same functions of the same arguments, summed in the same order --
-    !--- when its photoionization rates are still the leaf's.  Only the n_e-dependent product populations of form 9 are
-    !--- evaluated here.
-    if (cch_il == il .and. cch_T == T .and. &
-        all(cch_gam(1:ns-1,ie) == egam(ie)%g(1:ns-1,il))) then
-       do it = 1, ns-1
-          ionization(it) = cch_gam(it,ie) + ne*cch_ci(it,ie)
-          if (elems(ie)%cxi_form(it) > 0) &
-             ionization(it) = ionization(it) + nHII*cch_cxi(it,ie)
-          recombination(it) = ne*cch_rec(it,ie)
-          if (elems(ie)%cxr_form(it) == 9) then
-             recombination(it) = recombination(it) + nHI*cxr_rate(ie, it, T, ne)
-          else if (elems(ie)%cxr_form(it) > 0) then
-             recombination(it) = recombination(it) + nHI*cch_cxr(it,ie)
-          end if
-       end do
-    else
-       do it = 1, ns-1
-          ionization(it) = egam(ie)%g(it,il) &
-               + ne*metal_electron_impact_ionization(elems(ie), it, T)
-          if (elems(ie)%cxi_form(it) > 0) &
-             ionization(it) = ionization(it) + nHII*cxi_rate(ie, it, T)
-          recombination(it) = ne*alpha_rec(elems(ie), it, T)
-          if (elems(ie)%cxr_form(it) > 0) &
-             recombination(it) = recombination(it) + nHI*cxr_rate(ie, it, T, ne)
-       end do
-    end if
+    !--- the coefficients at T, those of the ionization balance where it was
+    !--- solved at this T; only the product-term populations of form 9 depend
+    !--- on n_e
+    call metal_rate_coefficients(T)
+    do it = 1, ns-1
+       ionization(it) = gam(it) + ne*cch_ci(it,ie) + nHII*cch_cxi(it,ie)
+       if (elems(ie)%cxr_form(it) == 9) then
+          nt = elems(ie)%ncxs_term(it)
+          call cxs_populations(ie, it, T, ne, fpop)
+          recombination(it) = ne*cch_rec(it,ie) &
+                              + nHI*sum(fpop(1:nt)*cch_cxs(1:nt,it,ie))
+       else
+          recombination(it) = ne*cch_rec(it,ie) + nHI*cch_cxr(it,ie)
+       end if
+    end do
     call adjacent_ion_fractions(ionization(1:ns-1), recombination(1:ns-1), frac(1:ns), status)
     if (status /= 0) call ion_stage_balance_error(ie, status)
   end subroutine species_fractions
+
+  !--- the fractions of every element at one trial state: all metal terms of
+  !--- the thermal balance use the same ones
+  subroutine species_stage_fractions(il, T, ne, nHI, nHII, frac)
+    implicit none
+    integer,       intent(in)  :: il
+    real(kind=wp), intent(in)  :: T, ne, nHI, nHII
+    real(kind=wp), intent(out) :: frac(MAX_ST, MAX_EL)
+    integer :: ie
+    do ie = 1, n_elements
+       call species_fractions(ie, il, T, ne, nHI, nHII, frac(:,ie))
+    end do
+  end subroutine species_stage_fractions
 
   subroutine ion_stage_balance_error(ie, status)
     integer, intent(in) :: ie, status
@@ -1993,19 +2206,18 @@ contains
   !=========================================================================
   ! Metal line cooling per unit volume [erg cm^-3 s^-1] at trial T.
   !=========================================================================
-  real(kind=wp) function metal_cooling(il, T, nH, ne, nHI, nHII) result(cool)
+  real(kind=wp) function metal_cooling(T, nH, ne, frac) result(cool)
     implicit none
-    integer,       intent(in) :: il
-    real(kind=wp), intent(in) :: T, nH, ne, nHI, nHII
-    real(kind=wp) :: frac(MAX_ST), nel, line_ne, coefficient
+    real(kind=wp), intent(in) :: T, nH, ne
+    real(kind=wp), intent(in) :: frac(MAX_ST,MAX_EL)   ! species_stage_fractions
+    real(kind=wp) :: nel, line_ne, coefficient
     integer :: ie, i
 
     cool = 0.0_wp
     ! No electron-impact line radiation is produced in vacuum or without
-    ! electrons. Do not form an indeterminate stationary ion balance there.
+    ! electrons.
     if (nH == 0.0_wp .or. ne == 0.0_wp) return
     do ie = 1, n_elements
-       call species_fractions(ie, il, T, ne, nHI, nHII, frac)
        nel = elems(ie)%abund*nH
        do i = 1, elems(ie)%nstage
           coefficient = 0.0_wp
@@ -2020,7 +2232,7 @@ contains
              if (trim(par%cooling_model) == 'low_density') line_ne = tiny(1.0_wp)
              coefficient = nlevel_cooling_lam_se(elems(ie)%cool_idx(i), T, line_ne)
           end if
-          cool = cool + ne*nel*frac(i)*coefficient
+          cool = cool + ne*nel*frac(i,ie)*coefficient
        end do
     end do
   end function metal_cooling
@@ -2033,19 +2245,18 @@ contains
   ! contributes n_ion Z_ion^2 gbar_ff(T, Z_ion); only j >= 2 radiate.
   ! Same prefactor FF_TOTAL sqrt(T) n_e as the H/He free-free (free_free_mod).
   !=========================================================================
-  real(kind=wp) function metal_freefree(il, T, nH, ne, nHI, nHII) result(cool_ff)
+  real(kind=wp) function metal_freefree(T, nH, ne, frac) result(cool_ff)
     implicit none
-    integer,       intent(in) :: il
-    real(kind=wp), intent(in) :: T, nH, ne, nHI, nHII
-    real(kind=wp) :: frac(MAX_ST), s
+    real(kind=wp), intent(in) :: T, nH, ne
+    real(kind=wp), intent(in) :: frac(MAX_ST,MAX_EL)   ! species_stage_fractions
+    real(kind=wp) :: s
     integer :: ie, j, zion
 
     s = 0.0_wp
     do ie = 1, n_elements
-       call species_fractions(ie, il, T, ne, nHI, nHII, frac)
        do j = 2, elems(ie)%nstage
           zion = j - 1
-          s = s + elems(ie)%abund*frac(j)*real(zion*zion,wp)*gbar_ff(T, zion)
+          s = s + elems(ie)%abund*frac(j,ie)*real(zion*zion,wp)*gbar_ff(T, zion)
        end do
     end do
     cool_ff = FF_TOTAL*sqrt(T)*ne*nH*s
@@ -2056,6 +2267,7 @@ contains
   !=========================================================================
   subroutine species_write(file, status, include_rates)
     use iofile_mod
+    use leaf_image_mod, only : write_leaf_array, leaf_part_size
     implicit none
     type(io_file_type), intent(inout) :: file
     integer, intent(inout) :: status
@@ -2065,37 +2277,50 @@ contains
 
     if (status /= 0) return
     do ie = 1, n_elements
-       call io_append_image(file, stage_frac(ie)%g, status, bitpix=-64)
+       call write_leaf_array(file, stage_frac(ie)%g, status)
        write(extname,'(3a)') 'x_', trim(elems(ie)%name), '_stages'
        call io_put_keyword(file,'EXTNAME',trim(extname), &
             'ion fractions (stage, leaf)',status)
        call io_put_keyword(file,'ABUND',elems(ie)%abund,'n(X)/n(H)',status)
 
        if (include_rates) then
-          call io_append_image(file, egam(ie)%g, status, bitpix=-64)
+          call write_metal_rate(ie, 0)
           write(extname,'(3a)') 'Gamma_', trim(elems(ie)%name), '_stages'
           call io_put_keyword(file,'EXTNAME',trim(extname), &
                'photoionization rates (transition, leaf) [s^-1]',status)
-          call io_append_image(file, eheat(ie)%g, status, bitpix=-64)
+          call write_metal_rate(ie, 1)
           write(extname,'(3a)') 'Heat_', trim(elems(ie)%name), '_stages'
           call io_put_keyword(file,'EXTNAME',trim(extname), &
                'photoheating (transition, leaf) [erg/s per ion]',status)
        end if
     end do
+
+  contains
+
+    !--- the photoionization (offset 0) or photoheating (offset 1) rates of
+    !--- element ie, in parts of the leaves
+    subroutine write_metal_rate(ie, offset)
+      integer, intent(in) :: ie, offset
+      real(kind=wp), allocatable :: rate(:,:)
+      integer :: nrow, nleaf, first, n
+      nrow = elems(ie)%nstage-1;  nleaf = size(metal_rate, 2)
+      allocate(rate(nrow, min(leaf_part_size(nrow), nleaf)))
+      call io_create_image(file, [nrow, nleaf], status)
+      do first = 1, nleaf, leaf_part_size(nrow)
+         n = min(leaf_part_size(nrow), nleaf-first+1)
+         call copy_metal_rate(ie, offset, first, rate(:,1:n))
+         call io_write_image_part(file, [nrow, nleaf], [1, first], [nrow, n], rate, status)
+      end do
+    end subroutine write_metal_rate
+
   end subroutine species_write
 
   subroutine species_release()
     integer :: ie
-    call species_shared_sync()
     do ie = 1, MAX_EL
-       if (allocated(metal_rate_path(ie)%raw)) deallocate(metal_rate_path(ie)%raw)
-       if (shared_is_live(metal_rate_path(ie)%reduced_owner)) &
-          call free_shared(metal_rate_path(ie)%reduced_owner, metal_rate_path(ie)%reduced)
-       if (shared_is_live(egam(ie)%owner)) call free_shared(egam(ie)%owner, egam(ie)%g)
-       if (shared_is_live(eheat(ie)%owner)) call free_shared(eheat(ie)%owner, eheat(ie)%g)
-       if (shared_is_live(stage_frac(ie)%owner)) &
-          call free_shared(stage_frac(ie)%owner, stage_frac(ie)%g)
+       call free_grid_array(stage_frac(ie)%g)
     end do
+    nullify(metal_rate)
   end subroutine species_release
 
 end module species_mod

@@ -73,7 +73,7 @@ module hei_metastable_mod
 !
 ! Phi_3 is a path estimator accumulated during transport at each packet's
 ! own energy, Sum path_lum sigma_3(E)/(h nu), with its heating companion
-! Sum path_lum sigma_3(E) (1 - IP_3/E) (hei_metastable_path_score, called
+! Sum path_lum sigma_3(E) (1 - IP_3/E) (hei_metastable_path_terms, called
 ! from ion_score_mod), turned into rates per leaf at the reduction.  It
 ! covers whatever band is transported: without par%add_fuv the band starts
 ! at 13.6 eV and the [4.78, 13.6) eV part of the integral is missing, which
@@ -102,11 +102,9 @@ module hei_metastable_mod
 !---------------------------------------------------------------------------
   use utility, only : abort_run
   use define
-  use memory_mod,   only : shared_owner, allocate_shared, free_shared, publish_shared, shared_is_live, &
-                          shared_host_rank, shared_host_size, &
-                          sum_into_shared
+  use grid_array_mod, only : allocate_grid_array, free_grid_array
   use octree_mod,   only : amr_grid, leaf_cx, leaf_cy, leaf_cz
-  use cellinfo_mod, only : leaf_volume, write_leaf_size, write_medium_keywords
+  use cellinfo_mod, only : write_leaf_size, write_leaf_centers, write_medium_keywords
   use photo_xsec,   only : sigma_vfky96
   implicit none
   private
@@ -114,12 +112,11 @@ module hei_metastable_mod
   public :: hei_metastable_release
 
   public :: hei_metastable_run, hei_metastable_load
-  public :: hei_metastable_path_setup, hei_metastable_path_reset
-  public :: hei_metastable_path_score, hei_metastable_path_reduce
+  public :: hei_metastable_attach_rates, hei_metastable_path_terms, hei_phi3_update
   public :: hei_triplet_rates_type, hei_triplet_rates
   public :: hei_triplet_destruction, hei_triplet_population
   public :: hei_triplet_net_heating
-  public :: hei_phi3_rate, hei_phi3_heating, hei_phi3_assign
+  public :: hei_phi3_rate, hei_phi3_rates, hei_phi3_heating, hei_phi3_assign
   public :: hei_upsilon
 
   !--- ionization potentials [eV] (NIST ASD), as in ion_balance_mod
@@ -165,20 +162,17 @@ module hei_metastable_mod
   !--- sigma_3 VFKY96 wings [E_th,E_0,s_0,y_a,P,y_w,y_0,y_1] + bridge edges
   real(kind=wp) :: hm_sigA(8), hm_sigB(8), hm_E3, hm_E4
   logical :: hm_loaded = .false.
-  !--- Phi_3 path estimators Sum(path_lum sigma_3(E)/(h nu)) and
-  !--- Sum(path_lum sigma_3(E) (1 - IP_3/E)), rank local then reduced, and
-  !--- the rates [s^-1] and heating [erg s^-1 per 2^3S atom] they give.
-  real(kind=wp), allocatable :: phi3_path(:), heat3_path(:)
-  !--- node-shared (2026-10-12), the same on every rank:
-  !--- phi3_sum   Sum(path_lum sigma_3/(h nu)) of the last reduced pass;
-  !--- phi3_leaf  the rate Phi_3, kept apart from phi3_sum because the He I
+  !--- The Phi_3 path sums Sum(path_lum sigma_3(E)/(h nu)) and
+  !--- Sum(path_lum sigma_3(E) (1 - IP_3/E)) are two rows of
+  !--- ion_score_mod::leaf_rates, turned there into the rates after a pass:
+  !--- phi3_pass  view of the first, Phi_3 of the last pass;
+  !--- heat3_leaf view of the second, the heating rate [erg s^-1] of one 2^3S
+  !---            atom;
+  !--- phi3_leaf  Phi_3 as the gas reads it, kept apart because the He I
   !---            diffuse emission of a pass (diffuse_mod) reads the Phi_3 of
-  !---            the previous pass;
-  !--- heat3_leaf the heating rate, formed in place in its reduced path sum
-  !---            (hei_metastable_path_reduce).
-  real(kind=wp), pointer, contiguous :: phi3_sum(:) => null()
-  real(kind=wp), pointer, contiguous :: phi3_leaf(:) => null(), heat3_leaf(:) => null()
-  type(shared_owner) :: phi3_sum_owner(1), phi3_owner(1), heat3_owner(1)
+  !---            the previous pass, also when the new one is formed.
+  real(kind=wp), pointer :: phi3_pass(:) => null(), heat3_leaf(:) => null()
+  real(kind=wp), pointer, contiguous :: phi3_leaf(:) => null()
 
   real(kind=wp), parameter :: kb_eV = kboltz_cgs / ev2erg    ! [eV/K]
 
@@ -189,13 +183,8 @@ contains
   ! '<base>_heimeta'.
   !=========================================================================
   subroutine hei_metastable_run()
-    use gas_state_mod, only : gas_nH, gas_xHI, gas_xHeI, gas_xHeII, &
-                              gas_ne, gas_Te
     implicit none
-    real(kind=wp), allocatable :: phi3(:), n2s3(:), a3(:), heat3(:)
-    real(kind=wp) :: efloor, nH, yHe
-    type(hei_triplet_rates_type) :: r
-    integer :: il, nleaf
+    real(kind=wp) :: efloor
 
     call hei_metastable_load()
 
@@ -210,22 +199,7 @@ contains
        'below the floor; leave add_fuv and efuv_min out of the input (or set '// &
        'add_fuv with efuv_min at the edge) for the full 2^3S photoionization integral.'
 
-    nleaf = amr_grid%nleaf
-    allocate(phi3(nleaf), n2s3(nleaf), a3(nleaf), heat3(nleaf))
-
-    yHe = par%abund_He
-    do il = 1, nleaf
-       phi3(il) = hei_phi3_rate(il)
-       heat3(il) = hei_phi3_heating(il)
-       nH = gas_nH(il)
-       r  = hei_triplet_rates(gas_Te(il))
-       a3(il) = r%alpha3
-       n2s3(il) = hei_triplet_population(r, gas_ne(il), nH*gas_xHI(il), &
-                     nH*yHe*gas_xHeI(il), nH*yHe*gas_xHeII(il), phi3(il))
-    end do
-
-    call hei_metastable_write(n2s3, phi3, a3, heat3, nleaf)
-    deallocate(phi3, n2s3, a3, heat3)
+    call hei_metastable_write()
   end subroutine hei_metastable_run
 
   !=========================================================================
@@ -357,114 +331,74 @@ contains
     if (associated(phi3_leaf)) p = phi3_leaf(il)
   end function hei_phi3_rate
 
+  !--- the array of Phi_3 over the leaves, zero before any transport
+  function hei_phi3_rates() result(p)
+    real(kind=wp), pointer, contiguous :: p(:)
+    if (.not. associated(phi3_leaf)) call phi3_leaf_allocate(amr_grid%nleaf)
+    p => phi3_leaf
+  end function hei_phi3_rates
+
   real(kind=wp) function hei_phi3_heating(il) result(h)
     integer, intent(in) :: il
     h = 0.0_wp
     if (associated(heat3_leaf)) h = heat3_leaf(il)
   end function hei_phi3_heating
 
-  !--- set the leaf rates directly (gate programs, which run no transport,
-  !--- and a restart, previous_state_mod::restore_hei_phi3).  Collective on
-  !--- the node; every rank passes the same values, the node's rank 0
-  !--- stores them.
-  subroutine hei_phi3_assign(phi3, heat3)
-    real(kind=wp), intent(in) :: phi3(:), heat3(:)
-    call phi3_leaf_windows(size(phi3))
-    call phi3_leaf_sync()
-    if (shared_host_rank() == 0) then
-       phi3_leaf  = phi3
-       heat3_leaf = heat3
-    end if
-    call phi3_leaf_sync()
+  !--- Phi_3 of the leaves from a previous run (previous_state_mod) or carried
+  !--- onto a new grid (amr_refine_mod); every rank passes the same values.
+  !--- The heating is read only after the next transport, which sets both.
+  subroutine hei_phi3_assign(phi3)
+    real(kind=wp), intent(in) :: phi3(:)
+    call phi3_leaf_allocate(size(phi3))
+    phi3_leaf = phi3
   end subroutine hei_phi3_assign
 
-  !--- the node-shared leaf rates at n leaves (re)created when needed
-  subroutine phi3_leaf_windows(n)
+  !--- Phi_3 at n leaves, (re)created when needed
+  subroutine phi3_leaf_allocate(n)
     integer, intent(in) :: n
     if (associated(phi3_leaf)) then
-       if (size(phi3_leaf) /= n) call phi3_leaf_free()
+       if (size(phi3_leaf) /= n) call free_grid_array(phi3_leaf)
     end if
-    if (.not. associated(phi3_leaf)) call allocate_shared(phi3_owner(1), phi3_leaf, [n])
-    if (associated(heat3_leaf)) then
-       if (size(heat3_leaf) /= n) call heat3_leaf_free()
-    end if
-    if (.not. associated(heat3_leaf)) call allocate_shared(heat3_owner(1), heat3_leaf, [n])
-  end subroutine phi3_leaf_windows
-
-  subroutine phi3_leaf_free()
-    if (.not. shared_is_live(phi3_owner(1))) return
-    call publish_shared(phi3_owner)
-    call free_shared(phi3_owner(1), phi3_leaf)
-  end subroutine phi3_leaf_free
-
-  subroutine heat3_leaf_free()
-    if (.not. shared_is_live(heat3_owner(1))) return
-    call publish_shared(heat3_owner)
-    call free_shared(heat3_owner(1), heat3_leaf)
-  end subroutine heat3_leaf_free
-
-  subroutine phi3_leaf_sync()
-    call publish_shared([phi3_owner, heat3_owner])
-  end subroutine phi3_leaf_sync
+    if (.not. associated(phi3_leaf)) call allocate_grid_array(phi3_leaf, [n])
+  end subroutine phi3_leaf_allocate
 
   !=========================================================================
-  ! Phi_3 path estimators: allocated with the other transport estimators
-  ! (ion_score_setup, also on re-refinement), zeroed at the start of each
-  ! transport pass, scored for every ionizing- or FUV-band segment at the
-  ! packet's own energy, and reduced with the rates.
+  ! The rows first_row and first_row+1 of leaf_rates (ion_score_setup, also
+  ! on re-refinement) hold Phi_3 and its heating.  They are scored for every
+  ! ionizing- or FUV-band segment at the packet's own energy.
   !=========================================================================
-  subroutine hei_metastable_path_setup(nleaf)
-    integer, intent(in) :: nleaf
+  subroutine hei_metastable_attach_rates(leaf_rates, first_row)
+    real(kind=wp), pointer, contiguous, intent(in) :: leaf_rates(:,:)
+    integer, intent(in) :: first_row
     call hei_metastable_load()
-    if (allocated(phi3_path)) deallocate(phi3_path, heat3_path)
-    call phi3_leaf_free()
-    call heat3_leaf_free()
-    if (shared_is_live(phi3_sum_owner(1))) call free_shared(phi3_sum_owner(1), phi3_sum)
-    call allocate_shared(phi3_sum_owner(1), phi3_sum, [nleaf])
-    call allocate_shared(heat3_owner(1), heat3_leaf, [nleaf])
-    allocate(phi3_path(nleaf), heat3_path(nleaf))
-    phi3_path  = 0.0_wp
-    heat3_path = 0.0_wp
-  end subroutine hei_metastable_path_setup
+    call free_grid_array(phi3_leaf)
+    phi3_pass  => leaf_rates(first_row,:)
+    heat3_leaf => leaf_rates(first_row+1,:)
+  end subroutine hei_metastable_attach_rates
 
-  subroutine hei_metastable_path_reset()
-    if (.not. associated(phi3_sum)) return
-    if (.not. allocated(phi3_path)) &
-       allocate(phi3_path(size(phi3_sum)), heat3_path(size(phi3_sum)))
-    phi3_path  = 0.0_wp
-    heat3_path = 0.0_wp
-  end subroutine hei_metastable_path_reset
-
-  subroutine hei_metastable_path_score(il, E, path_lum)
-    integer,       intent(in) :: il
+  !--- the contributions of one path to the two sums of 2^3S in a leaf:
+  !--- photoionizations and their heating
+  function hei_metastable_path_terms(E, path_lum) result(add)
     real(kind=wp), intent(in) :: E, path_lum
-    real(kind=wp) :: s
+    real(kind=wp) :: add(2), s
+    add = 0.0_wp
     if (E <= hm_sigA(1)) return                       ! below 4.78 eV
     s = path_lum*hei_sigma3(E)
-    phi3_path(il)  = phi3_path(il)  + s/(E*ev2erg)
-    heat3_path(il) = heat3_path(il) + s*max(1.0_wp - (IP_HE_EV - hm_E23S)/E, 0.0_wp)
-  end subroutine hei_metastable_path_score
+    add(1) = s/(E*ev2erg)
+    add(2) = s*max(1.0_wp - (IP_HE_EV - hm_E23S)/E, 0.0_wp)
+  end function hei_metastable_path_terms
 
-  !--- sum over the ranks, then turn Sum(path_lum coeff) into
-  !--- Int 4 pi J_nu coeff dnu in each leaf, as for Gamma_i; the heating in
-  !--- place.
-  subroutine hei_metastable_path_reduce()
-    integer :: il, n
-    real(kind=wp) :: fac
-    if (.not. allocated(phi3_path)) return
-    call sum_into_shared(phi3_path, phi3_sum_owner(1))
-    call sum_into_shared(heat3_path, heat3_owner(1))
-    deallocate(phi3_path, heat3_path)
-    n = size(phi3_sum)
-    call phi3_leaf_windows(n)
-    call phi3_leaf_sync()
-    do il = shared_host_rank() + 1, n, shared_host_size()
-       fac = 1.0_wp/(leaf_volume(il)*par%distance2cm**2)
-       phi3_leaf(il)  = phi3_sum(il)*fac
-       heat3_leaf(il) = heat3_leaf(il)*fac
+  !--- the gas reads Phi_3 of the pass just reduced from here on
+  subroutine hei_phi3_update()
+    integer :: il
+    if (.not. associated(phi3_pass)) return
+    call phi3_leaf_allocate(size(phi3_pass))
+    !$omp parallel do schedule(static) private(il)
+    do il = 1, size(phi3_pass)
+       phi3_leaf(il) = phi3_pass(il)
     end do
-    call phi3_leaf_sync()
-  end subroutine hei_metastable_path_reduce
+    !$omp end parallel do
+  end subroutine hei_phi3_update
 
   !=========================================================================
   ! sigma_3(E) [cm^2]: two VFKY96 wings joined by a log-linear bridge between
@@ -602,72 +536,87 @@ contains
   ! Write '<base>_heimeta' (rank 0): n_2s3, Phi_3, alpha_3, Gamma_3, n_H,
   ! n_e, T_e + leaf geometry.
   !=========================================================================
-  subroutine hei_metastable_write(n2s3, phi3, a3, heat3, nleaf)
+  subroutine hei_metastable_write()
     use iofile_mod
-    use utility,       only : abort_run
-    use gas_state_mod, only : gas_nH, gas_ne, gas_Te
+    use utility,        only : abort_run
+    use gas_state_mod,  only : gas_nH, gas_xHI, gas_xHeI, gas_xHeII, gas_ne, gas_Te
+    use leaf_image_mod, only : leaf_part_size, write_leaf_array
     implicit none
-    integer,       intent(in) :: nleaf
-    real(kind=wp), intent(in) :: n2s3(nleaf), phi3(nleaf), a3(nleaf), heat3(nleaf)
     type(io_file_type) :: file
     character(len=PATH_LEN) :: filename
-    real(kind=wp), allocatable :: lxyz(:,:), tmp(:)
-    integer :: status, il
+    integer :: status, nleaf
 
     if (mpar%p_rank /= 0) return
+    nleaf = amr_grid%nleaf
     status = 0
     filename = trim(par%base_name)//'_heimeta'// &
                trim(io_file_extension(par%file_format))
     call io_open_new(file, trim(filename), status)
 
-    call io_append_image(file, n2s3, status, bitpix=-64)
-    call io_put_keyword(file,'EXTNAME','n_2s3','He I 2^3S density [cm^-3]',status)
+    call write_triplet_image('n_2s3', 'He I 2^3S density [cm^-3]')
     call write_medium_keywords(file, status)
     call io_put_keyword(file,'A31',hm_A31,'2^3S->1^1S radiative rate [s^-1]',status)
+    call write_triplet_image('Phi_3', '2^3S photoionization rate [s^-1]')
+    call write_triplet_image('alpha_3', 'f_3S alpha_B(He II) into 2^3S [cm^3 s^-1]')
+    call write_triplet_image('Gamma_3', '2^3S photoionization heating [erg/s per atom]')
 
-    call io_append_image(file, phi3, status, bitpix=-64)
-    call io_put_keyword(file,'EXTNAME','Phi_3','2^3S photoionization rate [s^-1]',status)
-
-    call io_append_image(file, a3, status, bitpix=-64)
-    call io_put_keyword(file,'EXTNAME','alpha_3', &
-         'f_3S alpha_B(He II) into 2^3S [cm^3 s^-1]',status)
-
-    call io_append_image(file, heat3, status, bitpix=-64)
-    call io_put_keyword(file,'EXTNAME','Gamma_3', &
-         '2^3S photoionization heating [erg/s per atom]',status)
-
-    allocate(tmp(nleaf))
-    tmp = gas_nH(1:nleaf)
-    call io_append_image(file, tmp, status, bitpix=-64)
+    call write_leaf_array(file, gas_nH(1:nleaf), status)
     call io_put_keyword(file,'EXTNAME','n_H','H density [cm^-3]',status)
-    tmp = gas_ne(1:nleaf)
-    call io_append_image(file, tmp, status, bitpix=-64)
+    call write_leaf_array(file, gas_ne(1:nleaf), status)
     call io_put_keyword(file,'EXTNAME','n_e','electron density [cm^-3]',status)
-    tmp = gas_Te(1:nleaf)
-    call io_append_image(file, tmp, status, bitpix=-64)
+    call write_leaf_array(file, gas_Te(1:nleaf), status)
     call io_put_keyword(file,'EXTNAME','T_e','electron temperature [K]',status)
-    deallocate(tmp)
 
-    allocate(lxyz(nleaf,3))
-    do il = 1, nleaf
-       lxyz(il,1) = leaf_cx(il);  lxyz(il,2) = leaf_cy(il);  lxyz(il,3) = leaf_cz(il)
-    end do
-    call io_append_image(file, lxyz, status, bitpix=-64)
-    call io_put_keyword(file,'EXTNAME','LeafXYZ','leaf center x,y,z (code units)',status)
-    deallocate(lxyz)
-
+    call write_leaf_centers(file, status)
     call write_leaf_size(file, status)
 
     call io_close(file, status)
     if (status /= 0) call abort_run('failed to write He I metastable file: '//trim(filename))
     write(*,'(2a)') ' HEIMETA: 2^3S diagnostic written to: ', trim(filename)
+
+  contains
+
+    !--- one quantity of the 2^3S level at the written state, for each leaf
+    subroutine write_triplet_image(name, comment)
+      character(len=*), intent(in) :: name, comment
+      real(kind=wp), allocatable :: value(:)
+      type(hei_triplet_rates_type) :: r
+      real(kind=wp) :: nH, yHe
+      integer :: first, n, i, il
+      yHe = par%abund_He
+      allocate(value(min(leaf_part_size(1), nleaf)))
+      call io_create_image(file, [nleaf], status)
+      do first = 1, nleaf, leaf_part_size(1)
+         n = min(leaf_part_size(1), nleaf-first+1)
+         !$omp parallel do schedule(static) private(i, il, nH, r)
+         do i = 1, n
+            il = first+i-1
+            select case (name)
+            case ('n_2s3')
+               nH = gas_nH(il)
+               r  = hei_triplet_rates(gas_Te(il))
+               value(i) = hei_triplet_population(r, gas_ne(il), nH*gas_xHI(il), &
+                             nH*yHe*gas_xHeI(il), nH*yHe*gas_xHeII(il), hei_phi3_rate(il))
+            case ('Phi_3')
+               value(i) = hei_phi3_rate(il)
+            case ('alpha_3')
+               r = hei_triplet_rates(gas_Te(il))
+               value(i) = r%alpha3
+            case ('Gamma_3')
+               value(i) = hei_phi3_heating(il)
+            end select
+         end do
+         !$omp end parallel do
+         call io_write_image_part(file, [nleaf], [first], [n], value, status)
+      end do
+      call io_put_keyword(file,'EXTNAME',name,comment,status)
+    end subroutine write_triplet_image
+
   end subroutine hei_metastable_write
 
   subroutine hei_metastable_release()
-    call phi3_leaf_free()
-    call heat3_leaf_free()
-    if (shared_is_live(phi3_sum_owner(1))) call free_shared(phi3_sum_owner(1), phi3_sum)
-    if (allocated(phi3_path)) deallocate(phi3_path, heat3_path)
+    call free_grid_array(phi3_leaf)
+    nullify(phi3_pass, heat3_leaf)
   end subroutine hei_metastable_release
 
 end module hei_metastable_mod

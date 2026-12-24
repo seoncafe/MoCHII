@@ -56,7 +56,7 @@ module raytrace_amr_mod
   !--- the ionizing and infrared transport its walk ends as FLIGHT_LOST, so
   !--- its remaining weight enters the energy totals as lost, not escaped.
   integer, parameter :: MAX_WALK_STEPS = 20000000
-  integer :: slab_walk_kills = 0
+  integer(int64) :: slab_walk_kills = 0_int64
   !--- Failure detector of par%diffuse_launch = 'absorption_reemission': the
   !--- interactions one packet history may take (photon%nevent) before the
   !--- run is stopped (history_event_limit).  An interaction keeps the
@@ -83,8 +83,9 @@ contains
     use define
     use mpi
     implicit none
-    integer :: ierr, total
-    call MPI_ALLREDUCE(slab_walk_kills, total, 1, MPI_INTEGER, MPI_SUM, &
+    integer :: ierr
+    integer(int64) :: total
+    call MPI_ALLREDUCE(slab_walk_kills, total, 1, MPI_INTEGER8, MPI_SUM, &
                        MPI_COMM_WORLD, ierr)
     if (mpar%p_rank == 0 .and. total > 0) write(*,'(a,i0,a)') &
        ' WARNING: ', total, ' packet(s) hit the slab max-step guard '// &
@@ -464,7 +465,9 @@ contains
     do while (photon%inside)
       nstep = nstep + 1
       if (nstep > MAX_WALK_STEPS) then
-        photon%inside = .false.;  slab_walk_kills = slab_walk_kills + 1
+        photon%inside = .false.
+        !$omp atomic update
+        slab_walk_kills = slab_walk_kills + 1_int64
         flight_end = FLIGHT_LOST;  exit
       end if
       icell = leaf_cell(il)
@@ -567,7 +570,8 @@ contains
     do
       nstep = nstep + 1
       if (nstep > MAX_WALK_STEPS) then
-        slab_walk_kills = slab_walk_kills + 1
+        !$omp atomic update
+        slab_walk_kills = slab_walk_kills + 1_int64
         flight_end = FLIGHT_LOST
         exit
       end if
@@ -679,7 +683,8 @@ contains
     do
       nstep = nstep + 1
       if (nstep > MAX_WALK_STEPS) then
-        slab_walk_kills = slab_walk_kills + 1
+        !$omp atomic update
+        slab_walk_kills = slab_walk_kills + 1_int64
         flight_end = FLIGHT_LOST
         exit
       end if
@@ -746,7 +751,9 @@ contains
     do
       nstep = nstep + 1
       if (nstep > MAX_WALK_STEPS) then
-        photon%inside = .false.;  slab_walk_kills = slab_walk_kills + 1
+        photon%inside = .false.
+        !$omp atomic update
+        slab_walk_kills = slab_walk_kills + 1_int64
         flight_end = FLIGHT_LOST;  exit
       end if
       il  = 1 + ix + nx*(iy + ny*iz)
@@ -830,7 +837,10 @@ contains
     do
       nstep = nstep + 1
       if (nstep > MAX_WALK_STEPS) then
-        slab_walk_kills = slab_walk_kills + 1;  complete = .false.;  exit
+        !$omp atomic update
+        slab_walk_kills = slab_walk_kills + 1_int64
+        complete = .false.
+        exit
       end if
       il  = 1 + ix + nx*(iy + ny*iz)
       a   = minloc(tmax, dim=1)
@@ -900,7 +910,10 @@ contains
     do
       nstep = nstep + 1
       if (nstep > MAX_WALK_STEPS) then
-        slab_walk_kills = slab_walk_kills + 1;  complete = .false.;  exit
+        !$omp atomic update
+        slab_walk_kills = slab_walk_kills + 1_int64
+        complete = .false.
+        exit
       end if
       icell = leaf_cell(il)
       call amr_cell_exit(icell, x, y, z, kx, ky, kz, t_exit, iface)

@@ -364,8 +364,8 @@ diagnostic $J_\nu$ tally only. & Up to 10,240 bins;
 a fixed number of packets is launched at every frequency and packet energy
 follows the source spectrum. \\
 
-Parallel model & Packet decomposition and shared-memory grid arrays; one
-full grid copy per node. & Spatial domain decomposition; packets crossing
+Parallel model & Packet decomposition; one full grid copy in each
+process. & Spatial domain decomposition; packets crossing
 blocks are synchronized through MPI. \\
 
 Gas microphysics & Modern, provenance-bearing data for stages I--VII of
@@ -656,7 +656,7 @@ itself, with packets shipped between ranks in batched stacks, plus extra
 ranks assigned as duplicates of busy domains apportioned by measured packet
 crossings (\code{loadbalance\_mod.F90}:16--219), and OpenMP threads the
 equilibrium solve over cells (\code{:3855--3864}).  \MoCHII{} distributes only
-transport and keeps one grid copy per node; \Torus{} distributes the state.
+transport and keeps one grid copy in each process; \Torus{} distributes the state.
 
 Convergence is a nested pair: an inner alternation of ionization and thermal
 solves until both change by less than $1\%$ in every subcell, and an outer
@@ -741,7 +741,7 @@ plus face-neighbor jump \\
 
 Parallel model & serial & OpenMP + MPI over packets, grid replicated &
 MPI over the grid with load-balancing ranks, OpenMP over cells & MPI over
-packets, shared-memory grid per node \\
+packets, full grid in each process \\
 
 Diffuse field & explicit, case A, four He channels & the same scheme,
 opt-in, default off & transported by default; \code{caseB} is a constant
@@ -1224,11 +1224,11 @@ counts.  At large $N_\nu$, packet count, and MPI task count, communication
 can dominate.
 
 \MoCHII{} decomposes packets rather than space.  The octree and leaf fields
-reside in MPI-3 shared memory, so ranks on one node share one copy; each
-node nevertheless holds a complete grid.  Ranks transport independent
+are held complete by every process (up to v1.20 the ranks of one node
+shared one copy in MPI-3 shared memory).  Ranks transport independent
 packets and reduce the accumulated radiation tally at the end of a pass.
 This minimizes packet communication and is well matched to Monte Carlo
-transport, but the requirement of a full grid on each node ultimately
+transport, but the requirement of a full grid in each process ultimately
 limits the largest possible AMR problem.  Thus the scaling comparison is not
 one-sided: \MoCHII{} should normally scale more cleanly in packet number,
 whereas \Mthree{} can distribute spatial memory more aggressively.
@@ -1426,8 +1426,8 @@ two-photon, opt-in & none in this tree; $\Te$ from the internal energy \\
 
 \MoCHII{} & chain for the metals; hydrogen's balance solved for its root in
 $u=\ln(n_{\rm HII}/n_{\rm HI})$ at each $\nelec$ rather than substituted
-into & separate & \textbf{yes}, metal--H and He--H & yes, default on, damped fixed
-point & yes, all shells, default on & ground continua and free--free
+into & separate & \textbf{yes}, metal--H and He--H & yes, default on, fixed point
+with secant steps & yes, all shells, default on & ground continua and free--free
 transported, no lines & outer Brent root find in
 $\log\Te$ \\
 \end{longtable}
@@ -1627,7 +1627,7 @@ solves
           \sum_i (i-1)\,f_i(\nelec)
  \label{eq:metalne}
 \end{equation}
-with the same damped iteration and tolerance as the H/He closure.  The reason
+with the same steps and tolerance as the H/He closure.  The reason
 is recorded at \code{:950--953} and is worth restating, because the cheaper
 choice is wrong for a specific physical reason rather than merely
 inaccurate: evaluating the metal sum once at the H/He-only electron density
@@ -2857,7 +2857,7 @@ is read as a transport or geometry error.
 \section{Software architecture and maintainability}
 
 \MoCHII{} uses Fortran modules, allocatable leaf arrays, a single namelist,
-MPI-3 shared memory, HDF5/FITS sections, and a data-driven species
+MPI, HDF5/FITS sections, and a data-driven species
 registry.  New atomic products are generated offline by Python tools and
 carry machine-readable provenance.  A new ion normally requires no new
 solver code.  The transport, ion balance, thermal balance, lines, dust,
@@ -3849,7 +3849,7 @@ Monte Carlo transport engine does little to help.
 
 \MoCHII{}'s iteration loop transports Monte Carlo packets, tallies the
 cell radiation field, solves the \emph{equilibrium} ionization and thermal
-balance in each cell (\code{solve\_ion\_cell}: a damped fixed point on
+balance in each cell (\code{solve\_ion\_cell}: a fixed point on
 $\nelec$ with a Brent root find on $\Te$), refreshes the opacity, and repeats
 until converged.  The state solver is therefore a \emph{root finder}:
 given the rates it returns the steady state.  It integrates no

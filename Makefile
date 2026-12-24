@@ -80,7 +80,13 @@ LDFLAGS = $(extra) $(FFLAGS) -lcfitsio -L/usr/local/lib $(SEDUST_LIB) $(HDF5_LIB
 .SUFFIXES: .f .f90 .o
 
 $(SRCDIR)/%.o: $(SRCDIR)/%.f90
-	$(FC) $(FFLAGS) $(MODFLAG) -c -o $@ $<
+	$(FC) $(FFLAGS) $(OMPFLAG) $(MODFLAG) -c -o $@ $<
+
+# The lock of a cell is written in C (acquire/release operations, pause).
+C_OBJECTS = $(SRCDIR)/cell_lock_add.o
+CFLAGS = -O3 -std=gnu99
+$(C_OBJECTS): $(SRCDIR)/%.o: $(SRCDIR)/%.c
+	$(CC) $(CFLAGS) -c -o $@ $<
 
 OBJS	= \
 	define.o \
@@ -90,11 +96,14 @@ OBJS	= \
 	utility.o \
 	photon_schedule_mod.o \
 	grain_model_mod.o \
-	memory_mod_mpi.o \
+	grid_array_mod.o \
+	rank_sum_mod.o \
+	cell_blocks_mod.o \
 	mathlib.o \
 	fitsio_mod.o \
 	hdf5io_mod.o \
 	iofile_mod.o \
+	leaf_image_mod.o \
 	read_mod.o \
 	physics_amr_mod.o \
 	octree_mod.o \
@@ -118,6 +127,8 @@ OBJS	= \
 	free_free_mod.o \
 	recomb_continuum_mod.o \
 	nlevel_mod.o \
+	level_population_table_mod.o \
+	metal_h_impact_mod.o \
 	nlevel_cooling_mod.o \
 	cooling_mod.o \
 	gas_state_mod.o \
@@ -163,10 +174,10 @@ OBJECTS = $(patsubst %.o, $(SRCDIR)/%.o, $(OBJS))
 # settings are unchanged so ordinary incremental builds remain incremental.
 BUILD_CONFIG = $(SRCDIR)/.build_configuration
 $(BUILD_CONFIG): FORCE
-	@printf '%s\n' '$(FC)' '$(FFLAGS)' '$(MODFLAG)' '$(OMPFLAG)' > $@.tmp
+	@printf '%s\n' '$(FC)' '$(FFLAGS)' '$(MODFLAG)' '$(OMPFLAG)' '$(CC)' '$(CFLAGS)' > $@.tmp
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
-$(OBJECTS): $(BUILD_CONFIG)
+$(OBJECTS) $(C_OBJECTS): $(BUILD_CONFIG)
 
 FORCE:
 
@@ -190,8 +201,8 @@ default: clean
 # The SEDust archive is linked in, so a rebuilt archive must relink the
 # executable; objects compiled against its modules are rebuilt by `make`
 # (clean + full build) after a change of the SEDust module interfaces.
-MoCHII.x: $(OBJECTS) $(SEDUST_LIB)
-	$(FC) -o $@ $(OBJECTS) $(LDFLAGS)
+MoCHII.x: $(OBJECTS) $(C_OBJECTS) $(SEDUST_LIB)
+	$(FC) -o $@ $(OBJECTS) $(C_OBJECTS) $(LDFLAGS)
 
 clean:
 	# Module files belong in $(SRCDIR) (set by MODFLAG); remove stale legacy

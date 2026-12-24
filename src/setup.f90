@@ -75,12 +75,6 @@ contains
   !--- MPI-related parameters (identical to MoCafe).
   call MPI_COMM_SIZE(MPI_COMM_WORLD, mpar%nproc, ierr)
   call MPI_COMM_RANK(MPI_COMM_WORLD, mpar%p_rank, ierr)
-  call MPI_COMM_SPLIT_TYPE(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, mpar%p_rank, &
-                           MPI_INFO_NULL, mpar%hostcomm, ierr)
-  call MPI_COMM_RANK(mpar%hostcomm, mpar%h_rank, ierr)
-  call MPI_COMM_SIZE(mpar%hostcomm, mpar%h_size, ierr)
-  call MPI_COMM_SPLIT(MPI_COMM_WORLD, mpar%h_rank, mpar%p_rank, mpar%SAME_HRANK_COMM, ierr)
-  call MPI_COMM_SIZE(mpar%SAME_HRANK_COMM, mpar%SAME_HRANK_NPROC, ierr)
 
   !--- MoCHII grids: 'amr' (octree) or 'car' (single-level Cartesian, raster
   !--- order; 'uniform' is accepted as a backward-compatible alias).  Either
@@ -888,9 +882,9 @@ contains
      write(*,'(a)')     ''
      write(*,'(3a)')    '+++++ MoCHII: ',trim(model_infile),' +++++'
      write(*,'(2a)')    ' >>> START @ ', get_date_time()
-     !--- how the photon indices are split over the ranks: .false. = static
-     !--- cyclic, .true. = rank 0 serves batches on demand.
-     write(*,'(a,l14)') 'Master-slave scheduling   : ', par%use_master_slave
+     !--- how the photon indices of a rank are split over its threads:
+     !--- .false. = cyclic, .true. = each thread claims the next batch.
+     write(*,'(a,l14)') 'Thread batches            : ', par%use_master_slave
      write(*,'(a,i14)') 'Total ionizing photons    : ', par%nphotons
      if (par%add_fuv) then
         write(*,'(2a)')    'FUV sampling              : ', trim(par%fuv_sampling)
@@ -1516,7 +1510,7 @@ contains
   use random, only : init_random_seed
   use qmc_mod, only : qmc_setup
   implicit none
-  !--- Initialize Random Number Generator
+  !--- Seed all packet streams once. Sobol launches also use MT for interactions.
   call init_random_seed(par%iseed)
   !--- Quasi-random launch generator (used only when launch_sequence='sobol').
   call qmc_setup(par%qmc_seed)

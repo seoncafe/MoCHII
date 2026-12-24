@@ -21,18 +21,37 @@ module gaunt_vh14_mod
   integer  :: ng = 0, nu_ = 0
   real(kind=wp) :: lg0, lu0, dstep
   real(kind=wp), allocatable :: gtab(:,:)               ! (ng, nu_)
+  logical :: table_ready = .false.                      ! set last: the table is complete
 
 contains
 
   !=========================================================================
+  ! Load the table on the first call.  That call can come from a parallel
+  ! region (free_free_gaunt in a loop over cells): one thread reads it, the
+  ! others wait, and none uses it before it is complete.
+  !=========================================================================
   subroutine gaunt_vh14_setup()
+    implicit none
+    logical :: is_ready
+    !$omp atomic read acquire
+    is_ready = table_ready
+    if (is_ready) return
+    !$omp critical (gaunt_vh14_load)
+    if (.not. table_ready) then
+       call gaunt_vh14_read()
+       !$omp atomic write release
+       table_ready = .true.
+    end if
+    !$omp end critical (gaunt_vh14_load)
+  end subroutine gaunt_vh14_setup
+
+  subroutine gaunt_vh14_read()
     use mpi
     use utility, only : abort_run
     implicit none
     character(len=256) :: line
     integer :: unit, ios, ierr, iu, magic
 
-    if (ng > 0) return
     open(newunit=unit, file=trim(par%data_dir)//'/gauntff_vh14.dat', &
          status='old', iostat=ios)
     if (ios /= 0) call abort_run('par%gaunt_vh14 needs ' // &
@@ -59,7 +78,7 @@ contains
     if (mpar%p_rank == 0) write(*,'(a,i4,a,i4,a)') &
        ' GFF: van Hoof et al. (2014) Gaunt table loaded (', ng, ' x', &
        nu_, ' grid)'
-  end subroutine gaunt_vh14_setup
+  end subroutine gaunt_vh14_read
 
   subroutine read_noncomment(unit, line)
     integer,          intent(in)  :: unit

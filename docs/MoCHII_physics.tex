@@ -115,7 +115,7 @@ charge-exchange runs) keep their m11 values, marked as such.
 %==========================================================================
 \section{Scope and design rules}
 MoCHII copies validated modules from MoCafe v2.00 (octree, event-driven
-traversal, MPI shared memory, HDF5/FITS I/O) and adds gas microphysics
+traversal, HDF5/FITS I/O) and adds gas microphysics
 under three design rules:
 (1) \emph{atomic data are fitted offline, evaluated online} --- the Python
 fitting code under \code{tools/fitting/} is the auditable source of every
@@ -2359,7 +2359,7 @@ The cell solves are divided cyclically over all ranks of
 \code{gas\_leaf\_owner\_\allowbreak stride}); each rank solves its own leaves from the
 reduced estimators and stores each leaf's new state over the old one once the
 change measures of the leaf are formed (a leaf's solve reads no other leaf);
-\code{gas\_state\_update\_end} then exchanges the leaves between nodes, so
+\code{gas\_state\_update\_end} then sends the solved leaves to all ranks, so
 all ranks hold the same state and agree on convergence (until 2026-09-26
 every node repeated all leaves of the thermal solve, and the fixed-$T_e$
 solve ran on one rank of each node).  Under-relaxation on $x$
@@ -2657,8 +2657,9 @@ case-A/B recombination rates,
 $\xHI = \alpha n_e/(R_{\rm HI} + \alpha n_e)$ and the He stage chain
 $n_{i+1}/n_i = R_i/(\alpha_{i+1} n_e)$, closed by
 $n_e = n_{\rm H}[x_{\rm HII} + y_{\rm He}(x_{\rm HeII} +
-2x_{\rm HeIII})]$ and solved by a damped fixed point on $n_e$ (mixing
-$\tfrac12$, converged at $10^{-10}$, $\leq 200$ iterations).  The helium
+2x_{\rm HeIII})]$ and solved by a fixed point on $n_e$ (secant steps,
+\code{next\_electron\_density}, below; converged at $10^{-10}$, $\leq 200$
+iterations).  The helium
 fractions come from the stage ratios, $x_{\rm HeI} = 1/(1 + r_1 + r_1 r_2)$,
 $x_{\rm HeII} = r_1 x_{\rm HeI}$, $x_{\rm HeIII} = r_2 x_{\rm HeII}$, so each
 has full relative precision, and all three are carried and stored
@@ -2710,10 +2711,10 @@ stage chain that produces the metal electrons
 (\code{species\_metal\_sums}) and read the same cached coefficients the
 cascade reads, so the charge each reaction moves is conserved in the
 reacting pair by construction rather than to a tolerance; the gate
-\code{tests/charge\_exchange/} forms all 29 active reactions from both
-sides and finds them equal to $6\times10^{-16}$ relative.  The stage
-densities are taken from the previous iterate of the $n_e$ fixed point,
-since they depend on $n_{\rm HI}$ and $n_{\rm HII}$ themselves.  The
+\code{tests/charge\_exchange/} forms all 45 active reactions from both
+sides and finds them equal to $4\times10^{-16}$ relative.  The stage
+densities depend on $n_{\rm HI}$ and $n_{\rm HII}$ themselves, and are
+evaluated again at every trial state of hydrogen's balance.  The
 value \code{'metal\_only'} keeps the charge exchange in the metal cascade
 alone --- the earlier bookkeeping, which does not conserve charge --- and
 is retained only to reproduce the recorded gates.
@@ -2768,7 +2769,22 @@ method changed the path to the root and not the root.  Extrapolating the
 $n_e$ sequence instead --- Aitken --- was tried and made the pass count
 worse, because a jump in one component leaves the rest of the coupled state
 off the slow manifold; that is recorded with its measurements in
-\code{md/ION\_BALANCE\_CONVERGENCE\_PLAN.md}.
+\code{md/ION\_BALANCE\_CONVERGENCE\_PLAN.md}.  That test preceded the
+root in hydrogen's balance, which removed the slow component.
+
+\emph{Steps in $n_e$} (since 2026-12-23).  With
+$D(n_e) = n_e^{\rm bal}(n_e) - n_e$, the electrons of the stages balanced at
+$n_e$ less $n_e$ itself, the next iterate is the zero of the secant through
+the last two passes.  The mean of $n_e$ and $n_e^{\rm bal}$, the only step
+until then, is kept for the first pass, for a secant slope outside
+$[-100,-0.05]$, after a step that did not halve $|D|$, and after 20 passes.
+The mean halves the error in each pass; the secant reaches the same root in
+fewer passes.  The metal electrons and exchange sums of a pass are those of
+the hydrogen balance solved in that pass, not of the pass before.  In a $128^3$ cloud
+with five metals, the passes in one temperature trial fell from 29 to 8, and
+the gas solve of one iteration, with the two changes described below, from
+57--77 to 23--27~s on 72 threads; $T_e$ agrees to $5\times10^{-6}$ in every
+leaf.
 
 \emph{The unknown is the ratio, not the fraction} (since 2026-09-26,
 \code{hydrogen\_ionization\_balance}).  A root in $\xHI$ cannot resolve
@@ -2804,13 +2820,22 @@ The balance is now solved for $u = \ln(n_{\rm HII}/n_{\rm HI})$, with
   \label{eq:hbalance-u}
 \end{equation}
 where $R^{\rm in}$, $R^{\rm out}$ collect every exchange (metal sums at the
-trial state; He--H and Penning terms lagged) and $s$ the on-the-spot
+trial state, in the form of Eq.~\ref{eq:hbalance-net}; He--H and Penning
+terms lagged) and $s$ the on-the-spot
 cascades only H$^0$ absorbs.  Both fractions come out to full relative
-precision; nothing in $G$ cancels against the terms, so only the four digits
-of the exchange balance are lost; and $G = u - u^\ast$ for constant rates,
+precision; no terms of $G$ cancel; and $G = u - u^\ast$ for constant rates
+and $s=0$,
 so a unit-slope step from the previous iterate's $u$ lands on the root
 before Illinois takes over inside the bracket (searched outward from there,
-within $|u| \le 700$).  $x_{\rm HII}$ is carried beside $\xHI$ through the
+within $|u| \le 700$).  The search ends when the secant through the last two
+trials places the root within $10^{-12}$ in $u$, or at the rounding of $G$
+($10^{-14}$).  The step in $u$ is tested because the slope of $G$ is not
+known beforehand: with the whole exchange sums $G$ rose far more slowly than
+$u$ where the near-resonant exchange sets the balance, and ending at
+$|G| \le 10^{-12}$ left relative errors up to $2\times10^{-4}$ in
+$x_{\rm HII}$ where it is below $10^{-10}$.  The metal stage fractions of a trial are
+products of the rate ratios, and are formed from logarithms only where a
+product would leave $10^{\pm140}$.  $x_{\rm HII}$ is carried beside $\xHI$ through the
 cell solve and stored with it (\code{gas\_xHII}, the \code{x\_HII}
 dataset), and everything that needs $n_{\rm HII}$ --- the metal stage
 fractions written and used for the packet opacity, the cooling, the
@@ -2838,6 +2863,40 @@ sit at their root, $n_e/n_{\rm H} = 7.5\times10^{-19}$ to $10^{-12}$
 front reproduce the charge of their written stages to $2.6\times10^{-11}$.
 No final cell solve reaches the 200-pass cap (the largest exit step is
 $10^{-10}$), and the thermal solve takes the same time.
+
+\emph{The exchange sums of $G$} (since 2026-12-23).  Let $i$ and $i+1$ be the
+two stages of a metal that an exchange with hydrogen connects, with
+coefficients $k^{\rm ion}$ ($\mathrm{X}^{i}+\mathrm{H}^+$) and $k^{\rm rec}$
+($\mathrm{X}^{i+1}+\mathrm{H}^0$), $I$ the rate of ionization of stage $i$ by
+photons and electrons, and $R$ the rate of recombination of stage $i+1$ with
+electrons.  The metal's own balance,
+$n_i\,(I + n_{\rm HII}k^{\rm ion}) = n_{i+1}\,(R + n_{\rm HI}k^{\rm rec})$, turns
+the net rate $n_{\rm HII}k^{\rm ion}n_i - n_{\rm HI}k^{\rm rec}n_{i+1}$ into
+$n_{\rm HII}R^{\rm in} - n_{\rm HI}R^{\rm out}$ with
+\begin{equation}
+  R^{\rm in} = \sum k^{\rm ion} n_i\,
+               \frac{R}{R + n_{\rm HI}k^{\rm rec}}, \qquad
+  R^{\rm out} = \sum k^{\rm rec} n_{i+1}\,
+               \frac{I}{I + n_{\rm HII}k^{\rm ion}} .
+  \label{eq:hbalance-net}
+\end{equation}
+The root is that of Eq.~(\ref{eq:hbalance-cx}); this is hydrogen's balance
+added to those of the metals, with the common part of the two exchange
+directions removed before anything is evaluated.  No term is negative, and a transition
+whose total rate is zero contributes nothing.
+The factor is small where exchange outruns the other processes of the metal,
+as for O$^0$, and near one where it does not, as for carbon ionized by
+far-ultraviolet light; adding the balances numerically would lose digits in
+the second case, as the whole sums do in the first.  With the whole sums,
+used until then, the balance had no usable digits left in gas almost without
+ionization: with oxygen as the only metal, $x_{\rm HII}$ could stay at its
+starting value where the solution lies below $10^{-10}$, and was off by up to
+$5\times10^{-5}$ of itself between $10^{-10}$ and $10^{-5}$; with C, N, O, Ne
+and S together the error was at most $4.5\times10^{-8}$.  Against a solution
+with 113-bit arithmetic, 1280 cell solves with these five metals are within
+$1.5\times10^{-10}$, and 1272 with oxygen alone within $10^{-8}$ except at
+$x_{\rm HII} \sim 10^{-66}$, where the 113-bit reference itself loses its
+digits and a solution with 110 decimal digits is met to $7\times10^{-15}$.
 
 \emph{Helium--hydrogen charge exchange} (\code{par\%helium\_charge\_exchange},
 default on; rates in \S\ref{sec:cx}).  With $k_{21}$, $k_{12}$, $k_{32}$,
@@ -3090,8 +3149,25 @@ plus its cooling and $n$-level files.
 I--VII (\code{ELEMENT <el> Z 7} in its file): 77 stages and 66
 transitions, all written by \code{tools/fitting/make\_element\_data.py}.
 Each transition reaches the opacity, the packet rates, the heating, the
-MPI sums and the outputs (\code{rates.h5} carries 7-stage fraction and
-6-transition rate axes).  Only the next stage is connected, so an element
+MPI sums and the outputs.  Since v1.30 a run keeps only the stages it can
+reach, the first $s$ stages with $s$ the lowest stage for which (i) the
+ionization potential is not below \code{eion\_max}, (ii) there is no charge
+exchange with H$^+$, and (iii) electrons do not carry it further: without
+photons the balance of $s$ and $s+1$ gives, for $n_e>0$,
+\[
+ \frac{n_{s+1}}{n_s} = \frac{C_s}{\alpha_{s+1}^{\rm RR} + \alpha_{s+1}^{\rm DR}
+ + k_{\rm CX}\,n_{\rm HI}/n_e}
+ \le \frac{C_s}{\alpha_{s+1}^{\rm RR} + \alpha_{s+1}^{\rm DR}} ,
+\]
+and both this limit and its product with $\Lambda_{s+1}/\Lambda_s$, the ratio
+of the line cooling coefficients at low density, must be below 0.001 at
+temperatures 0.02~dex apart from \code{te\_min} to the highest of the run, which
+is \code{te\_max} or a hotter start, or at \code{te\_fixed}
+(\code{species\_mod::last\_stage\_needed}).  In gas above the critical densities
+of stage $s$ the ratio of the cooling can be larger.  A stage with a
+requested line is always kept.  For a 54.4~eV band the value for O\,\textsc{iii} is
+$6.7{\times}10^{-5}$ at $4{\times}10^4$~K and $1.3{\times}10^{-3}$ at $5{\times}10^4$~K, where
+O\,\textsc{iv} is therefore kept.  Only the next stage is connected, so an element
 whose last carried stage could be ionized further would lose that charge:
 setup refuses a band (\code{eion\_max}) above the ionization potential of
 the stage-VII ion of any element present, Cl\,\textsc{vii} 114.2,
@@ -4152,10 +4228,15 @@ the probability that the 584~\AA{} photon ends up ionizing hydrogen
 (\code{hei\_584\_ionizes\_H} in \code{hei\_cascade\_mod}). At positive neutral
 He density its trapped-line limit is $p_{584}\to0$ when neutral H vanishes.
 The formal limit $p_{584}\to1$ as neutral He vanishes lies outside this
-closure. MoCHII tests the profile-mean He resonance optical depth across the
-emitting leaf. Below unity it lets the line escape the local resonance.
-The transported continuum propagates that escaping line with its normal
-opacities. The on-the-spot continuum omits escaping power. The direct
+closure. With the transported continuum MoCHII tests the profile-mean He
+resonance optical depth across the emitting leaf. Below unity it lets the line
+escape the local resonance and propagates it with its normal opacities. On the
+spot every photon is absorbed where it is made, and Eq.~(\ref{eq:hei-584})
+holds in every leaf. Until 2026-12-23 the on-the-spot continuum dropped the
+photons of a leaf below that limit. A leaf near the limit then had no solution:
+the source of one side of the limit led to the neutral fractions of the other
+side, and the cell solve alternated between two states about 1\% apart in
+$\xHI$ (1 to 4 leaves of 32\,768 in a run with a $10^5$~K star). The direct
 2.06~$\mu$m decay without trapping is negligible in this approximation.
 
 For the trapped branch, let $R_{1P}$ be the rate density feeding $2^1$P,
@@ -4504,10 +4585,8 @@ started with every metal in its lowest stages and $\Phi_3 = 0$.  Every
 other dependent array is recreated (the band opacity, tallies, diffuse
 tables, rate arrays --- the last was the one initially missed, an
 allocate-once array that faulted when $n_{\rm leaf}$ grew).  All ranks
-rebuild identically from the shared state, and the old grid's
-shared-memory windows are \emph{recycled}: \code{destroy\_shared\_mem}
-(the collective counterpart of \code{create\_shared\_mem}) frees the 19
-old windows right after the remap --- the old tree's last reader --- so
+rebuild identically from the same state, and \code{free\_grid\_array}
+frees the arrays of the old grid right after the remap --- the old tree's last reader --- so
 repeated
 re-refinement neither leaks nor holds old and new grids in memory
 simultaneously.
@@ -5220,6 +5299,24 @@ transition is included ([O\,\textsc{i}] 63/145\,$\mu$m, [C\,\textsc{i}]
 and the emitted line, which is solved on the full atom, agree to that
 precision.
 
+In v1.30 the thermal balance reads the increment from a table made at the
+start (\code{metal\_h\_impact\_mod}): $[P(e+{\rm H}) - P(e)]/n_{\rm HI}$ of the
+full atom at steps of 0.02~dex in $T$ (\code{te\_min} to \code{te\_max}) and
+0.05~dex in $n_e$ and $n_{\rm HI}$ ($10^{-5}$ and $10^{-3}$ to
+$10^4$~cm$^{-3}$), interpolated in the three logarithms.  The table value
+is interpolated in its logarithm where the eight values around a state are
+positive, and linearly otherwise.  Below the lowest densities
+the value at the limit is used, where it hardly depends on them;
+above $10^4$~cm$^{-3}$ the increment is solved as described above.  At
+200,000 states drawn evenly in the logarithms and at the 8.4 million cell
+states of a $128^3$ run, the total cooling changes by at most 0.0242 and
+0.0114~per cent.  The four thermal solves of that run took 401 instead of
+735~s, and the table 10~s.  In a run that has not converged such small changes
+grow from pass to pass in single cells, as they do with a slightly different
+tolerance of the temperature solve or another seed; no integrated line changed
+by more than the larger of its changes in these two control runs (at most 1.6,
+against 3.7 and 2.1~per cent).
+
 The term it replaces was physically wrong in four ways.  Only
 [C\,\textsc{ii}] 158 and [O\,\textsc{i}] 63\,$\mu$m had it, as a separate
 two-level formula; C\,\textsc{i} had no hydrogen impact at all.  The
@@ -5284,7 +5381,20 @@ synthesis, each with its full atom (the thermal balance always uses the
 full atoms); each needed ion is solved once in each emitting leaf (one
 solve gives both the integrated luminosities and the maps), reusing the
 electron-collision and radiative rate matrices while consecutive leaves
-share the same $T_e$, with metal stage fractions taken from the
+share the same $T_e$.  When the leaves outnumber the points of a table over
+their range of $T_e$ and $n_e$ (0.01~dex in $T_e$, 0.1~dex in $n_e$), the
+atom is solved at those points instead, and $\ln(n_u/n_e)$ of the upper
+levels is interpolated by cubic polynomials in $\log T_e$ and $\log n_e$
+(\code{level\_population\_table\_mod}).  For the levels that emit more than
+$10^{-6}$ of the ion's line power, the error against the direct solution is
+of order $10^{-5}$ ($10^2$--$10^6$~K, $10^{-24}$--$10^{10}$~cm$^{-3}$;
+\code{tests/level\_population\_table}).  Within 0.01~dex of a temperature
+where the collision strengths of the source have a kink or a step it reaches
+$9\times10^{-4}$ for the CHIANTI atoms and $1.3\times10^{-2}$ for N\,\textsc{i}
+of \code{mocassin\_v2}.
+Atoms with atomic-hydrogen impact (C\,\textsc{i}, C\,\textsc{ii},
+O\,\textsc{i}) depend on $n_{\rm HI}$ too and are always solved in each leaf.
+Metal stage fractions are taken from the
 published state.  With \code{par\%emis\_output}, cached upper-level
 populations are gathered to rank~0 with one contribution for each leaf
 for the maps after the luminosity sum. Explicit and built-in

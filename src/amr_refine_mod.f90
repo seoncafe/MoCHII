@@ -25,9 +25,8 @@ module amr_refine_mod
 !     coarsened back together, which is what refine_lbase does away from
 !     the front.  Every event prints
 !     the before/after integrals and aborts if one of them moved.
-! All ranks build identical trees from the shared state; the shared-memory
-! windows of the OLD tree and gas state are freed before the rebuild
-! (step 4b), and their slots are reused (memory_mod_mpi).  Call between
+! All ranks build identical trees from the same state; the arrays of the OLD
+! tree and gas state are freed before the rebuild (step 4b).  Call between
 ! iterations, after the equilibrium
 ! update; the caller continues with the refilled opacity and a fresh tally.
 !---------------------------------------------------------------------------
@@ -46,7 +45,8 @@ module amr_refine_mod
   logical,       allocatable :: front(:)
 
   !--- new leaf list (grown dynamically)
-  integer :: nnew = 0, nmax = 0
+  integer :: nnew = 0
+  integer(int64) :: nmax = 0_int64   ! capacity, including space for new leaves
   real(kind=wp), allocatable :: nx_(:), ny_(:), nz_(:)
   integer,       allocatable :: nlev_(:)
 
@@ -54,7 +54,6 @@ contains
 
   !=========================================================================
   subroutine amr_refine_front()
-    use mpi
     use gas_opacity_mod, only : gas_opacity_setup
     use jtally_mod,      only : jtally_ion_resize
     use ion_score_mod,   only : ion_score_resize
@@ -71,7 +70,7 @@ contains
     real(kind=wp), allocatable :: s_nH(:), s_x1(:), s_x1p(:), s_x2(:), &
                                   s_x3(:), s_x4(:), s_ne(:), s_te(:), s_rk(:)
     real(kind=wp) :: half, xr, dx
-    integer :: il, jl, icell, jcell, iface, nold, nfront, ierr, ie, nst
+    integer :: il, jl, icell, jcell, iface, nold, nfront, ie, nst
     !--- photoionization rates (rate, leaf), old grid and new grid
     type :: rate_pair
        real(kind=wp), allocatable :: old(:,:), new(:,:)
@@ -109,8 +108,8 @@ contains
     end do
     nfront = count(front)
 
-    !--- 2. snapshot the old tree topology (local copies; the shared arrays
-    !---    stay alive but we avoid touching them mid-rebuild)
+    !--- 2. snapshot the old tree topology (local copies; the arrays of the
+    !---    grid are released before the rebuild)
     allocate(old_cx(amr_grid%ncells), old_cy(amr_grid%ncells), &
              old_cz(amr_grid%ncells), old_ch(amr_grid%ncells), &
              old_children(8, amr_grid%ncells), old_ileaf(amr_grid%ncells))
@@ -122,7 +121,7 @@ contains
     old_ileaf    = amr_grid%ileaf(1:amr_grid%ncells)
 
     !--- 3. build the new leaf list
-    nnew = 0;  nmax = max(2*nold, 1024)
+    nnew = 0;  nmax = max(2_int64*nold, 1024_int64)
     allocate(nx_(nmax), ny_(nmax), nz_(nmax), nlev_(nmax))
     call rec_build(0.0_wp, 0.0_wp, 0.0_wp, half, 0)
 
@@ -170,16 +169,10 @@ contains
     call conservation_report(nold, half, s_nH, s_x1, s_x1p, s_x2, s_x3, &
                              s_x4, s_ne, s_te, s_rk)
 
-    !--- 4b. recycle the OLD grid's shared-memory windows: nothing below
-    !--- reads the old tree or state (everything needed is in the local
-    !--- old_*/s_* copies), so free them BEFORE the rebuild — collective,
-    !--- every rank runs this routine.  Without the recycling every
-    !--- re-refinement leaks a full grid's shared memory until finalize.
-    !--- jtally_ion_resize recreates the private scores and shared spectral result.
+    !--- 4b. release the arrays of the OLD grid: nothing below reads the old
+    !--- tree or state (everything needed is in the local old_*/s_* copies).
     call amr_release()
     call gas_state_release()
-    if (mpar%p_rank == 0) write(*,'(a)') &
-       ' AMR: recycled the shared-memory windows of the old grid'
 
     !--- 5. rebuild the octree + neighbors + rhokap
     call amr_build_tree(nx_(1:nnew), ny_(1:nnew), nz_(1:nnew), &
@@ -187,14 +180,17 @@ contains
                         -half, half)
     call amr_build_neighbors
     call amr_alloc_phys()
-    if (dust_opacity_used() .and. mpar%h_rank == 0) amr_grid%rhokap(1:nnew) = s_rk
-    call amr_opacity_sync()
+    if (dust_opacity_used()) amr_grid%rhokap(1:nnew) = s_rk
 
     !--- 6. recreate the gas state and dependent arrays
     call gas_state_recreate(nnew, s_nH, s_x1, s_x1p, s_x2, s_x3, s_x4, &
                             s_ne, s_te)
+    ! Resize clears the rates and marks them invalid: the first pass on this
+    ! grid uses explicit leaf emission in absorption_reemission.  The metal
+    ! rates and Phi_3 carried below serve the gas state only.
+    call ion_score_resize(nnew)
     !--- species BEFORE opacity: the stage-fraction refresh inside
-    !--- gas_opacity_fill reads the Gamma blocks at the NEW leaf count.
+    !--- gas_opacity_fill reads the metal rates at the NEW leaf count.
     if (par%use_metals) then
        call species_resize(nnew)
        do ie = 1, n_elements
@@ -204,18 +200,10 @@ contains
     end if
     call gas_opacity_setup()
     call jtally_ion_resize(nnew)
-    ! Resize invalidates raw H/He paths: the first pass on this grid
-    ! uses explicit leaf emission in absorption_reemission. Phi_3 below
-    ! serves the metastable state only and cannot validate those paths.
-    call ion_score_resize(nnew)
-    !--- Phi_3 after ion_score_resize, which clears the leaf rates; its
-    !--- heating is read only after the next transport, which sets both
+    !--- Phi_3 after ion_score_resize, which clears it; its heating is
+    !--- read only after the next transport, which sets both
     if (carry_phi3) then
-       block
-         real(kind=wp), allocatable :: zero(:)
-         allocate(zero(nnew));  zero = 0.0_wp
-         call hei_phi3_assign(phi3%new(1,:), zero)
-       end block
+       call hei_phi3_assign(phi3%new(1,:))
        deallocate(phi3%old, phi3%new)
     end if
 
@@ -556,10 +544,10 @@ contains
     integer,       allocatable :: tl(:)
     call move_alloc(nx_, tx);  call move_alloc(ny_, ty)
     call move_alloc(nz_, tz);  call move_alloc(nlev_, tl)
-    nmax = 2*nmax
+    nmax = 2_int64*nmax
     allocate(nx_(nmax), ny_(nmax), nz_(nmax), nlev_(nmax))
-    nx_(1:size(tx)) = tx;  ny_(1:size(ty)) = ty
-    nz_(1:size(tz)) = tz;  nlev_(1:size(tl)) = tl
+    nx_(1:size(tx, kind=int64)) = tx;  ny_(1:size(ty, kind=int64)) = ty
+    nz_(1:size(tz, kind=int64)) = tz;  nlev_(1:size(tl, kind=int64)) = tl
     deallocate(tx, ty, tz, tl)
   end subroutine grow_new
 

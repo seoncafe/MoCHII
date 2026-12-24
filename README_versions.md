@@ -1,7 +1,7 @@
 # MoCHII versions
 
 Each version adds the capability described below to the one before it. The
-atomic data and the gas and dust physics are the same in all three.
+atomic data and the gas and dust physics are the same in all four.
 
 ## v1.00
 
@@ -56,3 +56,44 @@ Adds a clump medium, selected with `grid_type = 'clump'`.
 - Limitation: a clump is a single zone, so the ionization structure inside
   an optically thick clump is not resolved. The output lists the H I optical
   depth of each clump at the Lyman edge to identify such clumps.
+
+## v1.30
+
+Meant for large grids (up to 1024^3 cells). It has the capabilities of v1.20
+and stores less for each cell; more of that is planned. v1.00,
+v1.10 and v1.20 are not reduced further.
+
+- MPI between nodes and OpenMP threads within a node: one process on a node,
+  with a thread for each core, holds one copy of every array over the cells.
+- Started from v1.20 on 2026-12-22. Done so far: the MPI-3 shared memory is
+  removed, every process holds the grid in ordinary memory, and OpenMP
+  threads divide both the calculations that go cell by cell (gas solves, metal
+  stages, diffuse emission, dust temperature, continuum, lines and the SEDust
+  emission spectrum) and the packets of the photon transport, which add to one
+  copy of the sums under a lock of the cell. Each further process on a node
+  adds another copy of the grid.
+  The path sums of a pass become the rates in the same array, and the local
+  584 A absorption is computed again instead of stored: with five metals at
+  256^3 the largest memory in a pass fell from 31.1 to 14.7 GiB, with H+He at
+  512^3 from 29.1 to 18.2 GiB.
+- Each metal keeps only the stages the run can reach, found from `eion_max`,
+  the highest temperature and the requested lines (54.4 eV, CHIANTI
+  data, at most 4e4 K and the default lines: C IV, N IV, O III, Ne III, S V). Output arrays of the fractions have as
+  many rows. The stage fractions are kept in real32. With five metals at 256^3
+  and 54.4 eV the largest memory in a pass fell from 14.7 to 7.4 GiB.
+- Output files are written, and a restart file is read, in parts: the largest
+  memory of a whole run of that case fell from 9.4 to 7.8 GiB. Use HDF5
+  (the default) for large grids; a `.fits.gz` file is held whole in memory.
+- All threads compress and expand the HDF5 arrays over the leaves, which are
+  stored with 24 significant bits (`round_output = F` for all bits; this storage
+  is in all four versions). At 1024^3 with H+He the rates file fell from 84 to
+  40 GB, and writing it from 60 to 8 minutes.
+- The metal cooling by hydrogen impact is read from a table made at the start.
+- The gas solve takes fewer steps to the same solution (secant steps in the
+  electron density, metal stage fractions without logarithms, net exchange sums
+  in hydrogen's balance): 57-77 s fell to 17-28 s for one iteration at 128^3 with
+  five metals on 72 threads. Storing the logarithms and slopes of the
+  charge-exchange and cooling tables halved it again, from 226 to 109 s in the
+  first iteration at 256^3 (all four versions do so; the others gain about 10%). The metal
+  lines come from a table of level populations when the cells outnumber its
+  points: from 118-169 s to about 1 s for that case.

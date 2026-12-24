@@ -104,14 +104,22 @@ module grain_photoelectric_mod
   type :: photo_cache_type
      integer :: zmin = 0, zmax = 0, stride = 1, nnode = 0
      integer :: zmode_last = 0      ! the last mode found: the search starts there
-     integer,       allocatable :: stamp(:)
+     integer(kind=int64), allocatable :: stamp(:)
      real(kind=wp), allocatable :: jpe(:), gpe(:)
   end type photo_cache_type
   type(photo_cache_type), allocatable :: cache(:)
   real(kind=wp), allocatable :: nphot_loaded(:)
-  integer :: field_stamp = 0
+  integer(kind=int64) :: field_stamp = 0       ! one more for each leaf solved
   integer :: leaf_loaded = -1
   logical :: ready = .false.
+  !--- Each thread keeps the field and the photo rates of the leaf it solves.
+  !--- grain_photoelectric_setup and grain_field_forget run outside parallel
+  !--- regions and cannot reach the copies of the other threads: they advance
+  !--- the shared counts below, and a thread whose copy carries an older count
+  !--- builds its cache (setup) or loads its field (field) again.
+  integer :: setup_count = 0, field_count = 0
+  integer :: cache_setup = -1, leaf_field = -1
+  !$omp threadprivate(cache, nphot_loaded, field_stamp, leaf_loaded, cache_setup, leaf_field)
 
 contains
 
@@ -119,12 +127,21 @@ contains
   ! Charge limits and caches for the bins of grain_size_bins_mod.
   !=========================================================================
   subroutine grain_photoelectric_setup()
-    integer :: ib, zmin, zmax, s
-    real(kind=wp) :: e2a
-
     sigma_pdt0 = twopi*E_ESU**2*h_planck_cgs*F_PDT &
                  /(3.0_wp*me_cgs*clight_cgs*DE_PDT*ev2erg)
     e_top = egrid(n_egrid)
+    setup_count = setup_count + 1
+    call grain_cache_build()
+    ready = .true.
+  end subroutine grain_photoelectric_setup
+
+  !=========================================================================
+  ! The cache of the calling thread for the present bins.
+  !=========================================================================
+  subroutine grain_cache_build()
+    integer :: ib, zmin, zmax, s
+    real(kind=wp) :: e2a
+
     if (allocated(cache)) deallocate(cache)
     allocate(cache(n_gbin))
     do ib = 1, n_gbin
@@ -142,8 +159,8 @@ contains
     nphot_loaded = 0.0_wp
     field_stamp = 0
     leaf_loaded = -1
-    ready = .true.
-  end subroutine grain_photoelectric_setup
+    cache_setup = setup_count
+  end subroutine grain_cache_build
 
   !--- int[x] of WD01: the greatest integer less than x
   pure integer function int_below(x) result(n)
@@ -178,6 +195,7 @@ contains
   !=========================================================================
   subroutine grain_field_load(nphot)
     real(kind=wp), intent(in) :: nphot(:)
+    if (cache_setup /= setup_count) call grain_cache_build()
     nphot_loaded = nphot
     field_stamp = field_stamp + 1
     leaf_loaded = -1
@@ -186,7 +204,7 @@ contains
   !--- the band tally changes between iterations and leaves are renumbered by
   !--- re-refinement: the next leaf loads its field afresh
   subroutine grain_field_forget()
-    leaf_loaded = -1
+    field_count = field_count + 1
   end subroutine grain_field_forget
 
   !=========================================================================
@@ -210,12 +228,14 @@ contains
     gamma = 0.0_wp;  lambda = 0.0_wp
     call grain_leaf_scale(il, nH, s_other, s_pah)
     if (s_other <= 0.0_wp .and. s_pah <= 0.0_wp) return
-    if (il /= leaf_loaded) then
+    if (il /= leaf_loaded .or. leaf_field /= field_count .or. &
+        cache_setup /= setup_count) then
        fac = 1.0_wp/(leaf_volume(il)*par%distance2cm**2)
        fband = jt_ion_sum(1:nnu_band, il)*fac
        call photon_rates_from_band(fband, ion_eedge(1:nnu_band+1), nphot)
        call grain_field_load(nphot)
        leaf_loaded = il
+       leaf_field = field_count
     end if
     ions(1) = grain_collider_type(nHII, 1.0_wp, M_PROTON)
     ions(2) = grain_collider_type(nHeII, 1.0_wp, 4.002602_wp*AMU)

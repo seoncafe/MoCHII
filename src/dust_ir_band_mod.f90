@@ -44,6 +44,7 @@ module dust_ir_band_mod
   public :: dust_ir_scattered_escape, dust_ir_lost_weight
   public :: dust_ir_heating, dust_ir_direct_split, dust_ir_energy_budget
   public :: dust_ir_escaped_spectrum
+  public :: dust_ir_thread_begin, dust_ir_thread_end
 
   integer, parameter :: ENERGY_ACC_WP = selected_real_kind(18,300)
 
@@ -55,12 +56,20 @@ module dust_ir_band_mod
   !--- direct split emitted = extinct + transmitted, the scattered escape,
   !--- and the weight lost from the edge walk (out of the transmitted part)
   !--- and from the scattered flights (out of the extinguished part).
-  real(kind=ENERGY_ACC_WP) :: ir_emitted_acc  = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: ir_extinct_acc  = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: ir_transmitted_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: ir_scattered_escaped_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: ir_lost_direct_acc = 0.0_ENERGY_ACC_WP
-  real(kind=ENERGY_ACC_WP) :: ir_lost_scattered_acc = 0.0_ENERGY_ACC_WP
+  type ir_totals_type
+     real(kind=ENERGY_ACC_WP) :: emitted = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: extinct = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: transmitted = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: scattered_escaped = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: lost_direct = 0.0_ENERGY_ACC_WP
+     real(kind=ENERGY_ACC_WP) :: lost_scattered = 0.0_ENERGY_ACC_WP
+     integer(kind=int64) :: lost_flights = 0_int64
+  end type ir_totals_type
+  !--- acc: what a thread has booked since dust_ir_thread_begin; ir_all: the
+  !--- sum over the threads of this process
+  type(ir_totals_type), save :: acc
+  !$omp threadprivate(acc)
+  type(ir_totals_type), save :: ir_all
   real(kind=wp) :: ir_emitted = 0.0_wp
   real(kind=wp) :: ir_extinct = 0.0_wp
   real(kind=wp) :: ir_transmitted = 0.0_wp
@@ -106,17 +115,40 @@ contains
     implicit none
     if (allocated(ir_abs_path)) ir_abs_path = 0.0_wp
     if (allocated(Lesc_bin))    Lesc_bin    = 0.0_wp
-    ir_emitted_acc = 0.0_ENERGY_ACC_WP
-    ir_extinct_acc = 0.0_ENERGY_ACC_WP
-    ir_transmitted_acc = 0.0_ENERGY_ACC_WP
-    ir_scattered_escaped_acc = 0.0_ENERGY_ACC_WP
-    ir_lost_direct_acc = 0.0_ENERGY_ACC_WP
-    ir_lost_scattered_acc = 0.0_ENERGY_ACC_WP
+    ir_all = ir_totals_type()
     ir_emitted = 0.0_wp;  ir_extinct = 0.0_wp;  ir_transmitted = 0.0_wp
     ir_scattered_escaped = 0.0_wp
     ir_lost_direct = 0.0_wp;  ir_lost_scattered = 0.0_wp
     ir_lost_flights = 0_int64
   end subroutine dust_ir_band_reset
+
+  !=========================================================================
+  ! Called by every thread at the two ends of a parallel region in which
+  ! infrared packets travel.  The threads add their energy totals in the
+  ! order of their numbers, so the sum does not depend on their timing.
+  !=========================================================================
+  subroutine dust_ir_thread_begin()
+    acc = ir_totals_type()
+  end subroutine dust_ir_thread_begin
+
+  subroutine dust_ir_thread_end()
+!$  use omp_lib, only : omp_get_thread_num, omp_get_num_threads
+    integer :: it, me, nt
+    me = 0;  nt = 1
+!$  me = omp_get_thread_num();  nt = omp_get_num_threads()
+    do it = 0, nt-1
+       if (it == me) then
+          ir_all%emitted = ir_all%emitted + acc%emitted
+          ir_all%extinct = ir_all%extinct + acc%extinct
+          ir_all%transmitted = ir_all%transmitted + acc%transmitted
+          ir_all%scattered_escaped = ir_all%scattered_escaped + acc%scattered_escaped
+          ir_all%lost_direct = ir_all%lost_direct + acc%lost_direct
+          ir_all%lost_scattered = ir_all%lost_scattered + acc%lost_scattered
+          ir_all%lost_flights = ir_all%lost_flights + acc%lost_flights
+       end if
+       !$omp barrier
+    end do
+  end subroutine dust_ir_thread_end
 
   !=========================================================================
   ! One path segment's grain absorption, path_lum * sigma_abs,dust(E)
@@ -127,6 +159,7 @@ contains
     implicit none
     integer,       intent(in) :: il
     real(kind=wp), intent(in) :: abs_lum
+    !$omp atomic update
     ir_abs_path(il) = ir_abs_path(il) + abs_lum
   end subroutine dust_ir_absorb_path
 
@@ -152,14 +185,14 @@ contains
 
     luminosity   = photon%Lpacket*photon%wgt
     transmission = exp(-max(tau_edge, 0.0_wp))
-    ir_emitted_acc = ir_emitted_acc + real(luminosity, ENERGY_ACC_WP)
-    ir_extinct_acc = ir_extinct_acc &
+    acc%emitted = acc%emitted + real(luminosity, ENERGY_ACC_WP)
+    acc%extinct = acc%extinct &
        + real(luminosity*extinguished_fraction(max(tau_edge, 0.0_wp)), ENERGY_ACC_WP)
     lesc = luminosity*transmission
-    ir_transmitted_acc = ir_transmitted_acc + real(lesc, ENERGY_ACC_WP)
+    acc%transmitted = acc%transmitted + real(lesc, ENERGY_ACC_WP)
     if (edge_lost) then
-       ir_lost_direct_acc = ir_lost_direct_acc + real(lesc, ENERGY_ACC_WP)
-       ir_lost_flights = ir_lost_flights + 1_int64
+       acc%lost_direct = acc%lost_direct + real(lesc, ENERGY_ACC_WP)
+       acc%lost_flights = acc%lost_flights + 1_int64
        return
     end if
     call escaping_spectrum_add(photon%lambda, lesc)
@@ -175,7 +208,7 @@ contains
     type(photon_type), intent(in) :: photon
     real(kind=wp) :: lesc
     lesc = photon%Lpacket*photon%wgt
-    ir_scattered_escaped_acc = ir_scattered_escaped_acc &
+    acc%scattered_escaped = acc%scattered_escaped &
        + real(lesc, ENERGY_ACC_WP)
     call escaping_spectrum_add(photon%lambda, lesc)
   end subroutine dust_ir_scattered_escape
@@ -187,9 +220,9 @@ contains
   subroutine dust_ir_lost_weight(luminosity)
     implicit none
     real(kind=wp), intent(in) :: luminosity
-    ir_lost_scattered_acc = ir_lost_scattered_acc &
+    acc%lost_scattered = acc%lost_scattered &
        + real(luminosity, ENERGY_ACC_WP)
-    ir_lost_flights = ir_lost_flights + 1_int64
+    acc%lost_flights = acc%lost_flights + 1_int64
   end subroutine dust_ir_lost_weight
 
   !=========================================================================
@@ -213,13 +246,14 @@ contains
           lo = mid + 1
        end if
     end do
+    !$omp atomic update
     Lesc_bin(lo) = Lesc_bin(lo) + lesc
   end subroutine escaping_spectrum_add
 
   !=========================================================================
   subroutine dust_ir_band_reduce()
     use mpi
-    use memory_mod, only : sum_to_all_ranks
+    use rank_sum_mod, only : sum_to_all_ranks
     implicit none
     integer :: ierr
     real(kind=wp) :: totals(6)
@@ -228,14 +262,15 @@ contains
     if (ir_nlam > 0) &
        call MPI_ALLREDUCE(MPI_IN_PLACE, Lesc_bin, ir_nlam, &
                           MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, ierr)
-    totals = real([ir_emitted_acc, ir_extinct_acc, ir_transmitted_acc, &
-                   ir_scattered_escaped_acc, ir_lost_direct_acc, &
-                   ir_lost_scattered_acc], wp)
+    totals = real([ir_all%emitted, ir_all%extinct, ir_all%transmitted, &
+                   ir_all%scattered_escaped, ir_all%lost_direct, &
+                   ir_all%lost_scattered], wp)
     call MPI_ALLREDUCE(MPI_IN_PLACE, totals, 6, MPI_DOUBLE_PRECISION, &
                        MPI_SUM, MPI_COMM_WORLD, ierr)
     ir_emitted = totals(1);  ir_extinct = totals(2);  ir_transmitted = totals(3)
     ir_scattered_escaped = totals(4)
     ir_lost_direct = totals(5);  ir_lost_scattered = totals(6)
+    ir_lost_flights = ir_all%lost_flights
     call MPI_ALLREDUCE(MPI_IN_PLACE, ir_lost_flights, 1, MPI_INTEGER8, &
                        MPI_SUM, MPI_COMM_WORLD, ierr)
   end subroutine dust_ir_band_reduce
@@ -253,10 +288,12 @@ contains
     real(kind=wp), intent(out) :: heat_ir(:)
     real(kind=wp) :: fac
     integer :: il
+    !$omp parallel do schedule(static) private(il, fac)
     do il = 1, ir_nleaf
        fac = 1.0_wp / (leaf_volume(il) * par%distance2cm**2)
        heat_ir(il) = ir_abs_path(il)*fac*amr_grid%rhokap(il)/par%distance2cm
     end do
+    !$omp end parallel do
   end subroutine dust_ir_heating
 
   !=========================================================================

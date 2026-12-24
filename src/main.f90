@@ -38,15 +38,14 @@ program main
   use species_mod,     only : species_setup, species_terminal_photoionization_check, &
                               species_stage_start_as_hydrogen, &
                               n_elements, elem_nstage, elem_abund, elem_eth
-  use memory_mod,      only : shared_memory_finish
   use gas_state_mod,   only : gas_state_release
-  use gas_rates_mod,   only : gas_rates_release
   use species_mod,     only : species_release
   use diffuse_mod,     only : diffuse_release
   use hei_metastable_mod, only : hei_metastable_release
   use ion_score_mod, only : ion_score_release
   use utility
   use mpi
+  !$ use omp_lib, only : omp_get_num_threads, omp_set_dynamic
   implicit none
 
   real(kind=wp)       :: dtime, max_dx, max_dte, dx_vol, dte_vol, dhe_vol(2)
@@ -66,14 +65,27 @@ program main
   !--- par%conv_xHI_tol, leaves no packet of any transported band crossed
   integer             :: xhi_counts(3)
   logical             :: converged, refined_this_iteration
-  integer             :: ierr, iter, niter
+  integer             :: ierr, iter, niter, thread_support, nthread
   character(len=32)   :: pass_label
   !--- active metal photoionization thresholds gathered for the
   !--- threshold-aligned band (par%ion_align_edges).
   real(kind=wp), allocatable :: metal_eth(:)
   integer             :: nmetal, ie, it
 
-  call MPI_INIT(ierr)
+  !--- only the first thread of a process calls MPI: outside parallel regions,
+  !--- and inside them for the time of the progress lines (MPI_Wtime)
+  call MPI_INIT_THREAD(MPI_THREAD_FUNNELED, thread_support, ierr)
+  if (thread_support < MPI_THREAD_FUNNELED) &
+     call abort_run('the MPI library does not support MPI_THREAD_FUNNELED')
+  !--- the same number of threads in every parallel region: a thread keeps its
+  !--- caches (species_mod, grain_photoelectric_mod) from one to the next
+  nthread = 1
+  !$ call omp_set_dynamic(.false.)
+  !$omp parallel
+  !$omp master
+  !$ nthread = omp_get_num_threads()
+  !$omp end master
+  !$omp end parallel
   call time_stamp(dtime)
 
   !--- setup
@@ -90,9 +102,10 @@ program main
   !--- does not depend on the band (that use is inside the loops over leaves).
   !--- species also BEFORE opacity: with par%ion_metal_abs the opacity fill
   !--- consumes the registry stage fractions.
-  if (par%use_metals) call species_setup(amr_grid%nleaf)
   block
-    use lines_mod, only : line_selection_setup
+    use lines_mod, only : line_selection_read, highest_line_stage, line_selection_setup
+    call line_selection_read()
+    if (par%use_metals) call species_setup(amr_grid%nleaf, highest_line_stage)
     call line_selection_setup()
   end block
   !--- gather active metal photoionization thresholds for the aligned band.
@@ -117,6 +130,10 @@ program main
   deallocate(metal_eth)
   if (par%use_metals) call species_terminal_photoionization_check(par%eion_max, &
                                                                   ion_eedge, ion_lum)
+  !--- the rates of the leaves, all zero, before a restart fills those of the
+  !--- metals.  There is no previous field for absorption_reemission, also not
+  !--- after a restart: its first pass launches the full leaf emission.
+  call ion_score_setup(amr_grid%nleaf)
   !--- a previous run's state, before the first opacity fill reads it
   if (len_trim(par%restart_file) > 0) then
      block
@@ -134,15 +151,6 @@ program main
   if (par%use_metals .and. trim(par%conv_crit) == 'cell_fraction' .and. &
       len_trim(par%restart_file) == 0) call species_stage_start_as_hydrogen()
   call jtally_ion_setup(amr_grid%nleaf)
-  ! Also invalidates the H/He previous field on restart. The first
-  ! absorption_reemission pass therefore launches the full leaf emission.
-  call ion_score_setup(amr_grid%nleaf)
-  if (len_trim(par%restart_file) > 0) then
-     block
-       use previous_state_mod, only : restore_hei_phi3
-       call restore_hei_phi3()
-     end block
-  end if
   if (trim(par%source_geometry) == 'slab') then
      block
        logical :: ltop, lbot
@@ -250,9 +258,9 @@ program main
            write(6,'(a,3es12.4)') &
               '                  signed vol delta (x_HII, He0-He+, He+-He2+) =', &
               drift_vol
-           write(6,'(a,f10.3,a,i0,a)') &
+           write(6,'(a,f12.3,2(a,i0),a)') &
               '                  thermal solve = ', thermal_dt, &
-              ' s (', mpar%nproc, ' MPI ranks, all nodes)'
+              ' s (', mpar%nproc, ' MPI ranks on all nodes, ', nthread, ' threads on rank 0)'
         end if
      else
         call gas_equilibrium_update(max_dx, dx_vol, dhe_vol, drift_vol, &
@@ -538,7 +546,7 @@ program main
        call hei_metastable_run()
      end block
   end if
-  if (par%solve_te) then
+  if (par%solve_te .and. par%nebcont_output) then
      block
        use nebcont_mod, only : nebcont_setup, nebcont_write
        call nebcont_setup()
@@ -549,19 +557,18 @@ program main
   call time_stamp(dtime)
   if (mpar%p_rank == 0) then
      par%exetime = dtime/60.0_wp
-     write(6,'(a,f8.3,a)') 'Total Execution Time         : ', par%exetime, ' mins'
+     write(6,'(a,f12.3,a)') 'Total Execution Time         : ', par%exetime, ' mins'
      write(6,'(2a)')       ' >>> STOP  @ ', get_date_time()
   endif
 
+  !--- the modules that view rows of ion_score_mod's rates let go first
+  call hei_metastable_release()
+  call species_release()
   call ion_score_release()
   call jtally_ion_release()
   call diffuse_release()
-  call hei_metastable_release()
-  call species_release()
-  call gas_rates_release()
   call gas_state_release()
   call grid_destroy_amr()
-  call shared_memory_finish()
   call MPI_FINALIZE(ierr)
   stop
 

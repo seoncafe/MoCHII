@@ -831,12 +831,12 @@ normalized heat/cool residual acceptance test (\ms{define.f90}{1280--1283};
 outer temperature step at a clamped bound does not certify an
 unconstrained thermal root.
 
-\Source Its ion/electron-density loop allows 200 iterations, mixing the
-new charge density halfway toward the old value with a $10^{-30}n_H$
-floor. It requires $|\Delta n_e|\leq10^{-10}n_e$ and, for enabled coupled
+\Source Its ion/electron-density loop allows 200 iterations, with secant
+steps on the charge density (the mean of the new and old values where the
+secant is unsafe) and a $10^{-30}n_H$ floor. It requires $|\Delta n_e|\leq10^{-10}n_e$ and, for enabled coupled
 processes, the corresponding small hydrogen/helium-fraction changes.
 The optional subsequent metal charge-neutrality update also uses at
-most 200 half-damped iterations with the density criterion
+most 200 of the same steps with the density criterion
 (\ms{ion_balance_mod.f90}{266,\allowbreak 416--452,\allowbreak 459--465,\allowbreak 971--989}). Cap exhaustion
 returns the last iterate without a dedicated warning/abort or failure
 flag. The separate hydrogen balance root has its own residual and

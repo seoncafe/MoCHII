@@ -1,7 +1,8 @@
 ! MoCHII: began as a copy of MoCafe_v2.00/src/jtally_mod.f90 (2026-07-11);
 ! none of the MoCafe routines remain.
 module jtally_mod
-  use memory_mod, only : shared_owner, allocate_shared, free_shared, shared_is_live, sum_into_shared
+  use grid_array_mod, only : allocate_grid_array, free_grid_array
+  use rank_sum_mod, only : sum_over_ranks
 !--- Radiation tallies of the ionizing-band transport.
 !---
 !--- (1) Band-resolved mean intensity of every leaf, jt_ion_sum(nnu_band,
@@ -9,9 +10,10 @@ module jtally_mod
 !---     in each (band bin, leaf) slot.  The forced first flight scores its
 !---     analytic expectation wgt*Lpacket*(exp(-tau_in) - exp(-tau_out))/kap
 !---     along the full ray (raytrace_ion_to_edge_amr); flights after an
-!---     interaction score their sampled segments.  Each rank scores its
-!---     private jt_ion_path; jtally_ion_reduce sums it into the shared
-!---     jt_ion_sum, which gas_rates_mod converts to J_nu.
+!---     interaction score their sampled segments.  The threads of a rank
+!---     score into its jt_ion_path under the lock of the leaf
+!---     (ion_score_mod::score_ion_path); jtally_ion_reduce sums it over the
+!---     ranks into jt_ion_sum, which gas_rates_mod converts to J_nu.
 !--- (2) Emergent intensity at the z-boundaries of the plane-parallel slab.
   use define
   implicit none
@@ -21,13 +23,12 @@ module jtally_mod
   logical :: jt_ion_on = .false.
   real(kind=wp), pointer, contiguous :: jt_ion_path(:,:) => null()
   real(kind=wp), pointer, contiguous, protected :: jt_ion_sum(:,:) => null()
-  type(shared_owner), private :: ion_result_owner
   integer :: jt_ion_nleaf = 0
 
   !--- MoCHII plane-parallel slab: emergent-intensity boundary tally.  A packet
   !--- that escapes a z-face carries its surviving luminosity into (mu-bin, face)
   !--- with mu = |kz|; face 1 = top (+z, kz>0), face 2 = bottom (-z, kz<0).
-  !--- slab_Iesc is the rank-local escaping energy [erg/s] per bin (ALLREDUCEd
+  !--- slab_Iesc is the rank's (its threads add atomically) escaping energy [erg/s] per bin (ALLREDUCEd
   !--- at output).  slab_Lin is the entering luminosity; the absorbed part of
   !--- the energy budget is slab_Lin minus the escaping total.
   logical :: slab_tally_on = .false.
@@ -70,6 +71,7 @@ contains
   mu = abs(kz)
   ib = min(max(int(mu*slab_nmu) + 1, 1), slab_nmu)
   iface = merge(1, 2, kz > 0.0_wp)      ! +z escape = top, -z = bottom
+  !$omp atomic update
   slab_Iesc(ib, iface) = slab_Iesc(ib, iface) + ergs
   end subroutine slab_bnd_add
 
@@ -153,24 +155,23 @@ contains
   use ion_band_mod, only : nnu_band
   implicit none
   integer, intent(in) :: nleaf
-  real(kind=wp) :: mem_gb
+  real(kind=wp) :: tally_gib
   jt_ion_nleaf = nleaf
-  mem_gb = real(nnu_band,wp)*nleaf*8.0_wp/1024.0_wp**3
+  tally_gib = real(nnu_band,wp)*nleaf*8.0_wp/1024.0_wp**3
   if (.not. jtally_ion_needed()) then
      call jtally_ion_release()
      jt_ion_on = .false.
-     if (mpar%p_rank == 0) write(*,'(a,f8.3,a)') &
+     if (mpar%p_rank == 0) write(*,'(a,f0.3,a)') &
         ' ION: J tally off (neither jnu_output, the SEDust emission nor'// &
-        ' grain_pe reads it; ', mem_gb, ' GB per MPI rank saved)'
+        ' grain_pe reads it, saving two arrays of ', tally_gib, ' GiB each on each MPI rank)'
      return
   end if
-  if (mpar%p_rank == 0) write(*,'(a,i0,a,f8.3,a)') &
-     ' ION: J tally: ', nleaf, ' leaves, ', mem_gb, ' GB per MPI rank'
-  if (shared_is_live(ion_result_owner)) then
-     if (any(shape(jt_ion_sum) /= [nnu_band, nleaf])) call free_shared(ion_result_owner, jt_ion_sum)
+  if (mpar%p_rank == 0) write(*,'(a,i0,a,f0.3,a)') &
+     ' ION: J tally: ', nleaf, ' leaves, two arrays of ', tally_gib, ' GiB each on each MPI rank'
+  if (associated(jt_ion_sum)) then
+     if (any(shape(jt_ion_sum) /= [nnu_band, nleaf])) call free_grid_array(jt_ion_sum)
   end if
-  if (.not. shared_is_live(ion_result_owner)) &
-     call allocate_shared(ion_result_owner, jt_ion_sum, [nnu_band, nleaf])
+  if (.not. associated(jt_ion_sum)) call allocate_grid_array(jt_ion_sum, [nnu_band, nleaf])
   if (associated(jt_ion_path)) then
     if (any(shape(jt_ion_path) /= [nnu_band, nleaf])) deallocate(jt_ion_path)
   end if
@@ -192,7 +193,7 @@ contains
   subroutine jtally_ion_reduce()
   implicit none
   if (.not. jt_ion_on) return
-  call sum_into_shared(jt_ion_path, ion_result_owner)
+  call sum_over_ranks(jt_ion_path, jt_ion_sum)
   deallocate(jt_ion_path)
   end subroutine jtally_ion_reduce
 
@@ -204,7 +205,7 @@ contains
   end subroutine jtally_ion_reset
 
   subroutine jtally_ion_release()
-    if (shared_is_live(ion_result_owner)) call free_shared(ion_result_owner, jt_ion_sum)
+    call free_grid_array(jt_ion_sum)
     if (associated(jt_ion_path)) deallocate(jt_ion_path)
     jt_ion_on = .false.
   end subroutine jtally_ion_release

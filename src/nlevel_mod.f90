@@ -65,7 +65,13 @@ module nlevel_mod
   public :: nlevel_upsilon
   !--- atomic-hydrogen impact: the increment of the line cooling over the
   !--- electron-only populations (species_mod::metal_cooling_H).
-  public :: nlevel_has_hcoll, nlevel_hcoll_cooling
+  public :: nlevel_has_hcoll, nlevel_hcoll_cooling, hcoll_cooling_lowest_levels
+
+  !--- the electron-impact and radiative transitions among the lowest m
+  !--- levels, by their number in the atom's lists and in that order
+  type level_transitions_type
+     integer, allocatable :: electron(:), radiative(:)
+  end type level_transitions_type
 
   type nlevel_atom_type
      logical :: loaded = .false.
@@ -88,6 +94,8 @@ module nlevel_mod
      integer :: nhc = 0
      integer, allocatable :: hc_lo(:), hc_hi(:), hc_form(:)
      real(kind=wp), allocatable :: hc_tmin(:), hc_tmax(:), hc_c(:,:)
+     !--- among_lowest(m), m = 1..nlev, only for an atom with hydrogen rates
+     type(level_transitions_type), allocatable :: among_lowest(:)
   end type nlevel_atom_type
 
   integer, parameter :: LEGACY_FIT=0, BT_SOURCE=1, TEMPERATURE_TABLE=2
@@ -349,7 +357,22 @@ contains
     atom%loaded = .true.
     ok = .true.
     call hcoll_load(fname, atom)
+    if (atom%nhc > 0) call transitions_among_lowest_levels(atom)
   end subroutine nlevel_load
+
+  !--- the transitions hcoll_cooling_lowest_levels sums for each number of
+  !--- levels it can be asked for
+  subroutine transitions_among_lowest_levels(atom)
+    type(nlevel_atom_type), intent(inout) :: atom
+    integer :: m, k
+    allocate(atom%among_lowest(atom%nlev))
+    do m = 1, atom%nlev
+       atom%among_lowest(m)%electron  = pack([(k, k = 1, atom%nups)], &
+            atom%ul_l(1:atom%nups) <= m .and. atom%ul_u(1:atom%nups) <= m)
+       atom%among_lowest(m)%radiative = pack([(k, k = 1, atom%nrad)], &
+            atom%rl(1:atom%nrad) <= m .and. atom%ru(1:atom%nrad) <= m)
+    end do
+  end subroutine transitions_among_lowest_levels
 
   subroutine atom_record(unit, fname, line, ios)
     integer, intent(in) :: unit
@@ -1001,9 +1024,9 @@ contains
   ! against its own critical density.  The total equals the raw joint solve
   ! only where the electron part equals Lambda_SE itself; where it is the
   ! fit-normalized lam_fit Lambda_SE(T,ne)/Lambda_SE(T,ne_floor), the
-  ! increment dP is added unnormalized.  It is solved on the levels below
-  ! 15 k T_levels (hcoll_thermal_levels).  0 when the atom has no hydrogen
-  ! rates or nHI <= 0.
+  ! increment dP is added unnormalized. This direct evaluation uses
+  ! hcoll_thermal_levels and returns zero without H rates or for nHI <= 0.
+  ! metal_h_impact_mod uses all levels at the table nodes.
   !=========================================================================
   real(kind=wp) function nlevel_hcoll_cooling(atom, T, ne, nHI, T_levels) result(dP)
     implicit none
@@ -1071,22 +1094,23 @@ contains
     integer,                intent(in) :: m
     real(kind=wp), allocatable :: Rcoll(:,:), Rrad(:,:), Rh(:,:), R(:,:), pe(:), peh(:)
     real(kind=wp) :: q_ul, q_lu, de_erg, ups
-    integer :: k, l, u_
+    integer :: j, k, l, u_
 
     allocate(Rcoll(m,m), Rrad(m,m), Rh(m,m), R(m,m), pe(m), peh(m))
     Rcoll = 0.0_wp;  Rrad = 0.0_wp;  Rh = 0.0_wp
-    do k = 1, atom%nups
+    associate (among => atom%among_lowest(m))
+    do j = 1, size(among%electron)
+       k = among%electron(j)
        call emitting_level(atom, atom%ul_l(k), atom%ul_u(k), l, u_, de_erg)
-       if (l > m .or. u_ > m) cycle
        ups  = nlevel_upsilon(atom, k, T)
        q_ul = COLL_PREF/(atom%g(u_)*sqrt(T))*ups
        q_lu = (atom%g(u_)/atom%g(l))*q_ul*exp(-de_erg/(kboltz_cgs*T))
        Rcoll(u_,l) = Rcoll(u_,l) + q_lu   ! excitation    l -> u
        Rcoll(l,u_) = Rcoll(l,u_) + q_ul   ! de-excitation u -> l
     end do
-    do k = 1, atom%nrad
+    do j = 1, size(among%radiative)
+       k = among%radiative(j)
        call emitting_level(atom, atom%rl(k), atom%ru(k), l, u_, de_erg)
-       if (l > m .or. u_ > m) cycle
        Rrad(l,u_) = Rrad(l,u_) + atom%A(k)
     end do
     call hcoll_rate_matrix(atom, T, Rh)
@@ -1095,11 +1119,12 @@ contains
     R = R + nHI*Rh
     call level_populations(m, R, peh)
     dP = 0.0_wp
-    do k = 1, atom%nrad
+    do j = 1, size(among%radiative)
+       k = among%radiative(j)
        call emitting_level(atom, atom%rl(k), atom%ru(k), l, u_, de_erg)
-       if (l > m .or. u_ > m) cycle
        dP = dP + (peh(u_) - pe(u_))*atom%A(k)*de_erg
     end do
+    end associate
   end function hcoll_cooling_lowest_levels
 
 

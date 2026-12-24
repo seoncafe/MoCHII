@@ -17,7 +17,7 @@ module gas_opacity_mod
 !---------------------------------------------------------------------------
   use utility, only : abort_run
   use define
-  use octree_mod,    only : amr_grid, amr_opacity_sync
+  use octree_mod,    only : amr_grid
   use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_nleaf
   implicit none
   private
@@ -73,7 +73,6 @@ contains
 
   !=========================================================================
   subroutine gas_opacity_setup()
-    use mpi
     implicit none
     if (par%ion_add_dust) call ion_dust_read()
     call gas_opacity_fill()
@@ -419,35 +418,32 @@ contains
   ! each iteration).
   !=========================================================================
   subroutine gas_opacity_fill()
-    use mpi
     use physics_amr_mod, only : dust_survival, dust_opac_norm
     use species_mod,     only : n_elements, species_stage_cache_refresh
     implicit none
-    integer  :: il, ierr
+    integer  :: il
 
     if (par%use_metals .and. n_elements > 0) call species_stage_cache_refresh()
-    call amr_opacity_sync()
-    if (mpar%h_rank == 0) then
-       !--- dust density tied to the COMPUTED ionization state, refreshed
-       !--- every iteration: f_ion_dust of the dust survives in ionized gas
-       !--- and f_ion_pah of its PAHs (physics_amr_mod::dust_survival;
-       !--- default 0 = PAHs destroyed in ionized gas).  dust_opac_norm is
-       !--- the scale solved once from par%taumax/par%tauhomo at grid setup
-       !--- (1 without a target); reapplying it here is what makes the
-       !--- target the optical depth of the INITIAL state rather than a
-       !--- value discarded at the first refill.  It is never re-solved, so
-       !--- the realized tau then follows the grain survival factor freely.
-       if (dust_opacity_used() .and. &
-           trim(par%dust_density_law) == 'laursen09_live') then
-          do il = 1, gas_nleaf
-             amr_grid%rhokap(il) = (par%Z_global/max(par%Z_ref,1.0e-30_wp)) &
-                * gas_nH(il)*dust_survival(gas_xHI(il), gas_xHII(il)) &
-                * par%cext_dust * par%relative_DGR * par%distance2cm &
-                * dust_opac_norm
-          end do
-       end if
+    !--- dust density tied to the COMPUTED ionization state, refreshed
+    !--- every iteration: f_ion_dust of the dust survives in ionized gas
+    !--- and f_ion_pah of its PAHs (physics_amr_mod::dust_survival;
+    !--- default 0 = PAHs destroyed in ionized gas).  dust_opac_norm is
+    !--- the scale solved once from par%taumax/par%tauhomo at grid setup
+    !--- (1 without a target); reapplying it here is what makes the
+    !--- target the optical depth of the INITIAL state rather than a
+    !--- value discarded at the first refill.  It is never re-solved, so
+    !--- the realized tau then follows the grain survival factor freely.
+    if (dust_opacity_used() .and. &
+        trim(par%dust_density_law) == 'laursen09_live') then
+       !$omp parallel do schedule(static) private(il)
+       do il = 1, gas_nleaf
+          amr_grid%rhokap(il) = (par%Z_global/max(par%Z_ref,1.0e-30_wp)) &
+             * gas_nH(il)*dust_survival(gas_xHI(il), gas_xHII(il)) &
+             * par%cext_dust * par%relative_DGR * par%distance2cm &
+             * dust_opac_norm
+       end do
+       !$omp end parallel do
     end if
-    call amr_opacity_sync()
   end subroutine gas_opacity_fill
 
 end module gas_opacity_mod

@@ -259,15 +259,17 @@ its coordinates are \code{gen\_ion\_photon\_qmc} in \code{src/ion\_band\_mod.f90
 The stellar loop in \code{src/ionizing\_field\_mod.f90} addresses the Sobol point
 by the global photon number $i-1$ (0-based), and the diffuse loop does the same
 on its own stream indexed by the global diffuse photon number.  Because the
-coordinates depend only on the global index and not on which rank handles a
-packet, the launch \emph{set} is identical for any MPI task count, and neither
-schedule offered by \code{par\%use\_master\_slave} --- the static cyclic split or
-the batches rank 0 serves on demand --- changes the sample.
+coordinates depend only on the global index and not on which rank or thread
+handles a packet, the launch \emph{set} is identical for any number of MPI tasks
+and OpenMP threads, and neither schedule offered by \code{par\%use\_master\_slave}
+--- the packets of a rank split cyclically over its threads, or taken by them in
+batches --- changes the sample.
 
 Everything after launch stays pseudo-random: forced first interaction,
 Henyey--Greenstein direction sampling, subsequent optical depths, and Russian
-roulette all draw from the rank-local Mersenne Twister exactly as before.
-Bitwise MPI-count independence of a \emph{full} run is therefore obtained only
+roulette all draw from the Mersenne Twister of the thread.
+A \emph{full} run is therefore independent of the number of tasks and threads, to
+rounding, only
 in absorption-only transport, where the post-launch path is deterministic; with
 dust scattering enabled the launch set is still reproducible but the scattered
 histories are not.  The multi-wavelength dust/SED launch (\code{src/sed\_mod.f90})

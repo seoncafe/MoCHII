@@ -6,7 +6,8 @@ module octree_mod
 ! Tree storage is a flat array of cells (internal + leaf), 1-indexed.
 ! Root = cell 1.  Octant ordering: child index = 1 + ix + 2*iy + 4*iz with
 ! ix=1 if x >= cell_center_x else 0 (similarly iy, iz).  Tree-structure and
-! the dust opacity of each leaf are MPI-3 shared memory (one copy per node).
+! the dust opacity of each leaf are held once in each process
+! (grid_array_mod).
 !
 ! In a run with dust (define::dust_opacity_used) each leaf carries a single
 ! grey dust opacity rhokap(il) (extinction per unit code length); without
@@ -14,12 +15,11 @@ module octree_mod
 ! table, leaf finder, ray traversal incl. the pole-gap fix) is preserved.
 !---------------------------------------------------------------------------
   use define
-  use memory_mod
+  use grid_array_mod, only : allocate_grid_array, free_grid_array
   implicit none
   public
 
   type amr_grid_type
-    type(shared_owner) :: storage(11)
     ! ------ domain geometry ------
     real(wp) :: xmin = 0.0_wp, xmax = 1.0_wp, xrange = 1.0_wp
     real(wp) :: ymin = 0.0_wp, ymax = 1.0_wp, yrange = 1.0_wp
@@ -31,25 +31,25 @@ module octree_mod
     integer  :: nleaf    = 0
     integer  :: levelmax = 0
 
-    ! Arrays of size ncells (tree topology) -- shared memory
-    integer,  pointer :: parent(:)     => null()  ! parent index; 0 for root
-    integer,  pointer :: children(:,:) => null()  ! (8, ncells); 0 = no child
-    integer,  pointer :: level(:)      => null()  ! cell AMR level (0 = root)
-    real(wp), pointer :: cx(:)         => null()  ! cell center x
-    real(wp), pointer :: cy(:)         => null()  ! cell center y
-    real(wp), pointer :: cz(:)         => null()  ! cell center z
-    real(wp), pointer :: ch(:)         => null()  ! cell half-width
+    ! Arrays of size ncells (tree topology)
+    integer,  pointer, contiguous :: parent(:)     => null()  ! parent index; 0 for root
+    integer,  pointer, contiguous :: children(:,:) => null()  ! (8, ncells); 0 = no child
+    integer,  pointer, contiguous :: level(:)      => null()  ! cell AMR level (0 = root)
+    real(wp), pointer, contiguous :: cx(:)         => null()  ! cell center x
+    real(wp), pointer, contiguous :: cy(:)         => null()  ! cell center y
+    real(wp), pointer, contiguous :: cz(:)         => null()  ! cell center z
+    real(wp), pointer, contiguous :: ch(:)         => null()  ! cell half-width
 
-    ! Leaf-index mapping -- shared memory
-    integer,  pointer :: ileaf(:)         => null()  ! ncells: >0 leaf index; 0 internal
-    integer,  pointer :: icell_of_leaf(:) => null()  ! nleaf -> cell index
+    ! Leaf-index mapping
+    integer,  pointer, contiguous :: ileaf(:)         => null()  ! ncells: >0 leaf index; 0 internal
+    integer,  pointer, contiguous :: icell_of_leaf(:) => null()  ! nleaf -> cell index
 
-    ! ------ face-neighbor table (6 x ncells) -- shared memory ------
+    ! ------ face-neighbor table (6 x ncells) ------
     !   iface 1=+x 2=-x 3=+y 4=-y 5=+z 6=-z; 0 => outside the box.
-    integer, pointer :: neighbor(:,:) => null()
+    integer, pointer, contiguous :: neighbor(:,:) => null()
 
-    ! ------ dust opacity of each leaf (size nleaf) -- shared memory ------
-    real(wp), pointer :: rhokap(:) => null()  ! grey dust opacity [1/code length]; dust runs only
+    ! ------ dust opacity of each leaf (size nleaf) ------
+    real(wp), pointer, contiguous :: rhokap(:) => null()  ! grey dust opacity [1/code length]; dust runs only
 
     ! ------ single-level Cartesian mode (grid_type='car') ------
     ! A single-level Cartesian grid in raster order (leaf = cell =
@@ -344,12 +344,12 @@ contains
 
   !=========================================================================
   ! Build an octree from flat arrays of leaf positions and AMR levels.
-  ! Built locally on every rank (identical broadcast data), then transferred
-  ! to MPI-3 shared memory (one physical copy per node; h_rank==0 writes).
+  ! Every rank builds the same tree from its own copy of the leaf list, in
+  ! local arrays that grow when needed, then copies them to arrays of the
+  ! final size.
   !=========================================================================
   subroutine amr_build_tree(xleaf, yleaf, zleaf, leaf_level, nleaf, &
                              box_xmin, box_xmax, box_ymin, box_ymax, box_zmin, box_zmax)
-    use mpi
     integer,  intent(in) :: nleaf
     real(wp), intent(in) :: xleaf(nleaf), yleaf(nleaf), zleaf(nleaf)
     integer,  intent(in) :: leaf_level(nleaf)
@@ -358,10 +358,12 @@ contains
     integer,  allocatable :: t_parent(:), t_children(:,:), t_level(:), t_ileaf(:)
     real(wp), allocatable :: t_cx(:), t_cy(:), t_cz(:), t_ch(:)
     integer,  allocatable :: t_icell_of_leaf(:)
-    integer  :: ncells_max, ncells
-    integer  :: il, icell, lev, ioct, nc, ix, iy, iz, ierr
+    integer  :: ncells
+    ! A doubled capacity can exceed the largest cell index.
+    integer(int64) :: ncells_max
+    integer  :: il, icell, lev, ioct, nc, ix, iy, iz
 
-    ncells_max = max(nleaf * 2, 16)
+    ncells_max = max(2_int64*nleaf, 16_int64)
     allocate(t_parent(ncells_max),     source=0)
     allocate(t_children(8,ncells_max), source=0)
     allocate(t_level(ncells_max),      source=0)
@@ -397,9 +399,9 @@ contains
         if (t_children(ioct, icell) == 0) then
           ncells = ncells + 1
           if (ncells > ncells_max) then
-            call grow_local_arrays(ncells_max*2, ncells_max, &
+            call grow_local_arrays(2_int64*ncells_max, ncells_max, &
                 t_parent, t_children, t_level, t_ileaf, t_cx, t_cy, t_cz, t_ch)
-            ncells_max = size(t_parent)
+            ncells_max = size(t_parent, kind=int64)
           end if
           nc = ncells
           t_parent(nc)      = icell
@@ -425,81 +427,72 @@ contains
     amr_grid%nleaf    = nleaf
     amr_grid%levelmax = maxval(leaf_level)
 
-    call allocate_shared(amr_grid%storage(1), amr_grid%parent, [ncells])
-    call allocate_shared(amr_grid%storage(2), amr_grid%children, [8, ncells])
-    call allocate_shared(amr_grid%storage(3), amr_grid%level, [ncells])
-    call allocate_shared(amr_grid%storage(4), amr_grid%ileaf, [ncells])
-    call allocate_shared(amr_grid%storage(5), amr_grid%cx, [ncells])
-    call allocate_shared(amr_grid%storage(6), amr_grid%cy, [ncells])
-    call allocate_shared(amr_grid%storage(7), amr_grid%cz, [ncells])
-    call allocate_shared(amr_grid%storage(8), amr_grid%ch, [ncells])
-    call allocate_shared(amr_grid%storage(9), amr_grid%icell_of_leaf, [nleaf])
+    call allocate_grid_array(amr_grid%parent, [ncells])
+    call allocate_grid_array(amr_grid%children, [8, ncells])
+    call allocate_grid_array(amr_grid%level, [ncells])
+    call allocate_grid_array(amr_grid%ileaf, [ncells])
+    call allocate_grid_array(amr_grid%cx, [ncells])
+    call allocate_grid_array(amr_grid%cy, [ncells])
+    call allocate_grid_array(amr_grid%cz, [ncells])
+    call allocate_grid_array(amr_grid%ch, [ncells])
+    call allocate_grid_array(amr_grid%icell_of_leaf, [nleaf])
 
-    if (mpar%h_rank == 0) then
-      amr_grid%parent(1:ncells)       = t_parent(1:ncells)
-      amr_grid%children(:, 1:ncells)  = t_children(:, 1:ncells)
-      amr_grid%level(1:ncells)        = t_level(1:ncells)
-      amr_grid%ileaf(1:ncells)        = t_ileaf(1:ncells)
-      amr_grid%cx(1:ncells)           = t_cx(1:ncells)
-      amr_grid%cy(1:ncells)           = t_cy(1:ncells)
-      amr_grid%cz(1:ncells)           = t_cz(1:ncells)
-      amr_grid%ch(1:ncells)           = t_ch(1:ncells)
-      amr_grid%icell_of_leaf(1:nleaf) = t_icell_of_leaf(1:nleaf)
-    end if
-    call publish_shared(amr_grid%storage(1:9))
+    amr_grid%parent(1:ncells)       = t_parent(1:ncells)
+    amr_grid%children(:, 1:ncells)  = t_children(:, 1:ncells)
+    amr_grid%level(1:ncells)        = t_level(1:ncells)
+    amr_grid%ileaf(1:ncells)        = t_ileaf(1:ncells)
+    amr_grid%cx(1:ncells)           = t_cx(1:ncells)
+    amr_grid%cy(1:ncells)           = t_cy(1:ncells)
+    amr_grid%cz(1:ncells)           = t_cz(1:ncells)
+    amr_grid%ch(1:ncells)           = t_ch(1:ncells)
+    amr_grid%icell_of_leaf(1:nleaf) = t_icell_of_leaf(1:nleaf)
 
     deallocate(t_parent, t_children, t_level, t_ileaf, &
                t_cx, t_cy, t_cz, t_ch, t_icell_of_leaf)
   end subroutine amr_build_tree
 
   !=========================================================================
-  ! Allocate the dust opacity of each leaf as shared memory when the run
-  ! reads it (define::dust_opacity_used); otherwise amr_grid%rhokap stays
-  ! unassociated.  h_rank==0 fills it and calls amr_opacity_sync after this
-  ! returns.
+  ! Allocate the dust opacity of each leaf when the run reads it
+  ! (define::dust_opacity_used); otherwise amr_grid%rhokap stays unassociated.
   !=========================================================================
   subroutine amr_alloc_phys()
     if (.not. dust_opacity_used()) return
-    call allocate_shared(amr_grid%storage(11), amr_grid%rhokap, [amr_grid%nleaf])
+    call allocate_grid_array(amr_grid%rhokap, [amr_grid%nleaf])
   end subroutine amr_alloc_phys
 
   !=========================================================================
-  ! Precompute the face-neighbor table neighbor(6, ncells) as shared memory.
+  ! Precompute the face-neighbor table neighbor(6, ncells).
   ! Must be called after amr_build_tree.
   !=========================================================================
   subroutine amr_build_neighbors
-    use mpi
-    integer  :: icell, ierr, iface, ineigh
+    integer  :: icell, iface, ineigh
     real(wp) :: cx, cy, cz, h, hp
 
-    call allocate_shared(amr_grid%storage(10), amr_grid%neighbor, [6, amr_grid%ncells])
+    call allocate_grid_array(amr_grid%neighbor, [6, amr_grid%ncells])
 
-    if (mpar%h_rank == 0) then
-      amr_grid%neighbor = 0
-      do icell = 1, amr_grid%ncells
-        cx = amr_grid%cx(icell);  cy = amr_grid%cy(icell);  cz = amr_grid%cz(icell)
-        h  = amr_grid%ch(icell)
-        hp = 2.0_wp * h   ! query the neighbor center (1 cell width past the face)
-        if (cx + hp <= amr_grid%xmax) &
-          amr_grid%neighbor(1, icell) = amr_find_cell_at_level(cx+hp, cy,    cz,    amr_grid%level(icell))
-        if (cx - hp >= amr_grid%xmin) &
-          amr_grid%neighbor(2, icell) = amr_find_cell_at_level(cx-hp, cy,    cz,    amr_grid%level(icell))
-        if (cy + hp <= amr_grid%ymax) &
-          amr_grid%neighbor(3, icell) = amr_find_cell_at_level(cx,    cy+hp, cz,    amr_grid%level(icell))
-        if (cy - hp >= amr_grid%ymin) &
-          amr_grid%neighbor(4, icell) = amr_find_cell_at_level(cx,    cy-hp, cz,    amr_grid%level(icell))
-        if (cz + hp <= amr_grid%zmax) &
-          amr_grid%neighbor(5, icell) = amr_find_cell_at_level(cx,    cy,    cz+hp, amr_grid%level(icell))
-        if (cz - hp >= amr_grid%zmin) &
-          amr_grid%neighbor(6, icell) = amr_find_cell_at_level(cx,    cy,    cz-hp, amr_grid%level(icell))
-        do iface = 1, 6
-          ineigh = amr_grid%neighbor(iface, icell)
-          if (ineigh > 0 .and. ineigh /= icell .and. is_ancestor(ineigh, icell)) &
-            amr_grid%neighbor(iface, icell) = 0
-        end do
+    amr_grid%neighbor = 0
+    do icell = 1, amr_grid%ncells
+      cx = amr_grid%cx(icell);  cy = amr_grid%cy(icell);  cz = amr_grid%cz(icell)
+      h  = amr_grid%ch(icell)
+      hp = 2.0_wp * h   ! query the neighbor center (1 cell width past the face)
+      if (cx + hp <= amr_grid%xmax) &
+        amr_grid%neighbor(1, icell) = amr_find_cell_at_level(cx+hp, cy,    cz,    amr_grid%level(icell))
+      if (cx - hp >= amr_grid%xmin) &
+        amr_grid%neighbor(2, icell) = amr_find_cell_at_level(cx-hp, cy,    cz,    amr_grid%level(icell))
+      if (cy + hp <= amr_grid%ymax) &
+        amr_grid%neighbor(3, icell) = amr_find_cell_at_level(cx,    cy+hp, cz,    amr_grid%level(icell))
+      if (cy - hp >= amr_grid%ymin) &
+        amr_grid%neighbor(4, icell) = amr_find_cell_at_level(cx,    cy-hp, cz,    amr_grid%level(icell))
+      if (cz + hp <= amr_grid%zmax) &
+        amr_grid%neighbor(5, icell) = amr_find_cell_at_level(cx,    cy,    cz+hp, amr_grid%level(icell))
+      if (cz - hp >= amr_grid%zmin) &
+        amr_grid%neighbor(6, icell) = amr_find_cell_at_level(cx,    cy,    cz-hp, amr_grid%level(icell))
+      do iface = 1, 6
+        ineigh = amr_grid%neighbor(iface, icell)
+        if (ineigh > 0 .and. ineigh /= icell .and. is_ancestor(ineigh, icell)) &
+          amr_grid%neighbor(iface, icell) = 0
       end do
-    end if
-    call publish_shared(amr_grid%storage(10:10))
+    end do
   end subroutine amr_build_neighbors
 
   pure logical function is_ancestor(anc, desc)
@@ -652,11 +645,10 @@ contains
   ! table.  The caller must pass the state arrays already raster-ordered.
   !=========================================================================
   subroutine amr_build_car(nx, ny, nz, xmin, xmax, ymin, ymax, zmin, zmax)
-    use mpi
     implicit none
     integer,  intent(in) :: nx, ny, nz
     real(wp), intent(in) :: xmin, xmax, ymin, ymax, zmin, zmax
-    integer :: il, ix, iy, iz, ierr
+    integer :: il, ix, iy, iz
 
     amr_grid%car = .true.
     amr_grid%nx = nx;  amr_grid%ny = ny;  amr_grid%nz = nz
@@ -672,7 +664,6 @@ contains
     !--- the true Cartesian backend: NO geometry arrays — centers, half
     !--- widths, and the leaf<->cell maps come analytically from the
     !--- raster index (cell_cx/cy/cz/ch, leaf_cell accessors).
-    call MPI_BARRIER(mpar%hostcomm, ierr)
     if (mpar%p_rank == 0) write(*,'(a,3i5,a)') &
        ' CAR: Cartesian grid ', nx, ny, nz, &
        ' (raster order, analytic geometry — no tree arrays)'
@@ -704,7 +695,7 @@ contains
 
   subroutine grow_local_arrays(new_max, old_max, &
       t_par, t_chi, t_lev, t_ile, t_cx, t_cy, t_cz, t_ch)
-    integer,  intent(in) :: new_max, old_max
+    integer(int64), intent(in) :: new_max, old_max
     integer,  allocatable, intent(inout) :: t_par(:), t_chi(:,:), t_lev(:), t_ile(:)
     real(wp), allocatable, intent(inout) :: t_cx(:), t_cy(:), t_cz(:), t_ch(:)
     integer,  allocatable :: tmp_i1(:), tmp_i2(:,:)
@@ -747,39 +738,32 @@ contains
     amr_grid%zmin = -par%rmax
     amr_grid%zmax = par%rmax
     amr_grid%zrange = amr_grid%L_box
-    call allocate_shared(amr_grid%storage(5), amr_grid%cx, [n])
-    call allocate_shared(amr_grid%storage(6), amr_grid%cy, [n])
-    call allocate_shared(amr_grid%storage(7), amr_grid%cz, [n])
-    call allocate_shared(amr_grid%storage(8), amr_grid%ch, [n])
-    if (mpar%h_rank == 0) then
-       amr_grid%cx(:) = x
-       amr_grid%cy(:) = y
-       amr_grid%cz(:) = z
-       amr_grid%ch(:) = r
-    end if
-    call publish_shared(amr_grid%storage(5:8))
+    call allocate_grid_array(amr_grid%cx, [n])
+    call allocate_grid_array(amr_grid%cy, [n])
+    call allocate_grid_array(amr_grid%cz, [n])
+    call allocate_grid_array(amr_grid%ch, [n])
+    amr_grid%cx(:) = x
+    amr_grid%cy(:) = y
+    amr_grid%cz(:) = z
+    amr_grid%ch(:) = r
     call amr_alloc_phys()
   end subroutine amr_build_clump
 
   subroutine amr_release()
-    call free_shared(amr_grid%storage(1), amr_grid%parent)
-    call free_shared(amr_grid%storage(2), amr_grid%children)
-    call free_shared(amr_grid%storage(3), amr_grid%level)
-    call free_shared(amr_grid%storage(4), amr_grid%ileaf)
-    call free_shared(amr_grid%storage(5), amr_grid%cx)
-    call free_shared(amr_grid%storage(6), amr_grid%cy)
-    call free_shared(amr_grid%storage(7), amr_grid%cz)
-    call free_shared(amr_grid%storage(8), amr_grid%ch)
-    call free_shared(amr_grid%storage(9), amr_grid%icell_of_leaf)
-    call free_shared(amr_grid%storage(10), amr_grid%neighbor)
-    call free_shared(amr_grid%storage(11), amr_grid%rhokap)
+    call free_grid_array(amr_grid%parent)
+    call free_grid_array(amr_grid%children)
+    call free_grid_array(amr_grid%level)
+    call free_grid_array(amr_grid%ileaf)
+    call free_grid_array(amr_grid%cx)
+    call free_grid_array(amr_grid%cy)
+    call free_grid_array(amr_grid%cz)
+    call free_grid_array(amr_grid%ch)
+    call free_grid_array(amr_grid%icell_of_leaf)
+    call free_grid_array(amr_grid%neighbor)
+    call free_grid_array(amr_grid%rhokap)
     amr_grid%ncells=0
     amr_grid%nleaf=0
     amr_grid%clump=.false.
   end subroutine amr_release
-
-  subroutine amr_opacity_sync()
-    call publish_shared(amr_grid%storage(11:11))
-  end subroutine amr_opacity_sync
 
 end module octree_mod

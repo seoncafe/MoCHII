@@ -3,7 +3,7 @@ module gas_state_mod
 ! MoCHII: persistent gas leaf state.
 !
 ! nH/xHI are read from the AMR file and used for the dust-density step;
-! MoCHII persists them as shared-memory leaf arrays and adds the He
+! MoCHII keeps them as leaf arrays and adds the He
 ! ionization fractions and T_e/n_e.
 !
 ! Hydrogen's state is carried as BOTH fractions, x_HI and x_HII, each to its
@@ -22,72 +22,67 @@ module gas_state_mod
 ! The state is INITIALIZED (from the file columns where present,
 ! else from par%xHI_init etc.); when gas_niter = 0 it is never updated —
 ! no equilibrium solve, no opacity feedback.  grid_create_amr allocates
-! gas_nH (gas_density_allocate), fills it on h_rank 0 of each node and then
+! gas_nH (gas_density_allocate), fills it and then
 ! calls gas_state_setup for the rest of the state.
 !
-! Where the cell solves run.  The state is one node-shared copy per node;
-! the ionization/thermal solves of the leaves are divided over ALL ranks of
-! MPI_COMM_WORLD, rank p taking the leaves gas_leaf_owner_first() +
+! Where the cell solves run.  Every process holds a complete copy of the
+! state; the ionization/thermal solves of the leaves are divided over ALL
+! ranks of MPI_COMM_WORLD, rank p taking the leaves gas_leaf_owner_first() +
 ! k gas_leaf_owner_stride() (cyclic, as the SEDust solve and the dust
-! emission launch divide theirs), so adding nodes divides the work.  The
-! update is in place: gas_state_update_begin finishes every reader of the
-! present state, and each rank stores the new state of a leaf over the old
+! emission launch divide theirs), so adding processes divides the work.  The
+! update is in place: each rank stores the new state of a leaf over the old
 ! one once it has formed that leaf's change measures (a cell solve reads
 ! the state of its own leaf only).  gas_state_update_end then completes
-! every host's copy, which holds the new state of its own ranks' leaves
-! only (memory_mod::share_rank_cyclic_elements), and publishes the update.
-! Packet scoring stays private.
+! every copy, which holds the new state of the rank's own leaves only
+! (rank_sum_mod::complete_cyclic_elements).
 !---------------------------------------------------------------------------
   use define
   use utility, only : abort_run
-  use memory_mod, only : shared_owner, allocate_shared, free_shared, publish_shared, shared_is_live, &
-                        share_rank_cyclic_elements
+  use grid_array_mod, only : allocate_grid_array, free_grid_array
+  use rank_sum_mod, only : complete_cyclic_elements
   implicit none
   private
 
   public :: gas_state_release
 
-  public :: gas_density_allocate, gas_state_setup, gas_state_recreate, gas_state_sync
-  public :: gas_state_update_begin, gas_state_update_end
+  public :: gas_density_allocate, gas_state_setup, gas_state_recreate
+  public :: gas_state_update_end
   public :: gas_leaf_owner_first, gas_leaf_owner_stride
   public :: gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, gas_xHeIII
   public :: gas_ne, gas_Te
   public :: gas_nleaf
   public :: helium_starts_as_hydrogen
 
-  real(kind=wp), pointer :: gas_nH(:)    => null()  ! H number density [cm^-3]
-  real(kind=wp), pointer :: gas_xHI(:)   => null()  ! n_HI / n_H
-  real(kind=wp), pointer :: gas_xHII(:)  => null()  ! n_HII / n_H
-  real(kind=wp), pointer :: gas_xHeI(:)  => null()  ! n_HeI / n_He
-  real(kind=wp), pointer :: gas_xHeII(:) => null()  ! n_HeII / n_He
-  real(kind=wp), pointer :: gas_xHeIII(:) => null() ! n_HeIII / n_He
-  real(kind=wp), pointer :: gas_ne(:)    => null()  ! electron density [cm^-3]
-  real(kind=wp), pointer :: gas_Te(:)    => null()  ! electron temperature [K]
+  real(kind=wp), pointer, contiguous :: gas_nH(:)    => null()  ! H number density [cm^-3]
+  real(kind=wp), pointer, contiguous :: gas_xHI(:)   => null()  ! n_HI / n_H
+  real(kind=wp), pointer, contiguous :: gas_xHII(:)  => null()  ! n_HII / n_H
+  real(kind=wp), pointer, contiguous :: gas_xHeI(:)  => null()  ! n_HeI / n_He
+  real(kind=wp), pointer, contiguous :: gas_xHeII(:) => null()  ! n_HeII / n_He
+  real(kind=wp), pointer, contiguous :: gas_xHeIII(:) => null() ! n_HeIII / n_He
+  real(kind=wp), pointer, contiguous :: gas_ne(:)    => null()  ! electron density [cm^-3]
+  real(kind=wp), pointer, contiguous :: gas_Te(:)    => null()  ! electron temperature [K]
   integer :: gas_nleaf = 0
   !--- set by setup.f90 (read_parameters_with_implicit_defaults): conv_crit =
   !--- 'cell_fraction' with xHeI_init and xHeII_init both left out of the
   !--- input, so gas_state_setup starts helium as hydrogen in each leaf
   logical :: helium_starts_as_hydrogen = .false.
-  type(shared_owner) :: state_owner(8)
 
 contains
 
   !=========================================================================
-  ! The node-shared hydrogen density of each leaf, allocated (zeroed) ahead
-  ! of the rest of the state so that the grid builder writes it in place:
-  ! h_rank 0 of each node fills it (density cube, leaf file or clump table,
-  ! then the density model of grid_create_amr) and calls gas_state_sync
-  ! before any rank reads it.  Collective on the node.
+  ! The hydrogen density of each leaf, allocated (zeroed) ahead of the rest
+  ! of the state so that the grid builder writes it in place (density cube,
+  ! leaf file or clump table, then the density model of grid_create_amr).
   !=========================================================================
   subroutine gas_density_allocate(nleaf)
     implicit none
     integer, intent(in) :: nleaf
     gas_nleaf = nleaf
-    call allocate_shared(state_owner(1), gas_nH, [nleaf])
+    call allocate_grid_array(gas_nH, [nleaf])
   end subroutine gas_density_allocate
 
   !=========================================================================
-  ! gas_nH is filled and published (gas_density_allocate); xHI is optional
+  ! gas_nH is filled (gas_density_allocate); xHI is optional
   ! (file column) — when absent every leaf starts at par%xHI_init. x_HII
   ! starts at 1 - x_HI (the only information the file or the namelist
   ! gives). He fractions start at par%xHeI_init / par%xHeII_init (no He
@@ -102,51 +97,48 @@ contains
     real(kind=wp), intent(in), optional :: xHI(:), Te(:)
     integer :: il, nleaf
 
-    if (.not. shared_is_live(state_owner(1))) &
+    if (.not. associated(gas_nH)) &
        call abort_run('gas_state_setup: gas_nH is not allocated (gas_density_allocate)')
     nleaf = gas_nleaf
-    call allocate_shared(state_owner(2), gas_xHI, [nleaf])
-    call allocate_shared(state_owner(3), gas_xHII, [nleaf])
-    call allocate_shared(state_owner(4), gas_xHeI, [nleaf])
-    call allocate_shared(state_owner(5), gas_xHeII, [nleaf])
-    call allocate_shared(state_owner(6), gas_xHeIII, [nleaf])
-    call allocate_shared(state_owner(7), gas_ne, [nleaf])
-    call allocate_shared(state_owner(8), gas_Te, [nleaf])
+    call allocate_grid_array(gas_xHI, [nleaf])
+    call allocate_grid_array(gas_xHII, [nleaf])
+    call allocate_grid_array(gas_xHeI, [nleaf])
+    call allocate_grid_array(gas_xHeII, [nleaf])
+    call allocate_grid_array(gas_xHeIII, [nleaf])
+    call allocate_grid_array(gas_ne, [nleaf])
+    call allocate_grid_array(gas_Te, [nleaf])
 
-    if (mpar%h_rank == 0) then
-       if (present(xHI)) then
-          do il = 1, nleaf
-             gas_xHI(il) = xHI(il)
-          end do
-       else
-          gas_xHI(:) = par%xHI_init
-       end if
+    if (present(xHI)) then
        do il = 1, nleaf
-          gas_xHII(il) = 1.0_wp - gas_xHI(il)
+          gas_xHI(il) = xHI(il)
        end do
-       if (helium_starts_as_hydrogen) then
-          do il = 1, nleaf
-             gas_xHeI(il)   = gas_xHI(il)
-             gas_xHeII(il)  = gas_xHII(il)
-             gas_xHeIII(il) = 0.0_wp
-          end do
-       else
-          gas_xHeI(:)  = par%xHeI_init
-          gas_xHeII(:) = par%xHeII_init
-          gas_xHeIII(:) = max(0.0_wp, 1.0_wp - par%xHeI_init - par%xHeII_init)
-       end if
-       do il = 1, nleaf
-          gas_ne(il) = gas_nH(il) * ( gas_xHII(il) &
-                       + par%abund_He*(gas_xHeII(il) + 2.0_wp*gas_xHeIII(il)) )
-       end do
-       if (par%solve_te) then
-          gas_Te(:) = par%te_start
-          if (present(Te)) gas_Te(:) = Te
-       else
-          gas_Te(:) = par%te_fixed
-       end if
+    else
+       gas_xHI(:) = par%xHI_init
     end if
-    call gas_state_sync()
+    do il = 1, nleaf
+       gas_xHII(il) = 1.0_wp - gas_xHI(il)
+    end do
+    if (helium_starts_as_hydrogen) then
+       do il = 1, nleaf
+          gas_xHeI(il)   = gas_xHI(il)
+          gas_xHeII(il)  = gas_xHII(il)
+          gas_xHeIII(il) = 0.0_wp
+       end do
+    else
+       gas_xHeI(:)  = par%xHeI_init
+       gas_xHeII(:) = par%xHeII_init
+       gas_xHeIII(:) = max(0.0_wp, 1.0_wp - par%xHeI_init - par%xHeII_init)
+    end if
+    do il = 1, nleaf
+       gas_ne(il) = gas_nH(il) * ( gas_xHII(il) &
+                    + par%abund_He*(gas_xHeII(il) + 2.0_wp*gas_xHeIII(il)) )
+    end do
+    if (par%solve_te) then
+       gas_Te(:) = par%te_start
+       if (present(Te)) gas_Te(:) = Te
+    else
+       gas_Te(:) = par%te_fixed
+    end if
 
     if (mpar%p_rank == 0) then
        write(*,'(a,i12)')    ' GAS: leaf state allocated, nleaf = ', nleaf
@@ -182,9 +174,9 @@ contains
   end subroutine gas_state_setup
 
   !=========================================================================
-  ! Recreate the state on a re-refined tree: fresh shared windows
-  ! (the caller freed the old ones, amr_refine_mod step 4b), filled from position-mapped
-  ! local arrays.  Collective; h_rank 0 writes.
+  ! Recreate the state on a re-refined tree: new arrays (the caller freed
+  ! the old ones, amr_refine_mod step 4b), filled from position-mapped local
+  ! arrays.
   !=========================================================================
   subroutine gas_state_recreate(nleaf, nHv, x1, x1p, x2, x3, x4, nev, tev)
     implicit none
@@ -193,30 +185,27 @@ contains
                                  x2(nleaf), x3(nleaf), x4(nleaf), &
                                  nev(nleaf), tev(nleaf)
     gas_nleaf = nleaf
-    call allocate_shared(state_owner(1), gas_nH, [nleaf])
-    call allocate_shared(state_owner(2), gas_xHI, [nleaf])
-    call allocate_shared(state_owner(3), gas_xHII, [nleaf])
-    call allocate_shared(state_owner(4), gas_xHeI, [nleaf])
-    call allocate_shared(state_owner(5), gas_xHeII, [nleaf])
-    call allocate_shared(state_owner(6), gas_xHeIII, [nleaf])
-    call allocate_shared(state_owner(7), gas_ne, [nleaf])
-    call allocate_shared(state_owner(8), gas_Te, [nleaf])
-    if (mpar%h_rank == 0) then
-       gas_nH(1:nleaf)    = nHv
-       gas_xHI(1:nleaf)   = x1
-       gas_xHII(1:nleaf)  = x1p
-       gas_xHeI(1:nleaf)  = x2
-       gas_xHeII(1:nleaf) = x3
-       gas_xHeIII(1:nleaf) = x4
-       gas_ne(1:nleaf)    = nev
-       gas_Te(1:nleaf)    = tev
-    end if
-    call gas_state_sync()
+    call allocate_grid_array(gas_nH, [nleaf])
+    call allocate_grid_array(gas_xHI, [nleaf])
+    call allocate_grid_array(gas_xHII, [nleaf])
+    call allocate_grid_array(gas_xHeI, [nleaf])
+    call allocate_grid_array(gas_xHeII, [nleaf])
+    call allocate_grid_array(gas_xHeIII, [nleaf])
+    call allocate_grid_array(gas_ne, [nleaf])
+    call allocate_grid_array(gas_Te, [nleaf])
+    gas_nH(1:nleaf)    = nHv
+    gas_xHI(1:nleaf)   = x1
+    gas_xHII(1:nleaf)  = x1p
+    gas_xHeI(1:nleaf)  = x2
+    gas_xHeII(1:nleaf) = x3
+    gas_xHeIII(1:nleaf) = x4
+    gas_ne(1:nleaf)    = nev
+    gas_Te(1:nleaf)    = tev
   end subroutine gas_state_recreate
 
   !--- the first leaf this rank solves, and the step to its next one: leaf
   !--- il belongs to world rank mod(il - 1, nproc), the division
-  !--- share_rank_cyclic_elements assumes
+  !--- rank_sum_mod::complete_cyclic_elements assumes
   integer function gas_leaf_owner_first() result(i)
     i = mpar%p_rank + 1
   end function gas_leaf_owner_first
@@ -226,48 +215,31 @@ contains
   end function gas_leaf_owner_stride
 
   !=========================================================================
-  ! Before the cell solves store any leaf: every reader of the present state
-  ! on the node has finished.
-  !=========================================================================
-  subroutine gas_state_update_begin()
-    call gas_state_sync()
-  end subroutine gas_state_update_begin
-
-  !=========================================================================
-  ! After the cell solves: each host's copy holds the new state of the
-  ! leaves its ranks solved and the old state of the others.  With several
-  ! hosts their leaders exchange the leaves (share_rank_cyclic_elements);
-  ! then the update is published.  T_e is exchanged only when the update
-  ! solved it (a fixed-temperature solve leaves it untouched).
+  ! After the cell solves this rank's copy holds the new state of the leaves
+  ! it solved and the old state of the others; the ranks exchange them.
+  ! T_e is exchanged only when the update solved it (a fixed-temperature
+  ! solve leaves it untouched).  Collective.
   !=========================================================================
   subroutine gas_state_update_end(temperature_solved)
     logical, intent(in) :: temperature_solved
-    if (temperature_solved) then
-       call share_rank_cyclic_elements(state_owner(2:8))
-    else
-       call share_rank_cyclic_elements(state_owner(2:7))
-    end if
-    call gas_state_sync()
+    call complete_cyclic_elements(gas_xHI)
+    call complete_cyclic_elements(gas_xHII)
+    call complete_cyclic_elements(gas_xHeI)
+    call complete_cyclic_elements(gas_xHeII)
+    call complete_cyclic_elements(gas_xHeIII)
+    call complete_cyclic_elements(gas_ne)
+    if (temperature_solved) call complete_cyclic_elements(gas_Te)
   end subroutine gas_state_update_end
 
-  !=========================================================================
-  ! Publish one complete gas-state update and order its readers.
-  !=========================================================================
-  subroutine gas_state_sync()
-    call publish_shared(state_owner)
-  end subroutine gas_state_sync
-
   subroutine gas_state_release()
-    ! Complete old-state reads before releasing the canonical pointers.
-    call gas_state_sync()
-    if (shared_is_live(state_owner(1))) call free_shared(state_owner(1), gas_nH)
-    if (shared_is_live(state_owner(2))) call free_shared(state_owner(2), gas_xHI)
-    if (shared_is_live(state_owner(3))) call free_shared(state_owner(3), gas_xHII)
-    if (shared_is_live(state_owner(4))) call free_shared(state_owner(4), gas_xHeI)
-    if (shared_is_live(state_owner(5))) call free_shared(state_owner(5), gas_xHeII)
-    if (shared_is_live(state_owner(6))) call free_shared(state_owner(6), gas_xHeIII)
-    if (shared_is_live(state_owner(7))) call free_shared(state_owner(7), gas_ne)
-    if (shared_is_live(state_owner(8))) call free_shared(state_owner(8), gas_Te)
+    call free_grid_array(gas_nH)
+    call free_grid_array(gas_xHI)
+    call free_grid_array(gas_xHII)
+    call free_grid_array(gas_xHeI)
+    call free_grid_array(gas_xHeII)
+    call free_grid_array(gas_xHeIII)
+    call free_grid_array(gas_ne)
+    call free_grid_array(gas_Te)
     gas_nleaf = 0
   end subroutine gas_state_release
 

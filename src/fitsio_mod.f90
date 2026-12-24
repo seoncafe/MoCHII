@@ -18,7 +18,8 @@ module fitsio_mod
   public fits_open_new, fits_open_old, fits_close, fits_move_to_next_hdu, fits_move_to_nth_hdu, &
          fits_write_image, fits_append_image, fits_read_image, fits_put_keyword, fits_get_keyword, &
          fits_write_table_column, fits_append_table_column, fits_read_table_column, &
-         fits_hdu_copy, fits_get_column_number
+         fits_hdu_copy, fits_get_column_number, &
+         fits_create_image, fits_write_image_part, fits_read_image_part
 
   ! note that the default output bitpix is the same as that of input array.
   interface fits_write_image
@@ -60,6 +61,39 @@ module fitsio_mod
                       fits_get_key_string,  fits_get_key_int32,  fits_get_key_int64
   end interface fits_get_keyword
 contains
+!--------------------
+!--- An image of 64-bit reals too large to be held twice: fits_create_image
+!--- makes it, and each fits_write_image_part writes the block of count(:)
+!--- values that begins at start(:) (1-based) along each axis.
+!--- fits_read_image_part reads such a block of the current image.
+  subroutine fits_create_image(unit,dims,status)
+  integer, intent(in)    :: unit, dims(:)
+  integer, intent(inout) :: status
+  integer(int64) :: naxes(size(dims))
+  naxes = dims
+  call ftiimgll(unit,-64,size(dims),naxes,status)
+  end subroutine fits_create_image
+!--------------------
+  subroutine fits_write_image_part(unit,dims,start,count,values,status)
+  integer,      intent(in)    :: unit, dims(:), start(:), count(:)
+  real(real64), intent(in)    :: values(*)
+  integer,      intent(inout) :: status
+  integer :: naxes(size(dims)), first(size(dims)), last(size(dims))
+  !--- writable copies: the library shifts these vectors while it works
+  naxes = dims;  first = start;  last = start+count-1
+  call ftpssd(unit,1,size(dims),naxes,first,last,values,status)
+  end subroutine fits_write_image_part
+!--------------------
+  subroutine fits_read_image_part(unit,dims,start,count,values,status)
+  integer,      intent(in)    :: unit, dims(:), start(:), count(:)
+  real(real64), intent(out)   :: values(*)
+  integer,      intent(inout) :: status
+  integer :: naxes(size(dims)), first(size(dims)), last(size(dims)), step(size(dims))
+  logical :: ltemp
+  naxes = dims;  first = start;  last = start+count-1;  step = 1
+  call ftgsvd(unit,1,size(dims),naxes,first,last,step, &
+              ieee_value(0.0_real64,ieee_quiet_nan),values,ltemp,status)
+  end subroutine fits_read_image_part
 !+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
   function pick_auto_bitpix(max_abs, min_nz) result(bp)
   ! Decide auto-bitpix for a real64 array based on its absolute magnitude

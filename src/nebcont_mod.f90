@@ -228,8 +228,7 @@ contains
   ! Grid-integrated continuum spectrum: '<base>_nebcont.txt'.  Collective:
   ! every rank sums the leaves it owns in the thermal solve
   ! (gas_state_mod::gas_leaf_owner_first/stride, cyclic over
-  ! MPI_COMM_WORLD; the gas state, the octree and the Phi_3 leaf rates are
-  ! node-shared), the three spectra are summed over the ranks, and rank 0
+  ! MPI_COMM_WORLD), the three spectra are summed over the ranks, and rank 0
   ! writes the file.  Everything that depends on the frequency alone is
   ! evaluated once on the output grid before the leaf loop.
   !=========================================================================
@@ -243,12 +242,13 @@ contains
     use recomb_continuum_mod, only : gamma_tab_pair, gamma_tab_spectrum
     use hei_recombination_photons_mod, only : hei_twophoton_decays
     use hydrogenic_recombination_mod,  only : lyman_line_case
+    use cell_blocks_mod, only : cell_block_count, cell_block_limits
     implicit none
     integer, parameter :: L_FB = 1, L_FF = 2, L_2Q = 3
     real(kind=wp), parameter :: RYD_EV = 13.605693_wp      ! eV/Ryd
     !--- L_nu [erg/s/Hz]: fb+ff(+Milne) (L_FB), the free-free estimate below
     !--- the H edge (L_FF), two-photon (L_2Q)
-    real(kind=wp) :: Lnu(NNU_OUT, 3)
+    real(kind=wp) :: Lnu(NNU_OUT, 3), Lnu_block(NNU_OUT, 3)
     !--- frequency-only factors on nu_out: ground photoionization cross
     !--- sections [cm^2] (0 below each edge), the table pair of each
     !--- frequency, and the two-photon spectral energy of one decay [erg/Hz]
@@ -266,6 +266,7 @@ contains
     character(len=PATH_LEN) :: outname
     character(len=1) :: lcase
     integer :: il, i, k, unit, ierr
+    integer :: first, stride, ib, nblock, block_first, block_last
 
     lcase = lyman_line_case()
     do i = 1, NNU_OUT
@@ -287,59 +288,75 @@ contains
     end do
 
     Lnu = 0.0_wp
-    do il = gas_leaf_owner_first(), gas_nleaf, gas_leaf_owner_stride()
-       nH = gas_nH(il)
-       if (nH <= 0.0_wp) cycle
-       T  = gas_Te(il);  ne = gas_ne(il)
-       vol = leaf_volume(il)*par%distance2cm**3
-       nHII    = nH*gas_xHII(il)
-       nHeII_n = nH*par%abund_He*gas_xHeII(il)
-       nHeIII  = nH*par%abund_He*gas_xHeIII(il)
-       dq      = h2s_quench_denominator(T, ne, nHII, nHeII_n, nHeIII)
-       r2q_HeI = 0.0_wp
-       if (par%abund_He > 0.0_wp) &
-          r2q_HeI = hei_twophoton_decays(il, T, nH, ne, gas_xHI(il), &
-                                         gas_xHeI(il), gas_xHeII(il))
-       feed_2s_HI   = twophoton_2s_feed(1, T, lcase)
-       feed_2s_HeII = twophoton_2s_feed(2, T, lcase)
-       do k = 1, 3
-          call gamma_tab_spectrum(k, nu_out, tab_pair_out(:, k), T, &
-                                  gtab_out(:, k))
-       end do
-       do i = 1, NNU_OUT
-          nu = nu_out(i)
-          !--- table region: fb+ff combined; above: Milne fb + explicit ff
-          gH   = gtab_out(i, 1)
-          gHe1 = gtab_out(i, 2)
-          gHe2 = gtab_out(i, 3)
-          if (above_HI(i))   gH   = gamma_milne(nu, NU_HI,  sigma_HI_out(i), &
-                                    1.0_wp, T)
-          if (above_HeI(i))  gHe1 = gamma_milne(nu, NU_HEI, sigma_HeI_out(i), &
-                                    0.25_wp, T)
-          if (above_HeII(i)) gHe2 = gamma_milne(nu, NU_HEII, sigma_HeII_out(i), &
-                                    1.0_wp, T)
-          if (above_HI(i)) then
-             ff1 = gamma_ff(nu, T, 1)
-             gH = gH + ff1
-             if (above_HeI(i))  gHe1 = gHe1 + ff1
-             if (above_HeII(i)) gHe2 = gHe2 + gamma_ff(nu, T, 2) - ff1
-          else
-             !--- explicit ff component for the report (table region estimate)
-             ff1 = gamma_ff(nu, T, 1)
-             ff2 = gamma_ff(nu, T, 2)
-             Lnu(i, L_FF) = Lnu(i, L_FF) + ne*((nHII + nHeII_n)*ff1 + nHeIII*ff2) &
+    first  = gas_leaf_owner_first()
+    stride = gas_leaf_owner_stride()
+    nblock = cell_block_count(first, gas_nleaf, stride)
+    !$omp parallel do ordered schedule(dynamic, 1) &
+    !$omp private(ib, block_first, block_last, Lnu_block, il, i, k, nH, T, ne, vol, &
+    !$omp         nHII, nHeII_n, nHeIII, dq, r2q_HeI, feed_2s_HI, feed_2s_HeII, &
+    !$omp         gtab_out, nu, gH, gHe1, gHe2, ff1, ff2, g2q_HI, g2q_HeII, g2q_HeI)
+    do ib = 1, nblock
+       call cell_block_limits(first, gas_nleaf, stride, ib, block_first, block_last)
+       Lnu_block = 0.0_wp
+       do il = block_first, block_last, stride
+          nH = gas_nH(il)
+          if (nH <= 0.0_wp) cycle
+          T  = gas_Te(il);  ne = gas_ne(il)
+          vol = leaf_volume(il)*par%distance2cm**3
+          nHII    = nH*gas_xHII(il)
+          nHeII_n = nH*par%abund_He*gas_xHeII(il)
+          nHeIII  = nH*par%abund_He*gas_xHeIII(il)
+          dq      = h2s_quench_denominator(T, ne, nHII, nHeII_n, nHeIII)
+          r2q_HeI = 0.0_wp
+          if (par%abund_He > 0.0_wp) &
+             r2q_HeI = hei_twophoton_decays(il, T, nH, ne, gas_xHI(il), &
+                                            gas_xHeI(il), gas_xHeII(il))
+          feed_2s_HI   = twophoton_2s_feed(1, T, lcase)
+          feed_2s_HeII = twophoton_2s_feed(2, T, lcase)
+          do k = 1, 3
+             call gamma_tab_spectrum(k, nu_out, tab_pair_out(:, k), T, &
+                                     gtab_out(:, k))
+          end do
+          do i = 1, NNU_OUT
+             nu = nu_out(i)
+             !--- table region: fb+ff combined; above: Milne fb + explicit ff
+             gH   = gtab_out(i, 1)
+             gHe1 = gtab_out(i, 2)
+             gHe2 = gtab_out(i, 3)
+             if (above_HI(i))   gH   = gamma_milne(nu, NU_HI,  sigma_HI_out(i), &
+                                       1.0_wp, T)
+             if (above_HeI(i))  gHe1 = gamma_milne(nu, NU_HEI, sigma_HeI_out(i), &
+                                       0.25_wp, T)
+             if (above_HeII(i)) gHe2 = gamma_milne(nu, NU_HEII, sigma_HeII_out(i), &
+                                       1.0_wp, T)
+             if (above_HI(i)) then
+                ff1 = gamma_ff(nu, T, 1)
+                gH = gH + ff1
+                if (above_HeI(i))  gHe1 = gHe1 + ff1
+                if (above_HeII(i)) gHe2 = gHe2 + gamma_ff(nu, T, 2) - ff1
+             else
+                !--- explicit ff component for the report (table region estimate)
+                ff1 = gamma_ff(nu, T, 1)
+                ff2 = gamma_ff(nu, T, 2)
+                Lnu_block(i, L_FF) = Lnu_block(i, L_FF) + ne*((nHII + nHeII_n)*ff1 + nHeIII*ff2) &
+                               *1.0e-40_wp*vol
+             end if
+             Lnu_block(i, L_FB) = Lnu_block(i, L_FB) + ne*(nHII*gH + nHeII_n*gHe1 + nHeIII*gHe2) &
                             *1.0e-40_wp*vol
-          end if
-          Lnu(i, L_FB) = Lnu(i, L_FB) + ne*(nHII*gH + nHeII_n*gHe1 + nHeIII*gHe2) &
-                         *1.0e-40_wp*vol
-          !--- two-photon coefficients in the 1e-40 units of the others
-          g2q_HI   = feed_2s_HI*e2q_HI_out(i)/dq * 1.0e40_wp
-          g2q_HeII = feed_2s_HeII*e2q_HeII_out(i) * 1.0e40_wp
-          g2q_HeI  = r2q_HeI*e2q_HeI_out(i)*1.0e40_wp
-          Lnu(i, L_2Q) = Lnu(i, L_2Q) + ( ne*( nHII*g2q_HI + nHeIII*g2q_HeII ) &
-                         + g2q_HeI )*1.0e-40_wp*vol
+             !--- two-photon coefficients in the 1e-40 units of the others
+             g2q_HI   = feed_2s_HI*e2q_HI_out(i)/dq * 1.0e40_wp
+             g2q_HeII = feed_2s_HeII*e2q_HeII_out(i) * 1.0e40_wp
+             g2q_HeI  = r2q_HeI*e2q_HeI_out(i)*1.0e40_wp
+             Lnu_block(i, L_2Q) = Lnu_block(i, L_2Q) + ( ne*( nHII*g2q_HI + nHeIII*g2q_HeII ) &
+                            + g2q_HeI )*1.0e-40_wp*vol
+          end do
        end do
+       !--- the blocks are added in their order, whatever thread formed them
+       !$omp ordered
+       Lnu = Lnu + Lnu_block
+       !$omp end ordered
     end do
+    !$omp end parallel do
     call MPI_ALLREDUCE(MPI_IN_PLACE, Lnu, size(Lnu), MPI_DOUBLE_PRECISION, &
                        MPI_SUM, MPI_COMM_WORLD, ierr)
     if (mpar%p_rank /= 0) return

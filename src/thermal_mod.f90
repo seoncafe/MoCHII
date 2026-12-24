@@ -22,17 +22,17 @@ module thermal_mod
   use define
   use gas_state_mod, only : gas_nH, gas_xHI, gas_xHII, gas_xHeI, gas_xHeII, &
                             gas_xHeIII, gas_ne, gas_Te, gas_nleaf, &
-                            gas_state_update_begin, gas_state_update_end, &
+                            gas_state_update_end, &
                             gas_leaf_owner_first, gas_leaf_owner_stride
   use gas_rates_mod, only : gamma_HI, gamma_HeI, gamma_HeII, &
                             heat_HI, heat_HeI, heat_HeII, secondary_ionization
   use photoelectron_degradation_mod, only : ionized_fraction_svs
-  use ion_balance_mod, only : solve_ion_cell, charge_neutrality_ne, NE_FLOOR_PER_H, &
+  use ion_balance_mod, only : solve_ion_cell, charge_neutrality_ne, NE_FLOOR_PER_H, under_relaxed, &
                               helium_change_measures, signed_change_measures, &
                               larger_state_sum, &
                               helium_charge_exchange_heating, &
                               neutral_hydrogen_convergence_count
-  use ion_score_mod,   only : band_path_luminosity
+  use ion_score_mod,   only : packet_crossed_leaf
   use cooling_mod,     only : cooling_total
   use utility,         only : abort_run
   use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
@@ -40,6 +40,18 @@ module thermal_mod
   private
 
   public :: gas_thermal_update
+
+  !--- change measures and counts over some leaves (gas_thermal_update)
+  type :: thermal_measures_type
+     real(kind=wp) :: max_change(2) = 0.0_wp     ! |d x_HII|, |d T_e|/max(T_old, T_new)
+     real(kind=wp) :: signed_change(2) = 0.0_wp  ! signed, in the leaves that hold them
+     integer       :: leaf(2) = 0                ! those leaves
+     real(kind=wp) :: sums(12) = 0.0_wp
+     real(kind=wp) :: mass_te(2) = 0.0_wp
+     real(kind=wp) :: grain(4) = 0.0_wp
+     real(kind=wp) :: flags(8) = 0.0_wp
+     integer       :: xhi_counts(3) = 0
+  end type thermal_measures_type
 
 contains
 
@@ -90,29 +102,33 @@ contains
        block
          use species_mod, only : metal_cooling, metal_heating, metal_freefree, &
                                  metal_cooling_H, metal_ionization_cooling, &
-                                 metal_charge_exchange_heating
-         net = net - metal_cooling(il, T, nH, ne, nH*xHI, nH*xHII)
+                                 metal_charge_exchange_heating, &
+                                 species_stage_fractions
+         use define, only : MAX_ION_STAGES, MAX_METAL_ELEMENTS
+         real(kind=wp) :: frac(MAX_ION_STAGES, MAX_METAL_ELEMENTS)
+         call species_stage_fractions(il, T, ne, nH*xHI, nH*xHII, frac)
+         net = net - metal_cooling(T, nH, ne, frac)
          !--- atomic-hydrogen impact on the C I / C II / O I ground-term
          !--- fine structure: the increment over the electron-only
          !--- populations of the table above, from one statistical
          !--- equilibrium with both colliders; the dominant coolant wherever
          !--- the gas is neutral, whatever heats it.
          if (par%neutral_hydrogen_excitation) &
-            net = net - metal_cooling_H(il, T, nH, ne, nH*xHI, nH*xHII)
+            net = net - metal_cooling_H(il, T, nH, ne, nH*xHI, frac)
          !--- metal free-free cooling, net-charge weighted (par%metal_freefree)
          if (par%metal_freefree) &
-            net = net - metal_freefree(il, T, nH, ne, nH*xHI, nH*xHII)
+            net = net - metal_freefree(T, nH, ne, frac)
          !--- metal ionization energy budget (par%metal_heat): photoheating
          !--- in; recombination kinetic energy and collisional-ionization
          !--- energy out.
          if (par%metal_heat) &
-            net = net + metal_heating(il, T, nH, ne, nH*xHI, nH*xHII) &
-                  - metal_ionization_cooling(il, T, nH, ne, nH*xHI, nH*xHII)
+            net = net + metal_heating(il, nH, frac) &
+                  - metal_ionization_cooling(T, nH, ne, frac)
          !--- kinetic energy exchanged by the metal-H charge-exchange
          !--- reactions (par%charge_exchange_heating)
          if (par%charge_exchange_heating) &
-            net = net + metal_charge_exchange_heating(il, T, nH, ne, &
-                                                      nH*xHI, nH*xHII)
+            net = net + metal_charge_exchange_heating(T, nH, ne, &
+                                                      nH*xHI, nH*xHII, frac)
        end block
     end if
     !--- the same for the He-H reactions of par%helium_charge_exchange
@@ -249,8 +265,8 @@ contains
   subroutine gas_thermal_update(max_dx, max_dte, dx_vol, dte_vol, dhe_vol, &
                                 drift_vol, xhi_counts, dte_signed, signed_at_max)
     use mpi
-    use cellinfo_mod, only : leaf_volume, leaf_extent
-    use photo_xsec, only : sigma_HI, sigma_HeI
+    use cell_blocks_mod, only : cell_block_count, cell_block_limits
+    use rank_sum_mod, only : largest_change_over_ranks
     implicit none
     real(kind=wp), intent(out) :: max_dx, max_dte, dx_vol, dte_vol, dhe_vol(2)
     real(kind=wp), intent(out) :: drift_vol(3)
@@ -260,36 +276,25 @@ contains
     !--- cells that hold max_dx and max_dte (the 'cell' floor stop)
     real(kind=wp), intent(out), optional :: signed_at_max(2)
 
-    real(kind=wp) :: nH, ne, xHI, xHeI, xHeII, xHeIII, w, vol, xHII
-    !--- the new state of the leaf, stored over the old one after its measures
-    real(kind=wp) :: xHI_new, xHII_new, xHeI_new, xHeII_new, xHeIII_new, ne_new, te_new
-    real(kind=wp) :: max_local(2), max_host(2), signed_local(2), signed_host(2)
-    real(kind=wp) :: maxloc_local(2, 2), maxloc_host(2, 2), dcell
+    real(kind=wp) :: w
+    real(kind=wp) :: max_local(2), signed_local(2)
+    integer :: leaf_local(2)
     real(kind=wp) :: sum_local(12), sum_host(12), metrics(9)
     real(kind=wp) :: signed_te_step, mass_te_local(2), mass_te_host(2)
-    real(kind=wp) :: t0, ta, tb, dir, du, net_lo, net_mid, te
-    logical :: bracketed, ion_settled, trial_settled, root_found
-    real(kind=wp) :: ua, ub, uc, fa, fb, fc, ustep, uprev, tol1, um, p, q, r, sr
-    !--- root tolerance on ln T: the bracket |ln T_hi - ln T_lo| that the
-    !--- former bisection reached (T_hi/T_lo - 1 < 1e-5)
-    real(kind=wp), parameter :: LNT_TOL = 1.0e-5_wp
-    !--- first and largest step of the bracket search in ln T
-    real(kind=wp), parameter :: LNT_FIRST_STEP = 0.05_wp, LNT_MAX_STEP = 0.1_wp
-    real(kind=wp) :: h_star, h_ots, tau_leaf, flag_local(8), flag_host(8)
-    real(kind=wp) :: gterm(3), grain_local(4), grain_host(4)
-    real(kind=wp), parameter :: E_HEII_LYA = 40.813_wp, TAU_THIN = 1.0e-2_wp
-    logical :: caseA, at_te_max
-    integer :: il, it, ierr
+    real(kind=wp) :: flag_local(8), flag_host(8), grain_local(4), grain_host(4)
+    logical :: caseA
+    type(thermal_measures_type), allocatable :: blocks(:)
+    integer :: first, stride, nblock, ib, block_first, block_last, k, ierr
 
     caseA = trim(par%recombination_continuum) /= 'on_the_spot'
     w     = par%ion_relax
     !--- In-place update: each leaf's new state is stored once its change
     !--- measures are formed; a cell solve reads the state of its own leaf
     !--- only (gas_state_mod, "Where the cell solves run").
-    call gas_state_update_begin()
 
     max_local = 0.0_wp
     signed_local = 0.0_wp
+    leaf_local = 0
     sum_local = 0.0_wp
     mass_te_local = 0.0_wp
     grain_local = 0.0_wp
@@ -311,7 +316,150 @@ contains
     !--- Cyclic ownership over every rank of MPI_COMM_WORLD (gas_state_mod,
     !--- "Where the cell solves run") mixes cheap boundary-clamped cells with
     !--- expensive bracketed cells, and adding nodes divides the work.
-    do il = gas_leaf_owner_first(), gas_nleaf, gas_leaf_owner_stride()
+    first  = gas_leaf_owner_first()
+    stride = gas_leaf_owner_stride()
+    nblock = cell_block_count(first, gas_nleaf, stride)
+    allocate(blocks(nblock))
+    !$omp parallel do schedule(dynamic, 1) private(ib, block_first, block_last)
+    do ib = 1, nblock
+       call cell_block_limits(first, gas_nleaf, stride, ib, block_first, block_last)
+       call thermal_solve_leaves(block_first, block_last, stride, caseA, w, blocks(ib))
+    end do
+    !$omp end parallel do
+    do ib = 1, nblock
+       do k = 1, 2
+          if (blocks(ib)%max_change(k) > max_local(k)) then
+             max_local(k)    = blocks(ib)%max_change(k)
+             signed_local(k) = blocks(ib)%signed_change(k)
+             leaf_local(k)   = blocks(ib)%leaf(k)
+          end if
+       end do
+       sum_local     = sum_local     + blocks(ib)%sums
+       mass_te_local = mass_te_local + blocks(ib)%mass_te
+       grain_local   = grain_local   + blocks(ib)%grain
+       flag_local    = flag_local    + blocks(ib)%flags
+       xhi_counts    = xhi_counts    + blocks(ib)%xhi_counts
+    end do
+    deallocate(blocks)
+
+    !--- the maxima of the grid, and the signed change in the leaf of each
+    do k = 1, 2
+       call largest_change_over_ranks(max_local(k), leaf_local(k), signed_local(k))
+    end do
+    call MPI_ALLREDUCE(sum_local, sum_host, 12, MPI_DOUBLE_PRECISION, MPI_SUM, &
+                       MPI_COMM_WORLD, ierr)
+    call MPI_ALLREDUCE(flag_local, flag_host, 8, MPI_DOUBLE_PRECISION, MPI_SUM, &
+                       MPI_COMM_WORLD, ierr)
+    call MPI_ALLREDUCE(grain_local, grain_host, 4, MPI_DOUBLE_PRECISION, MPI_SUM, &
+                       MPI_COMM_WORLD, ierr)
+    !--- an integer sum is exact and the same on every rank whatever the
+    !--- reduction order, so the counts need no broadcast from rank 0
+    call MPI_ALLREDUCE(MPI_IN_PLACE, xhi_counts, 3, MPI_INTEGER, MPI_SUM, &
+                       MPI_COMM_WORLD, ierr)
+    !--- volume integrals of the grain terms at the solved states, against
+    !--- the H/He photoheating by the transported field
+    if (mpar%p_rank == 0 .and. (par%grain_pe .or. par%gas_grain_energy_exchange)) &
+       write(*,'(a,4es11.3,a,3es10.2)') &
+          '                  GRAIN: Sum V [H/He photoheating, photoelectric '// &
+          'heating, accretion cooling, neutral gas-grain cooling] =', grain_host, &
+          ' (code length^3 erg cm^-3 s^-1); per photoheating', &
+          grain_host(2:4)/max(grain_host(1), tinest)
+    if (mpar%p_rank == 0 .and. flag_host(1) > 0.0_wp) then
+       if (flag_host(6) > 0.0_wp) write(*,'(a,i0)') &
+          '                  WARNING: leaves where the temperature root'// &
+          ' search reached its 100-step cap: ', nint(flag_host(6))
+       if (flag_host(8) > 0.0_wp) write(*,'(a,i0)') &
+          '                  WARNING: trial temperatures of the root search'// &
+          ' whose ionization fixed point did not meet its tests in 200'// &
+          ' iterations (their H - C sign comes from the last iterate): ', &
+          nint(flag_host(8), kind=int64)
+       if (flag_host(7) > 0.0_wp) write(*,'(a,i0)') &
+          '                  WARNING: leaves where the ionization fixed point'// &
+          ' at the solved temperature did not meet its tests in 200'// &
+          ' iterations (the last iterate is written): ', nint(flag_host(7))
+       if (flag_host(2) > 0.0_wp) write(*,'(a,f9.1,a,i0,a,es9.2,a)') &
+          '                  NOTE: leaves at te_max = ', par%te_max, &
+          ' K, where heating exceeds cooling: ', nint(flag_host(2)), ' (', &
+          flag_host(3)/flag_host(1), ' of the gas volume)'
+       if (flag_host(4) > 0.0_wp) then
+          write(*,'(a,i0,a,es9.2,a)') &
+             '                  NOTE: leaves where the on-the-spot He II'// &
+             ' recombination photons out-heat the field in gas thin at'// &
+             ' 40.8 eV (tau_leaf < 0.01), so that they leave the leaf, which'// &
+             ' on-the-spot absorption does not describe: ', nint(flag_host(4)), &
+             ' (', flag_host(5)/flag_host(1), ' of the gas volume)'
+          if (par%heii_diffuse) then
+             write(*,'(a)') '                        (the cascade is'// &
+                ' transported; these are the He2+ ground captures, which'// &
+                ' recombination_continuum = ''transported'' also carries)'
+          else
+             write(*,'(a)') '                        (heii_diffuse = .true.'// &
+                ' transports the cascade, recombination_continuum ='// &
+                ' ''transported'' every recombination photon)'
+          end if
+       end if
+    end if
+    max_dx  = max_local(1)
+    max_dte = max_local(2)
+    dx_vol  = sum_host(1) / max(larger_state_sum(sum_host(2), sum_host(9)), tinest)
+    dte_vol = sum_host(3) / max(sum_host(4), sum_host(12), tinest)
+    call MPI_ALLREDUCE(mass_te_local, mass_te_host, 2, MPI_DOUBLE_PRECISION, &
+                       MPI_SUM, MPI_COMM_WORLD, ierr)
+    signed_te_step = mass_te_host(1) / max(mass_te_host(2), tinest)
+    dhe_vol = helium_change_measures(sum_host(5:8), sum_host(10:11))
+    drift_vol = signed_change_measures(sum_host([9, 2, 10, 6, 11, 8]), dhe_vol)
+
+    !--- every rank's copy completed
+    call gas_state_update_end(.true.)
+
+    !--- The metrics are reduced over MPI_COMM_WORLD; global rank 0's copy is
+    !--- broadcast so that every rank makes the same loop-exit decision
+    !--- whatever the reduction algorithm returns on each.
+    metrics = [max_dx, max_dte, dx_vol, dte_vol, dhe_vol(1), dhe_vol(2), &
+               drift_vol(1), drift_vol(2), drift_vol(3)]
+    call MPI_BCAST(metrics, 9, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+    max_dx  = metrics(1)
+    max_dte = metrics(2)
+    dx_vol  = metrics(3)
+    dte_vol = metrics(4)
+    dhe_vol = metrics(5:6)
+    drift_vol = metrics(7:9)
+    call MPI_BCAST(signed_te_step, 1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+    if (present(dte_signed)) dte_signed = signed_te_step
+    if (present(signed_at_max)) signed_at_max = signed_local
+  end subroutine gas_thermal_update
+
+  !=========================================================================
+  ! The thermal and ionization solve of the leaves first, first+stride, ...
+  ! <= last, each stored over its old state once its change measures are
+  ! added to m.  A leaf's solve reads the state of that leaf only, so several
+  ! threads may run this for different leaves at once.
+  !=========================================================================
+  subroutine thermal_solve_leaves(first, last, stride, caseA, w, m)
+    use cellinfo_mod, only : leaf_volume, leaf_extent
+    use photo_xsec, only : sigma_HI, sigma_HeI
+    integer,       intent(in) :: first, last, stride
+    logical,       intent(in) :: caseA
+    real(kind=wp), intent(in) :: w                    ! par%ion_relax
+    type(thermal_measures_type), intent(inout) :: m
+
+    real(kind=wp) :: nH, ne, xHI, xHeI, xHeII, xHeIII, vol, xHII
+    !--- the new state of the leaf, stored over the old one after its measures
+    real(kind=wp) :: xHI_new, xHII_new, xHeI_new, xHeII_new, xHeIII_new, ne_new, te_new
+    real(kind=wp) :: dcell, t0, ta, tb, dir, du, net_lo, net_mid, te
+    logical :: bracketed, ion_settled, trial_settled, root_found
+    real(kind=wp) :: ua, ub, uc, fa, fb, fc, ustep, uprev, tol1, um, p, q, r, sr
+    !--- root tolerance on ln T: the bracket |ln T_hi - ln T_lo| that the
+    !--- former bisection reached (T_hi/T_lo - 1 < 1e-5)
+    real(kind=wp), parameter :: LNT_TOL = 1.0e-5_wp
+    !--- first and largest step of the bracket search in ln T
+    real(kind=wp), parameter :: LNT_FIRST_STEP = 0.05_wp, LNT_MAX_STEP = 0.1_wp
+    real(kind=wp) :: h_star, h_ots, tau_leaf, gterm(3)
+    real(kind=wp), parameter :: E_HEII_LYA = 40.813_wp, TAU_THIN = 1.0e-2_wp
+    logical :: at_te_max
+    integer :: il, it
+
+    do il = first, last, stride
        nH = gas_nH(il)
        if (nH <= 0.0_wp) then
           gas_ne(il) = 0.0_wp
@@ -421,39 +569,39 @@ contains
                            ionization_settled=trial_settled)
              call check_trial(il, exp(ub), fb, trial_settled)
           end do
-          if (.not. root_found) flag_local(6) = flag_local(6) + 1.0_wp
+          if (.not. root_found) m%flags(6) = m%flags(6) + 1.0_wp
           te = exp(ub)
           end if
        end if
        !--- final consistent state at te.
        call net_rate(il, te, caseA, xHI, xHII, xHeI, xHeII, xHeIII, ne, net_mid, &
                      h_star, h_ots, gterm, ion_settled)
-       if (.not. ion_settled) flag_local(7) = flag_local(7) + 1.0_wp
+       if (.not. ion_settled) m%flags(7) = m%flags(7) + 1.0_wp
        vol = leaf_volume(il)
-       grain_local(1) = grain_local(1) + vol*h_star
-       grain_local(2:4) = grain_local(2:4) + vol*gterm
-       flag_local(1) = flag_local(1) + vol
+       m%grain(1) = m%grain(1) + vol*h_star
+       m%grain(2:4) = m%grain(2:4) + vol*gterm
+       m%flags(1) = m%flags(1) + vol
        if (at_te_max) then
-          flag_local(2) = flag_local(2) + 1.0_wp
-          flag_local(3) = flag_local(3) + vol
+          m%flags(2) = m%flags(2) + 1.0_wp
+          m%flags(3) = m%flags(3) + vol
        end if
        if (h_ots > h_star) then
           tau_leaf = leaf_extent(il)*par%distance2cm*nH &
                      *(xHI*sigma_HI(E_HEII_LYA) &
                        + par%abund_He*xHeI*sigma_HeI(E_HEII_LYA))
           if (tau_leaf < TAU_THIN) then
-             flag_local(4) = flag_local(4) + 1.0_wp
-             flag_local(5) = flag_local(5) + vol
+             m%flags(4) = m%flags(4) + 1.0_wp
+             m%flags(5) = m%flags(5) + vol
           end if
        end if
 
        !--- under-relaxation on x (both hydrogen fractions, each to its own
        !--- precision); te taken directly.
-       xHI_new   = (1.0_wp - w)*gas_xHI(il)   + w*xHI
-       xHII_new  = (1.0_wp - w)*gas_xHII(il)  + w*xHII
-       xHeI_new  = (1.0_wp - w)*gas_xHeI(il)  + w*xHeI
-       xHeII_new = (1.0_wp - w)*gas_xHeII(il) + w*xHeII
-       xHeIII_new = (1.0_wp - w)*gas_xHeIII(il) + w*xHeIII
+       xHI_new   = under_relaxed(gas_xHI(il), xHI, w)
+       xHII_new  = under_relaxed(gas_xHII(il), xHII, w)
+       xHeI_new  = under_relaxed(gas_xHeI(il), xHeI, w)
+       xHeII_new = under_relaxed(gas_xHeII(il), xHeII, w)
+       xHeIII_new = under_relaxed(gas_xHeIII(il), xHeIII, w)
        ne_new = nH * (xHII_new + par%abund_He*(xHeII_new + 2.0_wp*xHeIII_new))
        !--- metal electrons in the WRITTEN state too (the solve already
        !--- had them in its closure; the state n_e drives the n-level
@@ -471,132 +619,38 @@ contains
        end if
        te_new = te
        call neutral_hydrogen_convergence_count(gas_xHI(il), xHI_new, &
-                                               band_path_luminosity(il) > 0.0_wp, &
-                                               xhi_counts)
+                                               packet_crossed_leaf(il), &
+                                               m%xhi_counts)
        !--- the cell maxima and the signed change of the cell that holds
        !--- each of them (signed_at_max)
        dcell = xHII_new - gas_xHII(il)
-       if (abs(dcell) > max_local(1)) then
-          max_local(1) = abs(dcell);  signed_local(1) = dcell
+       if (abs(dcell) > m%max_change(1)) then
+          m%max_change(1) = abs(dcell);  m%signed_change(1) = dcell;  m%leaf(1) = il
        end if
        dcell = (te_new - gas_Te(il))/max(te_new, gas_Te(il))
-       if (abs(dcell) > max_local(2)) then
-          max_local(2) = abs(dcell);  signed_local(2) = dcell
+       if (abs(dcell) > m%max_change(2)) then
+          m%max_change(2) = abs(dcell);  m%signed_change(2) = dcell;  m%leaf(2) = il
        end if
-       sum_local(1) = sum_local(1) + vol*abs(xHII_new - gas_xHII(il))
-       sum_local(2) = sum_local(2) + vol*xHII_new
-       sum_local(3) = sum_local(3) &
+       m%sums(1) = m%sums(1) + vol*abs(xHII_new - gas_xHII(il))
+       m%sums(2) = m%sums(2) + vol*xHII_new
+       m%sums(3) = m%sums(3) &
                     + vol*ne_new*abs(te_new - gas_Te(il))
-       sum_local(4) = sum_local(4) + vol*ne_new*te_new
-       sum_local(5) = sum_local(5) + vol*abs(xHeI_new - gas_xHeI(il))
-       sum_local(6) = sum_local(6) + vol*(xHeII_new + xHeIII_new)
-       sum_local(7) = sum_local(7) + vol*abs(xHeIII_new - gas_xHeIII(il))
-       sum_local(8) = sum_local(8) + vol*xHeIII_new
-       sum_local(9)  = sum_local(9)  + vol*(xHII_new - gas_xHII(il))
-       sum_local(10) = sum_local(10) + vol*(gas_xHeI(il) - xHeI_new)
-       sum_local(11) = sum_local(11) + vol*(xHeIII_new - gas_xHeIII(il))
-       sum_local(12) = sum_local(12) + vol*gas_ne(il)*gas_Te(il)
-       mass_te_local(1) = mass_te_local(1) + vol*nH*(te_new - gas_Te(il))
-       mass_te_local(2) = mass_te_local(2) + vol*nH*max(te_new, gas_Te(il))
+       m%sums(4) = m%sums(4) + vol*ne_new*te_new
+       m%sums(5) = m%sums(5) + vol*abs(xHeI_new - gas_xHeI(il))
+       m%sums(6) = m%sums(6) + vol*(xHeII_new + xHeIII_new)
+       m%sums(7) = m%sums(7) + vol*abs(xHeIII_new - gas_xHeIII(il))
+       m%sums(8) = m%sums(8) + vol*xHeIII_new
+       m%sums(9)  = m%sums(9)  + vol*(xHII_new - gas_xHII(il))
+       m%sums(10) = m%sums(10) + vol*(gas_xHeI(il) - xHeI_new)
+       m%sums(11) = m%sums(11) + vol*(xHeIII_new - gas_xHeIII(il))
+       m%sums(12) = m%sums(12) + vol*gas_ne(il)*gas_Te(il)
+       m%mass_te(1) = m%mass_te(1) + vol*nH*(te_new - gas_Te(il))
+       m%mass_te(2) = m%mass_te(2) + vol*nH*max(te_new, gas_Te(il))
        !--- the measures of this leaf are formed: its new state replaces the old
        gas_xHI(il) = xHI_new;  gas_xHII(il) = xHII_new
        gas_xHeI(il) = xHeI_new;  gas_xHeII(il) = xHeII_new;  gas_xHeIII(il) = xHeIII_new
        gas_ne(il) = ne_new;  gas_Te(il) = te_new
     end do
-
-    !--- the maxima with the rank that holds each (lowest rank on a tie), and
-    !--- the signed change there from that rank
-    maxloc_local(1, :) = max_local
-    maxloc_local(2, :) = real(mpar%p_rank, wp)
-    call MPI_ALLREDUCE(maxloc_local, maxloc_host, 2, MPI_2DOUBLE_PRECISION, &
-                       MPI_MAXLOC, MPI_COMM_WORLD, ierr)
-    max_host = maxloc_host(1, :)
-    signed_host = signed_local
-    call MPI_BCAST(signed_host(1), 1, MPI_DOUBLE_PRECISION, nint(maxloc_host(2, 1)), &
-                   MPI_COMM_WORLD, ierr)
-    call MPI_BCAST(signed_host(2), 1, MPI_DOUBLE_PRECISION, nint(maxloc_host(2, 2)), &
-                   MPI_COMM_WORLD, ierr)
-    call MPI_ALLREDUCE(sum_local, sum_host, 12, MPI_DOUBLE_PRECISION, MPI_SUM, &
-                       MPI_COMM_WORLD, ierr)
-    call MPI_ALLREDUCE(flag_local, flag_host, 8, MPI_DOUBLE_PRECISION, MPI_SUM, &
-                       MPI_COMM_WORLD, ierr)
-    call MPI_ALLREDUCE(grain_local, grain_host, 4, MPI_DOUBLE_PRECISION, MPI_SUM, &
-                       MPI_COMM_WORLD, ierr)
-    !--- an integer sum is exact and the same on every rank whatever the
-    !--- reduction order, so the counts need no broadcast from rank 0
-    call MPI_ALLREDUCE(MPI_IN_PLACE, xhi_counts, 3, MPI_INTEGER, MPI_SUM, &
-                       MPI_COMM_WORLD, ierr)
-    !--- volume integrals of the grain terms at the solved states, against
-    !--- the H/He photoheating by the transported field
-    if (mpar%p_rank == 0 .and. (par%grain_pe .or. par%gas_grain_energy_exchange)) &
-       write(*,'(a,4es11.3,a,3es10.2)') &
-          '                  GRAIN: Sum V [H/He photoheating, photoelectric '// &
-          'heating, accretion cooling, neutral gas-grain cooling] =', grain_host, &
-          ' (code length^3 erg cm^-3 s^-1); per photoheating', &
-          grain_host(2:4)/max(grain_host(1), tinest)
-    if (mpar%p_rank == 0 .and. flag_host(1) > 0.0_wp) then
-       if (flag_host(6) > 0.0_wp) write(*,'(a,i0)') &
-          '                  WARNING: leaves where the temperature root'// &
-          ' search reached its 100-step cap: ', nint(flag_host(6))
-       if (flag_host(8) > 0.0_wp) write(*,'(a,i0)') &
-          '                  WARNING: trial temperatures of the root search'// &
-          ' whose ionization fixed point did not meet its tests in 200'// &
-          ' iterations (their H - C sign comes from the last iterate): ', &
-          nint(flag_host(8))
-       if (flag_host(7) > 0.0_wp) write(*,'(a,i0)') &
-          '                  WARNING: leaves where the ionization fixed point'// &
-          ' at the solved temperature did not meet its tests in 200'// &
-          ' iterations (the last iterate is written): ', nint(flag_host(7))
-       if (flag_host(2) > 0.0_wp) write(*,'(a,f9.1,a,i0,a,es9.2,a)') &
-          '                  NOTE: leaves at te_max = ', par%te_max, &
-          ' K, where heating exceeds cooling: ', nint(flag_host(2)), ' (', &
-          flag_host(3)/flag_host(1), ' of the gas volume)'
-       if (flag_host(4) > 0.0_wp) then
-          write(*,'(a,i0,a,es9.2,a)') &
-             '                  NOTE: leaves where the on-the-spot He II'// &
-             ' recombination photons out-heat the field in gas thin at'// &
-             ' 40.8 eV (tau_leaf < 0.01), so that they leave the leaf, which'// &
-             ' on-the-spot absorption does not describe: ', nint(flag_host(4)), &
-             ' (', flag_host(5)/flag_host(1), ' of the gas volume)'
-          if (par%heii_diffuse) then
-             write(*,'(a)') '                        (the cascade is'// &
-                ' transported; these are the He2+ ground captures, which'// &
-                ' recombination_continuum = ''transported'' also carries)'
-          else
-             write(*,'(a)') '                        (heii_diffuse = .true.'// &
-                ' transports the cascade, recombination_continuum ='// &
-                ' ''transported'' every recombination photon)'
-          end if
-       end if
-    end if
-    max_dx  = max_host(1)
-    max_dte = max_host(2)
-    dx_vol  = sum_host(1) / max(larger_state_sum(sum_host(2), sum_host(9)), tinest)
-    dte_vol = sum_host(3) / max(sum_host(4), sum_host(12), tinest)
-    call MPI_ALLREDUCE(mass_te_local, mass_te_host, 2, MPI_DOUBLE_PRECISION, &
-                       MPI_SUM, MPI_COMM_WORLD, ierr)
-    signed_te_step = mass_te_host(1) / max(mass_te_host(2), tinest)
-    dhe_vol = helium_change_measures(sum_host(5:8), sum_host(10:11))
-    drift_vol = signed_change_measures(sum_host([9, 2, 10, 6, 11, 8]), dhe_vol)
-
-    !--- every host's copy completed and the update published
-    call gas_state_update_end(.true.)
-
-    !--- The metrics are reduced over MPI_COMM_WORLD; global rank 0's copy is
-    !--- broadcast so that every rank makes the same loop-exit decision
-    !--- whatever the reduction algorithm returns on each.
-    metrics = [max_dx, max_dte, dx_vol, dte_vol, dhe_vol(1), dhe_vol(2), &
-               drift_vol(1), drift_vol(2), drift_vol(3)]
-    call MPI_BCAST(metrics, 9, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
-    max_dx  = metrics(1)
-    max_dte = metrics(2)
-    dx_vol  = metrics(3)
-    dte_vol = metrics(4)
-    dhe_vol = metrics(5:6)
-    drift_vol = metrics(7:9)
-    call MPI_BCAST(signed_te_step, 1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
-    if (present(dte_signed)) dte_signed = signed_te_step
-    if (present(signed_at_max)) signed_at_max = signed_host
   contains
 
     !--- a trial value of H - C must be finite to give a sign; a trial whose
@@ -611,9 +665,9 @@ contains
               il, ' at T = ', T, ' K'
          call abort_run(trim(msg))
       end if
-      if (.not. settled) flag_local(8) = flag_local(8) + 1.0_wp
+      if (.not. settled) m%flags(8) = m%flags(8) + 1.0_wp
     end subroutine check_trial
 
-  end subroutine gas_thermal_update
+  end subroutine thermal_solve_leaves
 
 end module thermal_mod

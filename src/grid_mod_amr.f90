@@ -12,7 +12,7 @@ module grid_mod_amr
   use physics_amr_mod
   use clump_mod, only : clump_search_build, clump_release, ray_sphere_isect
   use clump_population_mod, only : clump_population
-  use gas_state_mod, only : gas_density_allocate, gas_state_setup, gas_state_sync, &
+  use gas_state_mod, only : gas_density_allocate, gas_state_setup, &
                             gas_nH, gas_xHI, gas_xHII   ! MoCHII
   implicit none
 
@@ -71,8 +71,8 @@ contains
      !--- leaves are in raster order, il = 1 + ix + nx*(iy + ny*iz) (x
      !--- fastest), so a leaf center follows from il and no coordinate list
      !--- is kept.  World rank 0 reads the cube dimensions and broadcasts
-     !--- them; h_rank 0 of each node reads the cube straight into the
-     !--- node-shared gas_nH, whose leaf order is the array order of the cube.
+     !--- them; every process reads the cube straight into its gas_nH, whose
+     !--- leaf order is the array order of the cube.
      raster = .true.
      if (len_trim(par%density_file) > 0) then
         block
@@ -105,20 +105,17 @@ contains
      boxlen = 2.0_wp*par%xmax
      half   = par%xmax
      call gas_density_allocate(nleaf)
-     if (mpar%h_rank == 0) then
-        if (len_trim(par%density_file) > 0) then
-           block
-             real(wp), pointer :: cube(:,:,:)
-             cube(1:par%nx, 1:par%ny, 1:par%nz) => gas_nH
-             call read_3D(trim(par%density_file), cube, &
-                          reduce_factor=par%reduce_factor, centering=par%centering)
-             nullify(cube)
-           end block
-        else
-           gas_nH(:) = 1.0_wp
-        end if
+     if (len_trim(par%density_file) > 0) then
+        block
+          real(wp), pointer :: cube(:,:,:)
+          cube(1:par%nx, 1:par%ny, 1:par%nz) => gas_nH
+          call read_3D(trim(par%density_file), cube, &
+                       reduce_factor=par%reduce_factor, centering=par%centering)
+          nullify(cube)
+        end block
+     else
+        gas_nH(:) = 1.0_wp
      end if
-     call gas_state_sync()
      if (len_trim(par%density_file) > 0 .and. mpar%p_rank == 0) &
         write(*,'(3a,3(i0,a),es10.3,a,es10.3)') &
         ' GRID: nH from density cube ', trim(par%density_file), &
@@ -154,7 +151,7 @@ contains
      if (par%rmin > 0.0_wp)      write(*,'(a,f12.5)')  ' GRID: rmin       = ', par%rmin
   end if
 
-  !--- build the octree + neighbor table (shared memory), or — for
+  !--- build the octree + neighbor table, or — for
   !--- grid_type='car' — the raster-ordered Cartesian grid with DDA
   !--- traversal (no tree, no neighbor table).
   if (par%grid_type == 'clump') then
@@ -221,51 +218,45 @@ contains
   end if
   if (.not.amr_grid%clump) call amr_alloc_phys()
 
-  !--- MoCHII: the node-shared density of the leaves.  The raster grid
-  !--- filled gas_nH above; the leaf file and the clump table hand their
+  !--- MoCHII: the density of the leaves.  The raster grid filled
+  !--- gas_nH above; the leaf file and the clump table hand their
   !--- density over here (after the raster permutation of a file 'car'
-  !--- grid) and drop the private copy.
+  !--- grid) and drop their own copy.
   if (.not. raster) then
      call gas_density_allocate(nleaf)
-     if (mpar%h_rank == 0) then
-        do il = 1, nleaf
-           gas_nH(il) = nH(il)
-        end do
-     end if
+     do il = 1, nleaf
+        gas_nH(il) = nH(il)
+     end do
      deallocate(nH)
   end if
   !--- MoCHII gas-density model (every grid type): a uniform density
   !--- (par%nH_const) and/or a spherical sphere/shell cut (par%rmax/rmin) let
   !--- a sharp geometry be resolved by the octree while the density stays
-  !--- uniform.  Applied by h_rank 0 on the leaf centers.
-  if (mpar%h_rank == 0) then
-     if (par%nH_const >= 0.0_wp .and. len_trim(par%density_file) == 0) &
-        gas_nH(:) = par%nH_const
-     if (par%rmax > 0.0_wp .or. par%rmin > 0.0_wp) then
-        do il = 1, nleaf
-           if (raster) then
-              ix = mod(il-1, par%nx)
-              iy = mod((il-1)/par%nx, par%ny)
-              iz = (il-1)/(par%nx*par%ny)
-              xc = -par%xmax + (real(ix,wp)+0.5_wp)*dcx
-              yc = -par%ymax + (real(iy,wp)+0.5_wp)*dcy
-              zc = -par%zmax + (real(iz,wp)+0.5_wp)*dcz
-           else
-              xc = xleaf(il);  yc = yleaf(il);  zc = zleaf(il)
-           end if
-           rho = sqrt(xc**2 + yc**2 + zc**2)
-           if (par%rmax > 0.0_wp .and. rho > par%rmax) gas_nH(il) = 0.0_wp
-           if (par%rmin > 0.0_wp .and. rho < par%rmin) gas_nH(il) = 0.0_wp
-        end do
-     end if
+  !--- uniform.  Applied on the leaf centers.
+  if (par%nH_const >= 0.0_wp .and. len_trim(par%density_file) == 0) &
+     gas_nH(:) = par%nH_const
+  if (par%rmax > 0.0_wp .or. par%rmin > 0.0_wp) then
+     do il = 1, nleaf
+        if (raster) then
+           ix = mod(il-1, par%nx)
+           iy = mod((il-1)/par%nx, par%ny)
+           iz = (il-1)/(par%nx*par%ny)
+           xc = -par%xmax + (real(ix,wp)+0.5_wp)*dcx
+           yc = -par%ymax + (real(iy,wp)+0.5_wp)*dcy
+           zc = -par%zmax + (real(iz,wp)+0.5_wp)*dcz
+        else
+           xc = xleaf(il);  yc = yleaf(il);  zc = zleaf(il)
+        end if
+        rho = sqrt(xc**2 + yc**2 + zc**2)
+        if (par%rmax > 0.0_wp .and. rho > par%rmax) gas_nH(il) = 0.0_wp
+        if (par%rmin > 0.0_wp .and. rho < par%rmin) gas_nH(il) = 0.0_wp
+     end do
   end if
-  call gas_state_sync()
 
   !--- the rest of the gas leaf state (ion fractions, n_e, T_e) from gas_nH.
   call gas_state_setup(xHI=xHIarr, Te=Te)
 
-  !--- grey dust opacity of each leaf (h_rank=0 fills the shared array), in
-  !--- a run with dust (define::dust_opacity_used).
+  !--- grey dust opacity of each leaf, in a run with dust (define::dust_opacity_used).
   if (trim(par%dust_density_law) == 'from_file' .and. .not. have_ndust) then
      call abort_run( &
         'dust_density_law=''from_file'' requires an ndust column.')
@@ -275,7 +266,7 @@ contains
         'dust_density_law=''laursen09'' requires an xHI column '// &
         '(T->xHI CIE is deferred with temperature).')
   end if
-  if (dust_opacity_used() .and. mpar%h_rank == 0) then
+  if (dust_opacity_used()) then
      do il = 1, nleaf
         select case (trim(par%dust_density_law))
         case ('none')   ! MoCHII: gas-only run; no dust opacity
@@ -299,7 +290,6 @@ contains
         amr_grid%rhokap(il) = rho
      end do
   end if
-  call amr_opacity_sync()
 
   !--- normalize to the system target (rank 0 computes the factor; broadcast).
   !--- Without dust opacity there is nothing to normalize: par%taumax and
@@ -339,12 +329,11 @@ contains
   !--- opacity from scratch every iteration and has to reapply it, or the
   !--- requested target would survive only until the first refill.
   dust_opac_norm = opac_norm
-  if (opac_norm /= 1.0_wp .and. dust_opacity_used() .and. mpar%h_rank == 0) then
+  if (opac_norm /= 1.0_wp .and. dust_opacity_used()) then
      do il = 1, nleaf
         amr_grid%rhokap(il) = amr_grid%rhokap(il) * opac_norm
      end do
   end if
-  call amr_opacity_sync()
 
   !--- realized system scalars (after normalization), reported to par.
   if (mpar%p_rank == 0 .and. amr_grid%clump) then

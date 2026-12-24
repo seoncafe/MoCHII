@@ -10,8 +10,9 @@ module nlevel_cooling_mod
 !                       ne n_ion Lambda_SE, matching cooling_eval]
 ! is a function of (T, n_e) alone and is tabulated at setup from the n-level
 ! atom files (data/atomic/excitation/<par%metal_excitation_model>/
-! nlevel_<el>_<stage>.txt; H I data/atomic/nlevel_h_1.txt). Store absolute Lambda_SE
-! values, including positive subnormal values, at every grid point. The
+! nlevel_<el>_<stage>.txt; H I data/atomic/nlevel_h_1.txt). Absolute Lambda_SE
+! values are stored at every grid point (a build that flushes subnormal
+! numbers to zero stores zero for those). The
 ! n_e = 10^-6 cm^-3 column is the numerical low-density reference. Cooling
 ! need not decrease monotonically with density for every atom and temperature.
 !
@@ -30,8 +31,9 @@ module nlevel_cooling_mod
 ! physics. Interpolation uses shape-preserving cubic log Lambda in -1/T for
 ! positive endpoints and log Lambda linear in log n_e between density columns.
 ! Zero endpoints use nonnegative linear interpolation in log T. Density and
-! temperatures below the grid are clamped. Temperature-table atoms end at
-! their last source temperature.
+! temperatures below the grid are clamped. A collision strength tabulated in
+! temperature is held at its last node above the source temperatures
+! (nlevel_mod::nlevel_upsilon).
 !---------------------------------------------------------------------------
   use define
   use nlevel_mod, only : nlevel_atom_type, nlevel_load, &
@@ -65,6 +67,9 @@ module nlevel_cooling_mod
      logical :: density_ratio_cooling = .false.
      real(kind=wp), allocatable :: logT(:)
      real(kind=wp), allocatable :: lambda(:,:)
+     !--- 1/T of the nodes, ln(lambda) and its derivative with respect to
+     !--- -1/T there (0 where lambda = 0, where neither is used)
+     real(kind=wp), allocatable :: inverse_T(:), ln_lambda(:,:), slope(:,:)
   end type cool_table_type
 
   logical :: inited = .false.
@@ -101,7 +106,8 @@ contains
     implicit none
     character(len=*), intent(in) :: name
     integer,          intent(in) :: stage
-    type(nlevel_atom_type) :: atom
+    ! on the heap, as it is read by all threads (see lines_mod::metal_lines_write)
+    type(nlevel_atom_type), allocatable :: atom
     character(len=PATH_LEN) :: fname
     logical :: ok
     real(kind=wp), allocatable :: Rcoll(:,:), Rrad(:,:), lam(:,:)
@@ -119,6 +125,7 @@ contains
     else
        fname=metal_excitation_data_file('nlevel',name,stage)
     end if
+    allocate(atom)
     call nlevel_load(trim(fname), atom, ok)
     if (.not. ok) return
 
@@ -149,9 +156,11 @@ contains
     call system_clock(c0, crate)
     !--- the temperature rows are divided cyclically over the ranks of
     !--- MPI_COMM_WORLD and summed (one contributor for each row, zeros
-    !--- elsewhere, so the sum is exact); without MPI one process builds all
+    !--- elsewhere, so the sum is exact); without MPI one process builds all.
+    !--- The threads of a rank divide its rows.
     call table_row_division(first_row, row_stride)
     lam = 0.0_wp
+    !$omp parallel do schedule(dynamic, 1) private(i, j, Tk, nek, Rcoll, Rrad)
     do i = first_row, nt_ion, row_stride
        Tk = 10.0_wp**reg(ie)%logT(i)
        call nlevel_cooling_prepT(atom, Tk, Rcoll, Rrad)
@@ -160,9 +169,8 @@ contains
           lam(i,j) = nlevel_cooling_solve(atom, Rcoll, Rrad, nek)
        end do
     end do
+    !$omp end parallel do
     call table_row_sum(lam)
-    call system_clock(c1)
-    build_time_total = build_time_total + real(c1-c0, wp)/real(crate, wp)
 
     nion_reg = ie
     reg(ie)%name  = name
@@ -171,6 +179,9 @@ contains
     reg(ie)%density_ratio_cooling = atom%density_ratio_cooling
     allocate(reg(ie)%lambda(nt_ion, NNE))
     reg(ie)%lambda(:,:) = lam(:,:)
+    call cooling_table_logarithms(ie)
+    call system_clock(c1)
+    build_time_total = build_time_total + real(c1-c0, wp)/real(crate, wp)
     idx = ie
 
     if (mpar%p_rank == 0) write(*,'(a,a,a,i0,a,i0,a,f8.4)') &
@@ -178,6 +189,31 @@ contains
        ' tabulated (nlev = ', atom%nlev, &
        '), Lambda/Lambda_ref(1e4 K, 1e4 cm^-3) = ', suppression_ratio(ie, 1.0e4_wp, 1.0e4_wp)
   end function nlevel_cooling_add
+
+  !=========================================================================
+  ! 1/T of the nodes of table idx, ln(lambda) and its slope in -1/T there:
+  ! what the interpolation in T needs of a node (col_cooling,
+  ! cooling_temperature_cell), formed once from logT and lambda.
+  !=========================================================================
+  subroutine cooling_table_logarithms(idx)
+    implicit none
+    integer, intent(in) :: idx
+    integer :: i, j, nt_ion, n_ne
+    nt_ion = size(reg(idx)%lambda, 1)
+    n_ne   = size(reg(idx)%lambda, 2)
+    allocate(reg(idx)%inverse_T(nt_ion), reg(idx)%ln_lambda(nt_ion,n_ne), &
+             reg(idx)%slope(nt_ion,n_ne))
+    reg(idx)%inverse_T = 10.0_wp**(-reg(idx)%logT)
+    reg(idx)%ln_lambda = 0.0_wp
+    where (reg(idx)%lambda > 0.0_wp) reg(idx)%ln_lambda = log(reg(idx)%lambda)
+    reg(idx)%slope = 0.0_wp
+    do j = 1, n_ne
+       do i = 1, nt_ion
+          if (reg(idx)%lambda(i,j) > 0.0_wp) &
+             reg(idx)%slope(i,j) = cooling_log_inverse_temperature_slope(idx, i, j)
+       end do
+    end do
+  end subroutine cooling_table_logarithms
 
   !=========================================================================
   ! The share of the table rows built by this process: rank r of
@@ -294,8 +330,7 @@ contains
   ! nonnegative linear rule in log T without taking log zero. Then
   ! log-linear in log ne between the two bracketing columns.  Edge clamping:
   ! log ne below the floor -> the floor (reference) column, above the ceiling
-  ! -> the last column. T is clamped below the grid; source-table ceilings
-  ! reject unsupported higher temperatures.
+  ! -> the last column. T is clamped to the grid at both ends.
   !=========================================================================
   real(kind=wp) function cooling_coeff(idx, T, ne) result(lam)
     implicit none
@@ -332,7 +367,6 @@ contains
   ! in this coordinate. Linear interpolation alone exceeded the 0.5% density-
   ! ratio criterion for supplied atoms on the 401-temperature grid. Keep
   ! nonnegative linear interpolation in log T when either endpoint is zero.
-  ! Positive subnormal grid values are retained directly.
   !=========================================================================
   real(kind=wp) function col_cooling(idx, it, j, w1, wt) result(val)
     implicit none
@@ -342,10 +376,10 @@ contains
     Li  = reg(idx)%lambda(it,j)
     Lip = reg(idx)%lambda(it+1,j)
     if (Li > 0.0_wp .and. Lip > 0.0_wp) then
-       y0 = log(Li); y1 = log(Lip)
-       h = 10.0_wp**(-reg(idx)%logT(it)) - 10.0_wp**(-reg(idx)%logT(it+1))
-       m0 = cooling_log_inverse_temperature_slope(idx,it,j)
-       m1 = cooling_log_inverse_temperature_slope(idx,it+1,j)
+       y0 = reg(idx)%ln_lambda(it,j); y1 = reg(idx)%ln_lambda(it+1,j)
+       h = reg(idx)%inverse_T(it) - reg(idx)%inverse_T(it+1)
+       m0 = reg(idx)%slope(it,j)
+       m1 = reg(idx)%slope(it+1,j)
        w2 = w1*w1; w3 = w2*w1
        y = (2*w3-3*w2+1)*y0 + (w3-2*w2+w1)*h*m0 &
          + (-2*w3+3*w2)*y1 + (w3-w2)*h*m1
@@ -370,54 +404,54 @@ contains
     m = 0.0_wp
     if (i == 1) then
        if (reg(idx)%lambda(2,j) <= 0.0_wp) return
-       h0 = 10.0_wp**(-reg(idx)%logT(1))-10.0_wp**(-reg(idx)%logT(2))
-       d0 = (log(reg(idx)%lambda(2,j))-log(reg(idx)%lambda(1,j)))/h0
+       h0 = reg(idx)%inverse_T(1)-reg(idx)%inverse_T(2)
+       d0 = (reg(idx)%ln_lambda(2,j)-reg(idx)%ln_lambda(1,j))/h0
        m = d0
        if (n == 2) return
        if (reg(idx)%lambda(3,j) <= 0.0_wp) return
-       h1 = 10.0_wp**(-reg(idx)%logT(2))-10.0_wp**(-reg(idx)%logT(3))
-       d1 = (log(reg(idx)%lambda(3,j))-log(reg(idx)%lambda(2,j)))/h1
+       h1 = reg(idx)%inverse_T(2)-reg(idx)%inverse_T(3)
+       d1 = (reg(idx)%ln_lambda(3,j)-reg(idx)%ln_lambda(2,j))/h1
        m = cooling_log_inverse_temperature_end_slope(h0,h1,d0,d1)
     else if (i == n) then
        if (reg(idx)%lambda(n-1,j) <= 0.0_wp) return
-       h0 = 10.0_wp**(-reg(idx)%logT(n-1))-10.0_wp**(-reg(idx)%logT(n))
-       d0 = (log(reg(idx)%lambda(n,j))-log(reg(idx)%lambda(n-1,j)))/h0
+       h0 = reg(idx)%inverse_T(n-1)-reg(idx)%inverse_T(n)
+       d0 = (reg(idx)%ln_lambda(n,j)-reg(idx)%ln_lambda(n-1,j))/h0
        m = d0
        if (n == 2) return
        if (reg(idx)%lambda(n-2,j) <= 0.0_wp) return
-       h1 = 10.0_wp**(-reg(idx)%logT(n-2))-10.0_wp**(-reg(idx)%logT(n-1))
-       d1 = (log(reg(idx)%lambda(n-1,j))-log(reg(idx)%lambda(n-2,j)))/h1
+       h1 = reg(idx)%inverse_T(n-2)-reg(idx)%inverse_T(n-1)
+       d1 = (reg(idx)%ln_lambda(n-1,j)-reg(idx)%ln_lambda(n-2,j))/h1
        m = cooling_log_inverse_temperature_end_slope(h0,h1,d0,d1)
     else
-       h0 = 10.0_wp**(-reg(idx)%logT(i-1))-10.0_wp**(-reg(idx)%logT(i))
-       h1 = 10.0_wp**(-reg(idx)%logT(i))-10.0_wp**(-reg(idx)%logT(i+1))
+       h0 = reg(idx)%inverse_T(i-1)-reg(idx)%inverse_T(i)
+       h1 = reg(idx)%inverse_T(i)-reg(idx)%inverse_T(i+1)
        if (reg(idx)%lambda(i-1,j) <= 0.0_wp) then
           if (reg(idx)%lambda(i+1,j) <= 0.0_wp) return
-          d1 = (log(reg(idx)%lambda(i+1,j))-log(reg(idx)%lambda(i,j)))/h1
+          d1 = (reg(idx)%ln_lambda(i+1,j)-reg(idx)%ln_lambda(i,j))/h1
           m = d1
           if (i+2 <= n) then
              if (reg(idx)%lambda(i+2,j) > 0.0_wp) then
-                h2 = 10.0_wp**(-reg(idx)%logT(i+1))-10.0_wp**(-reg(idx)%logT(i+2))
-                d2 = (log(reg(idx)%lambda(i+2,j))-log(reg(idx)%lambda(i+1,j)))/h2
+                h2 = reg(idx)%inverse_T(i+1)-reg(idx)%inverse_T(i+2)
+                d2 = (reg(idx)%ln_lambda(i+2,j)-reg(idx)%ln_lambda(i+1,j))/h2
                 m = cooling_log_inverse_temperature_end_slope(h1,h2,d1,d2)
              end if
           end if
           return
        end if
        if (reg(idx)%lambda(i+1,j) <= 0.0_wp) then
-          d0 = (log(reg(idx)%lambda(i,j))-log(reg(idx)%lambda(i-1,j)))/h0
+          d0 = (reg(idx)%ln_lambda(i,j)-reg(idx)%ln_lambda(i-1,j))/h0
           m = d0
           if (i-2 >= 1) then
              if (reg(idx)%lambda(i-2,j) > 0.0_wp) then
-                h2 = 10.0_wp**(-reg(idx)%logT(i-2))-10.0_wp**(-reg(idx)%logT(i-1))
-                d2 = (log(reg(idx)%lambda(i-1,j))-log(reg(idx)%lambda(i-2,j)))/h2
+                h2 = reg(idx)%inverse_T(i-2)-reg(idx)%inverse_T(i-1)
+                d2 = (reg(idx)%ln_lambda(i-1,j)-reg(idx)%ln_lambda(i-2,j))/h2
                 m = cooling_log_inverse_temperature_end_slope(h0,h2,d0,d2)
              end if
           end if
           return
        end if
-       d0 = (log(reg(idx)%lambda(i,j))-log(reg(idx)%lambda(i-1,j)))/h0
-       d1 = (log(reg(idx)%lambda(i+1,j))-log(reg(idx)%lambda(i,j)))/h1
+       d0 = (reg(idx)%ln_lambda(i,j)-reg(idx)%ln_lambda(i-1,j))/h0
+       d1 = (reg(idx)%ln_lambda(i+1,j)-reg(idx)%ln_lambda(i,j))/h1
        if (d0 == 0.0_wp .or. d1 == 0.0_wp) return
        if ((d0 > 0.0_wp) .neqv. (d1 > 0.0_wp)) return
        w0 = 2*h1+h0; w1 = h1+2*h0
@@ -449,7 +483,7 @@ contains
   end function low_density_cooling
 
   !=========================================================================
-  ! Locate a temperature cell on this ion's source-limited log-T grid.
+  ! Locate a temperature cell on this ion's log-T grid.
   !=========================================================================
   subroutine cooling_temperature_cell(idx, T, it, w1, wt)
     implicit none
@@ -466,9 +500,8 @@ contains
     ntemp = size(reg(idx)%logT)
     lt = min(max(log10(T), reg(idx)%logT(1)), reg(idx)%logT(ntemp))
     it = min(int((lt - T_LO)/DT_L) + 1, ntemp-1)
-    w1 = (1.0_wp/10.0_wp**lt - 1.0_wp/10.0_wp**reg(idx)%logT(it)) &
-       / (1.0_wp/10.0_wp**reg(idx)%logT(it+1) - &
-          1.0_wp/10.0_wp**reg(idx)%logT(it))
+    w1 = (10.0_wp**(-lt) - reg(idx)%inverse_T(it)) &
+       / (reg(idx)%inverse_T(it+1) - reg(idx)%inverse_T(it))
     wt = min(max((lt - reg(idx)%logT(it))/ &
          (reg(idx)%logT(it+1) - reg(idx)%logT(it)), 0.0_wp), 1.0_wp)
   end subroutine cooling_temperature_cell

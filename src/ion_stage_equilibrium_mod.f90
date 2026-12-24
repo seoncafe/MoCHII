@@ -4,7 +4,7 @@ module ion_stage_equilibrium_mod
 ! Nonadjacent transitions such as Auger ionization require a different
 ! balance equation and must not be represented by an adjacent rate here.
   use define, only : wp
-  use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
+  use, intrinsic :: iso_fortran_env, only : int64
   implicit none
   private
   public :: adjacent_ion_fractions
@@ -16,15 +16,61 @@ contains
     real(kind=wp) :: log_population(size(fractions)), normalization
     integer :: ns, first, last, lower, upper, nclosed, i
     logical :: closed
+    integer(int64), parameter :: EXPONENT_BITS = int(z'7FF0000000000000', int64)
+    integer(int64) :: up, down
+    !--- the bits of a positive IEEE number grow with it, so comparing them as
+    !--- integers also leaves out zeros, negative numbers, infinities and NaNs
+    integer(int64), parameter :: RATE_LOW  = transfer(1.0e-80_wp, 0_int64), &
+                                 RATE_HIGH = transfer(1.0e80_wp, 0_int64)
+    real(kind=wp), parameter :: POP_LOW = 1.0e-140_wp, POP_HIGH = 1.0e140_wp
+    logical :: products
 
     fractions = 0.0_wp
     status = 1                       ! invalid input
     ns = size(fractions)
     if (ns < 1) return
     if (size(ionization) /= ns-1 .or. size(recombination) /= ns-1) return
-    if (.not. all(ieee_is_finite(ionization))) return
-    if (.not. all(ieee_is_finite(recombination))) return
-    if (any(ionization < 0.0_wp) .or. any(recombination < 0.0_wp)) return
+    !--- every rate positive and far from the limits of the numbers: all stages
+    !--- are linked, and the populations relative to the first are products of
+    !--- the rate ratios.  Where a product nears those limits, the logarithms
+    !--- at the end of this routine give the same fractions.
+    products = .true.
+    do i = 1, ns-1
+       up   = transfer(ionization(i), 0_int64)
+       down = transfer(recombination(i), 0_int64)
+       products = products .and. up   > RATE_LOW .and. up   < RATE_HIGH &
+                           .and. down > RATE_LOW .and. down < RATE_HIGH
+    end do
+    if (products) then
+       fractions(1) = 1.0_wp
+       normalization = 1.0_wp
+       do i = 1, ns-1
+          fractions(i+1) = fractions(i)*(ionization(i)/recombination(i))
+          products = products .and. fractions(i+1) > POP_LOW .and. fractions(i+1) < POP_HIGH
+          if (.not. products) exit
+          normalization = normalization + fractions(i+1)
+       end do
+       if (products) then
+          normalization = 1.0_wp/normalization
+          fractions = fractions*normalization
+          status = 0
+          return
+       end if
+       fractions = 0.0_wp
+    end if
+
+    !--- every rate finite and not negative, from the bits of the IEEE
+    !--- 64-bit number: all exponent bits set is an infinity or a NaN, also
+    !--- where the compiler assumes that neither occurs; the sign bit alone
+    !--- is a zero
+    do i = 1, ns-1
+       up   = transfer(ionization(i), 0_int64)
+       down = transfer(recombination(i), 0_int64)
+       if (iand(up, EXPONENT_BITS) == EXPONENT_BITS) return
+       if (iand(down, EXPONENT_BITS) == EXPONENT_BITS) return
+       if (up < 0 .and. ibclr(up, 63) /= 0) return
+       if (down < 0 .and. ibclr(down, 63) /= 0) return
+    end do
 
     ! Bidirectional positive-rate links connect intervals of stages.
     ! Stationary populations can occupy only intervals with no loss to
