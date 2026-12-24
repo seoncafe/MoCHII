@@ -145,21 +145,22 @@ module species_mod
      integer       :: cxr_form(MAX_ST) = 0
      real(kind=wp) :: cxr(6,MAX_ST)    = 0.0_wp
      !--- cxr_form 8: tabulated recombination rate coefficient (CXRTAB row),
-     !--- interpolated log-log in T and clamped to the table's range.
+     !--- interpolated log-log in T and clamped to the table's range; ln T
+     !--- [K] and ln k [cm^3 s^-1] of its nodes.
      integer       :: ncxr_tab(MAX_ST) = 0
-     real(kind=wp) :: cxr_tab_T(MAX_CXR_TAB,MAX_ST) = 0.0_wp
-     real(kind=wp) :: cxr_tab_k(MAX_CXR_TAB,MAX_ST) = 0.0_wp
+     real(kind=wp) :: cxr_tab_lnT(MAX_CXR_TAB,MAX_ST) = 0.0_wp
+     real(kind=wp) :: cxr_tab_lnk(MAX_CXR_TAB,MAX_ST) = 0.0_wp
      !--- cxi_form = cxr_form = 9: charge exchange resolved by the product
      !--- term of the ion X^(it+1) (CXSTATE rows; Zhao et al. 2005 for S).
-     !--- cxs_k(:,j) is the forward rate X^it + H+ -> X^(it+1)(term j) + H
-     !--- on the grid cxs_T; cxs_g, cxs_E the term's weight and energy [eV];
+     !--- cxs_lnk(:,j) is ln of the forward rate X^it + H+ -> X^(it+1)(term j)
+     !--- + H on the grid cxs_lnT = ln T; cxs_g, cxs_E the term's weight and energy [eV];
      !--- cxs_lev the first and last level of the term in the ion's n-level
      !--- atom; cxs_greact the weight of the X^it reactant; cxs_dip =
      !--- IP(H) - IP(X^it) [eV], the energy released into the ground term.
      integer       :: ncxs_term(MAX_ST) = 0, ncxs_T(MAX_ST) = 0
      real(kind=wp) :: cxs_greact(MAX_ST) = 0.0_wp, cxs_dip(MAX_ST) = 0.0_wp
-     real(kind=wp) :: cxs_T(MAX_CXS_T,MAX_ST) = 0.0_wp
-     real(kind=wp) :: cxs_k(MAX_CXS_T,MAX_CXS_TERM,MAX_ST) = 0.0_wp
+     real(kind=wp) :: cxs_lnT(MAX_CXS_T,MAX_ST) = 0.0_wp
+     real(kind=wp) :: cxs_lnk(MAX_CXS_T,MAX_CXS_TERM,MAX_ST) = 0.0_wp
      real(kind=wp) :: cxs_g(MAX_CXS_TERM,MAX_ST) = 0.0_wp
      real(kind=wp) :: cxs_E(MAX_CXS_TERM,MAX_ST) = 0.0_wp
      integer       :: cxs_lev(2,MAX_CXS_TERM,MAX_ST) = 0
@@ -229,22 +230,21 @@ module species_mod
   integer :: flat_it(MAX_METAL_TRANSITIONS) = 0
   real(kind=wp) :: flat_eth(MAX_METAL_TRANSITIONS) = 0.0_wp
 
-  !--- rate cache for the n_e fixed point at one (leaf, T): all the
-  !--- transition coefficients are functions of T (and the leaf Gammas)
-  !--- only, so species_ne_prepare evaluates them ONCE and
-  !--- species_metal_sums reduces each fixed-point iteration to
-  !--- multiply-adds.  Without this, solve_ion_cell with par%metal_ne
-  !--- re-evaluated every Badnell/Voronov/CX fit up to 200 times per
-  !--- trial temperature (the 185-minute L6 PDR run).
+  !--- the coefficients of every metal transition that depend on T alone
+  !--- (cch_ci, cch_rec, cch_cxi, cch_cxr, cch_cxs), at the T they were last
+  !--- evaluated for (cch_T; metal_rate_coefficients), and the
+  !--- photoionization rates of the leaf of the n_e fixed point (cch_gam;
+  !--- species_ne_prepare).  The ionization balance, its n_e passes and the
+  !--- heating and cooling terms of one trial temperature use one evaluation.
   real(kind=wp) :: cch_gam(MAX_ST, MAX_EL), cch_ci(MAX_ST, MAX_EL)
   real(kind=wp) :: cch_rec(MAX_ST, MAX_EL), cch_cxi(MAX_ST, MAX_EL)
   real(kind=wp) :: cch_cxr(MAX_ST, MAX_EL)
   !--- form 9: the reverse rate of each product term at the cached T (its
   !--- population, which depends on n_e, is applied in species_metal_sums)
   real(kind=wp) :: cch_cxs(MAX_CXS_TERM, MAX_ST, MAX_EL), cch_T = 0.0_wp
-  !--- the leaf of the cache; species_fractions reuses the cached
-  !--- coefficients at the same (leaf, T) and photoionization rates
-  integer :: cch_il = 0
+  !--- the options they were evaluated with (metal_collisional_ionization,
+  !--- langevin_charge_exchange, ci_model = 'dere_hybrid')
+  logical :: cch_options(3) = .false.
 
   !--- form 9: term populations of the product ion on the (log T, log n_e)
   !--- grid, from its n-level atom at setup
@@ -340,6 +340,8 @@ contains
               par%abund_Si, par%abund_Cl, par%abund_Ca]
 
     n_elements = 0
+    !--- no coefficients of the new elements yet
+    cch_T = 0.0_wp
     do k = 1, size(names)
        if (abunds(k) <= 0.0_wp) cycle
        n_elements = n_elements + 1
@@ -684,6 +686,9 @@ contains
     character(len=8)   :: label
     integer :: unit, ios, it, n, k, ncxs_seen, next_transition, record_column
     logical :: declared, required(7,MAX_ST)
+    logical :: cxs_grid(MAX_ST)          ! CXSTATET row read
+    integer :: cxs_rows(MAX_ST)          ! CXSTATEK rows read
+    real(kind=wp) :: tab_T(MAX_CXR_TAB), tab_k(MAX_CXR_TAB)
 
     open(newunit=unit, file=fname, status='old', iostat=ios)
     if (ios /= 0) then
@@ -693,6 +698,9 @@ contains
     next_transition = 1
     declared = .false.
     required = .false.
+    cxs_rows = 0
+    cxs_grid = .false.
+    ncxs_seen = 0
     do
        read(unit,'(a)',iostat=ios) line
        if (ios /= 0) exit
@@ -806,34 +814,67 @@ contains
              call abort_run('CXRTAB size out of range in '//trim(fname))
           el%ncxr_tab(it) = n
           backspace(unit)
-          read(unit,*) key, n, el%cxr_tab_T(1:n,it), el%cxr_tab_k(1:n,it)
-          if (.not. all(ieee_is_finite(el%cxr_tab_T(1:n,it))) .or. &
-              .not. all(ieee_is_finite(el%cxr_tab_k(1:n,it)))) &
+          !--- a row ended early by '/' leaves zeros, which are refused
+          tab_T = 0.0_wp;  tab_k = 0.0_wp
+          read(unit,*) key, n, tab_T(1:n), tab_k(1:n)
+          if (.not. all(ieee_is_finite(tab_T(1:n))) .or. &
+              .not. all(ieee_is_finite(tab_k(1:n)))) &
                call abort_run('nonfinite CXRTAB values in '//trim(fname))
-          if (any(el%cxr_tab_T(1:n,it) <= 0.0_wp) .or. &
-              any(el%cxr_tab_k(1:n,it) <= 0.0_wp)) &
+          if (any(tab_T(1:n) <= 0.0_wp) .or. any(tab_k(1:n) <= 0.0_wp)) &
                call abort_run('nonpositive CXRTAB values in '//trim(fname))
-          if (any(el%cxr_tab_T(2:n,it) <= el%cxr_tab_T(1:n-1,it))) &
+          if (any(tab_T(2:n) <= tab_T(1:n-1))) &
                call abort_run('nonincreasing CXRTAB temperature in '//trim(fname))
+          el%cxr_tab_lnT(1:n,it) = log(tab_T(1:n))
+          el%cxr_tab_lnk(1:n,it) = log(tab_k(1:n))
        case ('CXSTATE')
+          if (el%ncxs_term(it) > 0) call abort_run('duplicate CXSTATE in '//trim(fname))
           read(line,*) key, el%ncxs_term(it), el%ncxs_T(it), &
                        el%cxs_greact(it), el%cxs_dip(it)
           if (el%ncxs_term(it) < 1 .or. el%ncxs_term(it) > MAX_CXS_TERM .or. &
               el%ncxs_T(it) < 2 .or. el%ncxs_T(it) > MAX_CXS_T) &
              call abort_run('CXSTATE size out of range in '//trim(fname))
+          if (.not. ieee_is_finite(el%cxs_greact(it)) .or. &
+              .not. ieee_is_finite(el%cxs_dip(it)) .or. el%cxs_greact(it) <= 0.0_wp) &
+             call abort_run('invalid CXSTATE weight or energy in '//trim(fname))
           ncxs_seen = 0
        case ('CXSTATET')
+          n = el%ncxs_T(it)
+          if (n < 2 .or. cxs_grid(it)) &
+             call abort_run('CXSTATET without its CXSTATE or repeated in '//trim(fname))
           backspace(unit)
-          read(unit,*) key, el%cxs_T(1:el%ncxs_T(it),it)
+          tab_T = 0.0_wp
+          read(unit,*) key, tab_T(1:n)
+          if (.not. all(ieee_is_finite(tab_T(1:n))) .or. any(tab_T(1:n) <= 0.0_wp)) &
+             call abort_run('nonpositive or nonfinite CXSTATET temperature in '//trim(fname))
+          if (any(tab_T(2:n) <= tab_T(1:n-1))) &
+             call abort_run('nonincreasing CXSTATET temperature in '//trim(fname))
+          cxs_grid(it) = .true.
+          el%cxs_lnT(1:n,it) = log(tab_T(1:n))
        case ('CXSTATEK')
           ncxs_seen = ncxs_seen + 1
           if (ncxs_seen > el%ncxs_term(it)) &
              call abort_run('more CXSTATEK rows than CXSTATE terms in '// &
                               trim(fname))
           backspace(unit)
+          tab_k = 0.0_wp
           read(unit,*) key, label, el%cxs_lev(1:2,ncxs_seen,it), &
                        el%cxs_g(ncxs_seen,it), el%cxs_E(ncxs_seen,it), &
-                       el%cxs_k(1:el%ncxs_T(it),ncxs_seen,it)
+                       tab_k(1:el%ncxs_T(it))
+          if (.not. all(ieee_is_finite(tab_k(1:el%ncxs_T(it)))) .or. &
+              any(tab_k(1:el%ncxs_T(it)) <= 0.0_wp)) &
+             call abort_run('nonpositive or nonfinite CXSTATEK rate in '//trim(fname))
+          if (.not. ieee_is_finite(el%cxs_g(ncxs_seen,it)) .or. &
+              .not. ieee_is_finite(el%cxs_E(ncxs_seen,it)) .or. &
+              el%cxs_g(ncxs_seen,it) <= 0.0_wp) &
+             call abort_run('invalid CXSTATEK weight or energy in '//trim(fname))
+          !--- the terms are rows of distinct levels, in increasing order
+          n = 0
+          if (ncxs_seen > 1) n = el%cxs_lev(2,ncxs_seen-1,it)
+          if (el%cxs_lev(1,ncxs_seen,it) <= n .or. &
+              el%cxs_lev(2,ncxs_seen,it) < el%cxs_lev(1,ncxs_seen,it)) &
+             call abort_run('CXSTATEK terms overlap or are out of order in '//trim(fname))
+          el%cxs_lnk(1:el%ncxs_T(it),ncxs_seen,it) = log(tab_k(1:el%ncxs_T(it)))
+          cxs_rows(it) = ncxs_seen
        case ('CXHEAT')
           read(line,*) key, el%cxheat(1:3,it)
           el%has_cxheat(it) = .true.
@@ -899,7 +940,7 @@ contains
           call abort_run(trim(fname)//': CXR form 8 without a CXRTAB row')
        if ((el%cxi_form(it) == 9 .or. el%cxr_form(it) == 9) .and. &
            (el%cxi_form(it) /= el%cxr_form(it) .or. el%ncxs_term(it) < 1 .or. &
-            any(el%cxs_k(1:el%ncxs_T(it),1:el%ncxs_term(it),it) <= 0.0_wp))) &
+            cxs_rows(it) /= el%ncxs_term(it) .or. .not. cxs_grid(it))) &
           call abort_run(trim(fname)//': CX form 9 needs both directions '// &
                            'and complete CXSTATE rows')
        !--- charge-exchange heating needs the energy of every carried
@@ -968,7 +1009,7 @@ contains
     real(kind=wp), intent(in) :: T
     real(kind=wp), intent(in), optional :: ne
     real(kind=wp) :: lt, w, kr(MAX_CXS_TERM), f(MAX_CXS_TERM)
-    integer :: n, j
+    integer :: n, j, jhi, jmid
     k = 0.0_wp
     if (it >= 5 .and. .not. par%langevin_charge_exchange) return
     if (elems(ie)%cxr_form(it) == 9) then
@@ -992,14 +1033,20 @@ contains
        return
     end if
     n = elems(ie)%ncxr_tab(it)
-    associate (tt => elems(ie)%cxr_tab_T(1:n,it), kk => elems(ie)%cxr_tab_k(1:n,it))
-      lt = log(min(max(T, tt(1)), tt(n)))
-      j = 1
-      do while (j < n-1 .and. lt > log(tt(j+1)))
-         j = j + 1
+    associate (lnT => elems(ie)%cxr_tab_lnT(1:n,it), lnk => elems(ie)%cxr_tab_lnk(1:n,it))
+      lt = min(max(log(T), lnT(1)), lnT(n))
+      !--- the interval j: ln T_j < lt <= ln T_(j+1), the first one at T_1
+      j = 1;  jhi = n
+      do while (jhi - j > 1)
+         jmid = (j + jhi)/2
+         if (lt > lnT(jmid)) then
+            j = jmid
+         else
+            jhi = jmid
+         end if
       end do
-      w = (lt - log(tt(j)))/(log(tt(j+1)) - log(tt(j)))
-      k = exp(log(kk(j)) + w*(log(kk(j+1)) - log(kk(j))))
+      w = (lt - lnT(j))/(lnT(j+1) - lnT(j))
+      k = exp(lnk(j) + w*(lnk(j+1) - lnk(j)))
     end associate
   end function cxr_rate
 
@@ -1024,18 +1071,19 @@ contains
     real(kind=wp) :: lt, w
     integer :: n, j, i
     kf = 0.0_wp
+    if (it >= 5 .and. .not. par%langevin_charge_exchange) return
     n = elems(ie)%ncxs_T(it)
-    associate (tt => elems(ie)%cxs_T(1:n,it))
-      lt = log(min(max(T, tt(1)), tt(n)))
+    associate (lnT => elems(ie)%cxs_lnT(1:n,it))
+      lt = min(max(log(T), lnT(1)), lnT(n))
       i = 1
-      do while (i < n-1 .and. lt > log(tt(i+1)))
+      do while (i < n-1 .and. lt > lnT(i+1))
          i = i + 1
       end do
-      w = (lt - log(tt(i)))/(log(tt(i+1)) - log(tt(i)))
+      w = (lt - lnT(i))/(lnT(i+1) - lnT(i))
     end associate
     do j = 1, elems(ie)%ncxs_term(it)
-       kf(j) = exp(log(elems(ie)%cxs_k(i,j,it)) &
-                   + w*(log(elems(ie)%cxs_k(i+1,j,it)) - log(elems(ie)%cxs_k(i,j,it))))
+       kf(j) = exp(elems(ie)%cxs_lnk(i,j,it) &
+                   + w*(elems(ie)%cxs_lnk(i+1,j,it) - elems(ie)%cxs_lnk(i,j,it)))
     end do
   end subroutine cxs_forward_terms
 
@@ -1219,7 +1267,12 @@ contains
   end subroutine species_gamma_compute
 
   !=========================================================================
-  ! Fill the (leaf, T) rate cache for the n_e fixed point.
+  ! The metal rates of leaf il at T for the n_e fixed point: its
+  ! photoionization rates and the coefficients at T.  The coefficients are
+  ! those of the last temperature asked for: a call of species_fractions,
+  ! metal_charge_exchange_heating or metal_ionization_cooling at another T
+  ! replaces them, and this routine is then called again before the fixed
+  ! point is continued.
   !=========================================================================
   subroutine species_ne_prepare(il, T)
     implicit none
@@ -1229,21 +1282,43 @@ contains
     do ie = 1, n_elements
        do it = 1, elems(ie)%nstage-1
           cch_gam(it,ie) = egam(ie)%g(it,il)
-          cch_ci(it,ie) = metal_electron_impact_ionization(elems(ie), it, T)
+       end do
+    end do
+    call metal_rate_coefficients(T)
+  end subroutine species_ne_prepare
+
+  !=========================================================================
+  ! The coefficients of every metal transition that depend on T alone:
+  ! electron-impact ionization, recombination and both directions of charge
+  ! exchange (a form-9 reverse by product term, its populations at n_e being
+  ! applied where n_e is known).  Nothing is done when they are those of T
+  ! and of the options already; species_setup discards them (cch_T = 0).
+  !=========================================================================
+  subroutine metal_rate_coefficients(T)
+    implicit none
+    real(kind=wp), intent(in) :: T
+    logical :: options(3)
+    integer :: ie, it
+    options = [par%metal_collisional_ionization, par%langevin_charge_exchange, &
+               trim(par%ci_model) == 'dere_hybrid']
+    if (T == cch_T .and. all(options .eqv. cch_options)) return
+    do ie = 1, n_elements
+       do it = 1, elems(ie)%nstage-1
+          cch_ci(it,ie)  = metal_electron_impact_ionization(elems(ie), it, T)
           cch_rec(it,ie) = alpha_rec(elems(ie), it, T)
           cch_cxi(it,ie) = 0.0_wp
           cch_cxr(it,ie) = 0.0_wp
-          if (elems(ie)%cxi_form(it) > 0) cch_cxi(it,ie) = &
-             cxi_rate(ie, it, T)
-          if (elems(ie)%cxr_form(it) > 0 .and. elems(ie)%cxr_form(it) /= 9) &
-             cch_cxr(it,ie) = cxr_rate(ie, it, T)
-          if (elems(ie)%cxr_form(it) == 9) &
+          if (elems(ie)%cxi_form(it) > 0) cch_cxi(it,ie) = cxi_rate(ie, it, T)
+          if (elems(ie)%cxr_form(it) == 9) then
              call cxs_reverse_terms(ie, it, T, cch_cxs(:,it,ie))
+          else if (elems(ie)%cxr_form(it) > 0) then
+             cch_cxr(it,ie) = cxr_rate(ie, it, T)
+          end if
        end do
     end do
     cch_T = T
-    cch_il = il
-  end subroutine species_ne_prepare
+    cch_options = options
+  end subroutine metal_rate_coefficients
 
   !=========================================================================
   ! The three sums over the metal cascade that hydrogen's balance and the
@@ -1559,10 +1634,11 @@ contains
     integer,       intent(in) :: il
     real(kind=wp), intent(in) :: T, nH, ne, nHI, nHII
     real(kind=wp) :: frac(MAX_ST), nel, k_ion, k_rec
-    real(kind=wp) :: kf(MAX_CXS_TERM), kr(MAX_CXS_TERM), fpop(MAX_CXS_TERM)
+    real(kind=wp) :: kf(MAX_CXS_TERM), fpop(MAX_CXS_TERM)
     real(kind=wp) :: de(MAX_CXS_TERM)
     integer :: ie, it, nt
     heat = 0.0_wp
+    call metal_rate_coefficients(T)
     do ie = 1, n_elements
        if (all(elems(ie)%cxi_form(1:elems(ie)%nstage-1) <= 0) .and. &
            all(elems(ie)%cxr_form(1:elems(ie)%nstage-1) <= 0)) cycle
@@ -1574,17 +1650,14 @@ contains
              !--- dIP - E_j (the term's excitation radiated, as for the
              !--- CXHEAT products), and the reverse from j takes it back
              call cxs_forward_terms(ie, it, T, kf)
-             call cxs_reverse_terms(ie, it, T, kr)
              call cxs_populations(ie, it, T, ne, fpop)
              nt = elems(ie)%ncxs_term(it)
              de(1:nt) = elems(ie)%cxs_dip(it) - elems(ie)%cxs_E(1:nt,it)
              heat = heat + nel*( frac(it)*nHII*sum(kf(1:nt)*de(1:nt)) &
-                               - frac(it+1)*nHI*sum(fpop(1:nt)*kr(1:nt)*de(1:nt)) )
+                               - frac(it+1)*nHI*sum(fpop(1:nt)*cch_cxs(1:nt,it,ie)*de(1:nt)) )
              cycle
           end if
-          k_ion = 0.0_wp;  k_rec = 0.0_wp
-          if (elems(ie)%cxi_form(it) > 0) k_ion = cxi_rate(ie, it, T)
-          if (elems(ie)%cxr_form(it) > 0) k_rec = cxr_rate(ie, it, T)
+          k_ion = cch_cxi(it,ie);  k_rec = cch_cxr(it,ie)
           if (elems(ie)%cxheat(3,it) > 0.0_wp) &
              k_ion = min(k_ion, elems(ie)%cxheat(3,it)*k_rec &
                      *exp(min(elems(ie)%cxheat(1,it)*ev2erg/(kboltz_cgs*T), 600.0_wp)))
@@ -1642,19 +1715,19 @@ contains
     integer,       intent(in) :: il
     real(kind=wp), intent(in) :: T, nH, ne, nHI, nHII
     real(kind=wp), parameter :: H = 1.0e-4_wp       ! ln T step of d alpha/d ln T
-    real(kind=wp) :: frac(MAX_ST), nel, a0, beta, cci
+    real(kind=wp) :: frac(MAX_ST), nel, a0, beta
     integer :: ie, it
     cool = 0.0_wp
+    call metal_rate_coefficients(T)
     do ie = 1, n_elements
        call species_fractions(ie, il, T, ne, nHI, nHII, frac)
        nel = elems(ie)%abund*nH
        do it = 1, elems(ie)%nstage-1
-          a0   = alpha_rec(elems(ie), it, T)
+          a0   = cch_rec(it,ie)
           beta = kboltz_cgs*T*(1.5_wp*a0 + (alpha_rec(elems(ie), it, T*exp(H)) &
                  - alpha_rec(elems(ie), it, T*exp(-H)))/(2.0_wp*H))
-          cci = metal_electron_impact_ionization(elems(ie), it, T)
           cool = cool + ne*nel*( frac(it+1)*beta &
-                 + frac(it)*cci*elems(ie)%eth(it)*ev2erg )
+                 + frac(it)*cch_ci(it,ie)*elems(ie)%eth(it)*ev2erg )
        end do
     end do
   end function metal_ionization_cooling
@@ -1953,7 +2026,8 @@ contains
     real(kind=wp), intent(in)  :: T, ne, nHI, nHII
     real(kind=wp), intent(out) :: frac(MAX_ST)
     real(kind=wp) :: ionization(MAX_ST-1), recombination(MAX_ST-1)
-    integer :: it, ns, status
+    real(kind=wp) :: fpop(MAX_CXS_TERM)
+    integer :: it, ns, nt, status
 
     frac = 0.0_wp
     ns = elems(ie)%nstage
@@ -1967,37 +2041,21 @@ contains
        frac(1) = 1.0_wp
        return
     end if
-    !--- The thermal balance asks for the fractions of every element several
-    !--- times at one trial (leaf, T) (metal_cooling, metal_cooling_H,
-    !--- metal_freefree, metal_heating, ...): reuse the T-dependent
-    !--- coefficients species_ne_prepare evaluated for that (leaf, T) -- the
-    !--- same functions of the same arguments, summed in the same order --
-    !--- when its photoionization rates are still the leaf's.  Only the n_e-dependent product populations of form 9 are
-    !--- evaluated here.
-    if (cch_il == il .and. cch_T == T .and. &
-        all(cch_gam(1:ns-1,ie) == egam(ie)%g(1:ns-1,il))) then
-       do it = 1, ns-1
-          ionization(it) = cch_gam(it,ie) + ne*cch_ci(it,ie)
-          if (elems(ie)%cxi_form(it) > 0) &
-             ionization(it) = ionization(it) + nHII*cch_cxi(it,ie)
-          recombination(it) = ne*cch_rec(it,ie)
-          if (elems(ie)%cxr_form(it) == 9) then
-             recombination(it) = recombination(it) + nHI*cxr_rate(ie, it, T, ne)
-          else if (elems(ie)%cxr_form(it) > 0) then
-             recombination(it) = recombination(it) + nHI*cch_cxr(it,ie)
-          end if
-       end do
-    else
-       do it = 1, ns-1
-          ionization(it) = egam(ie)%g(it,il) &
-               + ne*metal_electron_impact_ionization(elems(ie), it, T)
-          if (elems(ie)%cxi_form(it) > 0) &
-             ionization(it) = ionization(it) + nHII*cxi_rate(ie, it, T)
-          recombination(it) = ne*alpha_rec(elems(ie), it, T)
-          if (elems(ie)%cxr_form(it) > 0) &
-             recombination(it) = recombination(it) + nHI*cxr_rate(ie, it, T, ne)
-       end do
-    end if
+    !--- the coefficients at T, those of the ionization balance where it was
+    !--- solved at this T; only the product-term populations of form 9 depend
+    !--- on n_e
+    call metal_rate_coefficients(T)
+    do it = 1, ns-1
+       ionization(it) = egam(ie)%g(it,il) + ne*cch_ci(it,ie) + nHII*cch_cxi(it,ie)
+       if (elems(ie)%cxr_form(it) == 9) then
+          nt = elems(ie)%ncxs_term(it)
+          call cxs_populations(ie, it, T, ne, fpop)
+          recombination(it) = ne*cch_rec(it,ie) &
+                              + nHI*sum(fpop(1:nt)*cch_cxs(1:nt,it,ie))
+       else
+          recombination(it) = ne*cch_rec(it,ie) + nHI*cch_cxr(it,ie)
+       end if
+    end do
     call adjacent_ion_fractions(ionization(1:ns-1), recombination(1:ns-1), frac(1:ns), status)
     if (status /= 0) call ion_stage_balance_error(ie, status)
   end subroutine species_fractions
@@ -2086,6 +2144,7 @@ contains
   !=========================================================================
   subroutine species_write(file, status, include_rates)
     use iofile_mod
+    use leaf_image_mod, only : write_leaf_array
     implicit none
     type(io_file_type), intent(inout) :: file
     integer, intent(inout) :: status
@@ -2095,18 +2154,18 @@ contains
 
     if (status /= 0) return
     do ie = 1, n_elements
-       call io_append_image(file, stage_frac(ie)%g, status, bitpix=-64)
+       call write_leaf_array(file, stage_frac(ie)%g, status)
        write(extname,'(3a)') 'x_', trim(elems(ie)%name), '_stages'
        call io_put_keyword(file,'EXTNAME',trim(extname), &
             'ion fractions (stage, leaf)',status)
        call io_put_keyword(file,'ABUND',elems(ie)%abund,'n(X)/n(H)',status)
 
        if (include_rates) then
-          call io_append_image(file, egam(ie)%g, status, bitpix=-64)
+          call write_leaf_array(file, egam(ie)%g, status)
           write(extname,'(3a)') 'Gamma_', trim(elems(ie)%name), '_stages'
           call io_put_keyword(file,'EXTNAME',trim(extname), &
                'photoionization rates (transition, leaf) [s^-1]',status)
-          call io_append_image(file, eheat(ie)%g, status, bitpix=-64)
+          call write_leaf_array(file, eheat(ie)%g, status)
           write(extname,'(3a)') 'Heat_', trim(elems(ie)%name), '_stages'
           call io_put_keyword(file,'EXTNAME',trim(extname), &
                'photoheating (transition, leaf) [erg/s per ion]',status)

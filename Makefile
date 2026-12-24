@@ -95,6 +95,7 @@ OBJS	= \
 	fitsio_mod.o \
 	hdf5io_mod.o \
 	iofile_mod.o \
+	leaf_image_mod.o \
 	read_mod.o \
 	physics_amr_mod.o \
 	octree_mod.o \

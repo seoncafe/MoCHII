@@ -448,6 +448,7 @@ contains
     use octree_mod, only : amr_grid, leaf_cx, leaf_cy, leaf_cz
     use cellinfo_mod, only : write_leaf_size, write_medium_keywords
     use iofile_mod
+    use leaf_image_mod, only : write_leaf_array
     use utility,    only : abort_run
     implicit none
     real(kind=wp), intent(in) :: em_band(:,:), band_wl(:)
@@ -470,12 +471,12 @@ contains
        lxyz(il,2) = leaf_cy(il)
        lxyz(il,3) = leaf_cz(il)
     end do
-    call io_append_image(file, lxyz, status, bitpix=-64)
+    call write_leaf_array(file, lxyz, status, exact=.true.)
     call io_put_keyword(file,'EXTNAME','LeafXYZ', &
          'leaf center x,y,z (code units)',status)
     call write_medium_keywords(file, status)
     call write_leaf_size(file, status)
-    call io_append_image(file, em_band(1:nband,:), status, bitpix=-64)
+    call write_leaf_array(file, em_band(1:nband,:), status)
     call io_put_keyword(file,'EXTNAME','emis_dust', &
          'dust band emissivity [erg/s/cm^3/um]',status)
     wl_A = band_wl(1:nband)*1.0e4_wp

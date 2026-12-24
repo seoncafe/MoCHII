@@ -54,7 +54,8 @@ contains
   ! V = (pi/6)(size*DIST_CM)^3 cm^3.
   !=========================================================================
   subroutine write_leaf_size(file, status)
-  use iofile_mod, only : io_file_type, io_append_image, io_put_keyword
+  use iofile_mod, only : io_file_type, io_put_keyword
+  use leaf_image_mod, only : write_leaf_array
   type(io_file_type), intent(inout) :: file
   integer,            intent(inout) :: status
   real(kind=wp), allocatable :: size_code(:)
@@ -63,7 +64,7 @@ contains
   do il = 1, amr_grid%nleaf
      size_code(il) = leaf_extent(il)
   end do
-  call io_append_image(file, size_code, status, bitpix=-64)
+  call write_leaf_array(file, size_code, status, exact=.true.)
   if (amr_grid%clump) then
      call io_put_keyword(file, 'EXTNAME', 'LeafSize', &
           'sphere diameter; V = (pi/6)(size*DIST_CM)^3', status)

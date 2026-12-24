@@ -17,13 +17,15 @@ module hdf5io_mod
 ! Current limitations:
 !   - out_merge (read-old + sum + write-new) is not supported when both
 !     ends are HDF5; io_open_old works for plain reads only.
-!   - hsize_t / hid_t are assumed to be 8-byte integers (true of HDF5 1.14
-!     and 2.2; H5f90i_gen.h maps both to 8-byte kinds).
+!   - hsize_t / hid_t are assumed to be 8-byte integers (true of HDF5 2;
+!     H5f90i_gen.h maps both to 8-byte kinds).
+!   - HDF5 2 is needed (H5Dread_chunk2).
 !
 #ifdef HDF5
   use hdf5
 #endif
-  use, intrinsic :: iso_fortran_env, only: real32, real64, int32, int64
+  use, intrinsic :: iso_fortran_env, only: real32, real64, int8, int32, int64
+  use, intrinsic :: iso_c_binding, only: c_int, c_int32_t, c_size_t, c_long
   implicit none
   private
 
@@ -55,6 +57,7 @@ module hdf5io_mod
   public :: hdf5_append_1D_real32,hdf5_append_2D_real32,hdf5_append_3D_real32,hdf5_append_4D_real32
   public :: hdf5_append_1D_real64,hdf5_append_2D_real64,hdf5_append_3D_real64,hdf5_append_4D_real64
   public :: hdf5_append_5D_real64
+  public :: hdf5_create_image, hdf5_write_image_part, hdf5_read_image_part
   public :: hdf5_append_1D_int32, hdf5_append_2D_int32, hdf5_append_3D_int32, hdf5_append_4D_int32
   public :: hdf5_read_table_column_real32, hdf5_read_table_column_real64
   public :: hdf5_read_table_column_int32,  hdf5_read_table_column_int64
@@ -71,7 +74,57 @@ module hdf5io_mod
   integer, parameter, public :: HDF5_ERR_SHAPE      = -9006
 
 #ifdef HDF5
+  !--- the C routines that write, measure and read one compressed chunk of a
+  !--- dataset (HDF5) and that compress and expand it (zlib, thread-safe)
+  interface
+     integer(c_int) function H5Dwrite_chunk(dset, dxpl, filters, offset, nbyte, buf) bind(c, name='H5Dwrite_chunk')
+       import :: c_int, c_int32_t, c_size_t, hid_t, hsize_t, int8
+       integer(hid_t),     value      :: dset, dxpl
+       integer(c_int32_t), value      :: filters
+       integer(hsize_t),   intent(in) :: offset(*)
+       integer(c_size_t),  value      :: nbyte
+       integer(int8),      intent(in) :: buf(*)
+     end function H5Dwrite_chunk
+     integer(c_int) function H5Dget_chunk_storage_size(dset, offset, nbyte) bind(c, name='H5Dget_chunk_storage_size')
+       import :: c_int, hid_t, hsize_t
+       integer(hid_t),   value       :: dset
+       integer(hsize_t), intent(in)  :: offset(*)
+       integer(hsize_t), intent(out) :: nbyte
+     end function H5Dget_chunk_storage_size
+     integer(c_int) function H5Dread_chunk2(dset, dxpl, offset, filters, buf, nbyte) bind(c, name='H5Dread_chunk2')
+       import :: c_int, c_int32_t, c_size_t, hid_t, hsize_t, int8
+       integer(hid_t),     value         :: dset, dxpl
+       integer(hsize_t),   intent(in)    :: offset(*)
+       integer(c_int32_t), intent(out)   :: filters
+       integer(int8),      intent(inout) :: buf(*)
+       integer(c_size_t),  intent(inout) :: nbyte
+     end function H5Dread_chunk2
+     integer(c_long) function compressBound(nbyte) bind(c, name='compressBound')
+       import :: c_long
+       integer(c_long), value :: nbyte
+     end function compressBound
+     integer(c_int) function compress2(dest, ndest, source, nsource, level) bind(c, name='compress2')
+       import :: c_int, c_long, int8
+       integer(int8),   intent(inout) :: dest(*)
+       integer(c_long), intent(inout) :: ndest
+       integer(int8),   intent(in)    :: source(*)
+       integer(c_long), value         :: nsource
+       integer(c_int),  value         :: level
+     end function compress2
+     integer(c_int) function uncompress(dest, ndest, source, nsource) bind(c, name='uncompress')
+       import :: c_int, c_long, int8
+       integer(int8),   intent(inout) :: dest(*)
+       integer(c_long), intent(inout) :: ndest
+       integer(int8),   intent(in)    :: source(*)
+       integer(c_long), value         :: nsource
+     end function uncompress
+  end interface
+
   logical :: hdf5_initialized = .false.
+
+  !--- the most values in a chunk of an image_part dataset that is compressed or
+  !--- expanded here (each thread holds one)
+  integer, parameter :: CHUNK_VALUES = 16384
 #endif
 
 contains
@@ -1563,6 +1616,415 @@ contains
   end subroutine hdf5_append_4D_int32
 
 !=============================================================================
+!  An image of 64-bit reals too large to be held twice: hdf5_create_image makes
+!  the section and its dataset, and each hdf5_write_image_part writes the block
+!  of count(:) values that begins at start(:) (1-based) along each axis.
+!  hdf5_read_image_part reads such a block of the current section.  An image
+!  has one or two axes.
+!
+!  An image of more than 4096 values is stored in chunks (image_chunk), with the
+!  bytes of the values of a chunk rearranged (HDF5's shuffle filter: the first
+!  bytes of all values, then the second ones, ...) and gzip level 1.  Any HDF5
+!  reader undoes both.  The library applies the filters on one thread.  A block
+!  of whole chunks is therefore compressed here, by all OpenMP threads if the
+!  code is compiled with OpenMP, and the chunks are handed to the library as
+!  they are to be stored.  A block that is not made of whole chunks goes
+!  through the library, as does a smaller image, which has neither chunks nor
+!  filters.  Reading does the same, for every file whose chunks hold at most
+!  CHUNK_VALUES values and are stored with gzip, with or without the
+!  rearrangement.
+!
+!  With exact = .false. (par%round_output) values are stored with 24
+!  significant bits (relative error <= 6e-8), which halves the file: the lower
+!  bits of a Monte Carlo result are noise, and noise cannot be compressed.
+!  They remain 64-bit reals, with their full range.  exact = .true. stores the
+!  values as they are.
+!=============================================================================
+  subroutine hdf5_create_image(state, dims, status)
+    type(hdf5_state_type), intent(inout) :: state
+    integer,               intent(in)    :: dims(:)
+    integer,               intent(inout) :: status
+    integer(hsize_t) :: extent(size(dims)), chunk(size(dims))
+    integer(hid_t) :: gid, space_id, dset_id, dcpl_id
+    integer :: ierr, ierr_close
+    call begin_new_section(state, status, gid); if (status /= 0) return
+    extent = dims
+    dset_id = -1_hid_t
+    call h5screate_simple_f(size(dims), extent, space_id, ierr)
+    if (ierr /= 0) then; status = HDF5_ERR_BACKEND; return; endif
+    call h5pcreate_f(H5P_DATASET_CREATE_F, dcpl_id, ierr)
+    call record_hdf5_error(status, ierr)
+    if (status == 0) then
+       if (product(extent) > 4096_hsize_t) then
+          chunk = image_chunk(dims)
+          call h5pset_chunk_f(dcpl_id, size(dims), chunk, ierr);  call record_hdf5_error(status, ierr)
+          call h5pset_shuffle_f(dcpl_id, ierr);                   call record_hdf5_error(status, ierr)
+          call h5pset_deflate_f(dcpl_id, 1, ierr);                call record_hdf5_error(status, ierr)
+       endif
+       if (status == 0) then
+          call h5dcreate_f(gid, 'data', H5T_NATIVE_DOUBLE, space_id, dset_id, ierr, dcpl_id)
+          call record_hdf5_error(status, ierr)
+       endif
+       if (dset_id >= 0_hid_t) then
+          call h5dclose_f(dset_id, ierr_close);  call record_hdf5_error(status, ierr_close)
+       endif
+       call h5pclose_f(dcpl_id, ierr_close);  call record_hdf5_error(status, ierr_close)
+    endif
+    call h5sclose_f(space_id, ierr_close);  call record_hdf5_error(status, ierr_close)
+  end subroutine hdf5_create_image
+
+  !--- The chunk of an image of shape dims.  The parts that leaf_image_mod
+  !--- makes are multiples of 4096 leaves for up to 1024 values of a leaf, and
+  !--- of 64 leaves beyond; the chunk divides them.  It holds at most
+  !--- CHUNK_VALUES values, so that a part of 2^22 values keeps all threads busy.
+  pure function image_chunk(dims) result(chunk)
+    integer, intent(in) :: dims(:)
+    integer :: chunk(size(dims)), long, nrow
+    chunk = min(dims, 4096)
+    if (size(dims) == 1) return
+    long  = maxloc(dims, 1)
+    nrow  = dims(3-long)
+    chunk = min(dims, 64)
+    if (nrow > 1024) return
+    chunk(long) = 4096
+    do while (chunk(long) > 64 .and. chunk(long)*chunk(3-long) > CHUNK_VALUES)
+       chunk(long) = chunk(long)/2
+    end do
+    chunk(long) = min(dims(long), chunk(long))
+  end function image_chunk
+
+  !--- x with 24 significant bits
+  elemental real(real64) function round_to_24_bits(x) result(y)
+    real(real64), intent(in) :: x
+    integer(int64), parameter :: DROPPED = 29_int64
+    integer(int64) :: bits
+    integer :: exponent_field
+    !--- the test is on the bits: a comparison of a NaN is not reliable with
+    !--- fast floating-point options.  0 and subnormal numbers have the field 0,
+    !--- infinity and NaN 2047; the last binade (2046) could round to infinity
+    bits = transfer(x, bits)
+    exponent_field = int(ibits(bits, 52, 11))
+    if (exponent_field > 0 .and. exponent_field < 2046) &
+       bits = ishft(ishft(bits + ishft(1_int64, DROPPED-1), -DROPPED), DROPPED)
+    y = transfer(bits, y)
+  end function round_to_24_bits
+
+  !--- How the image is stored: chunk(:) (1 for an absent second axis), gzip
+  !--- level, and whether the bytes are rearranged.  whole: the block
+  !--- (start, count) is made of complete chunks that the routines below can
+  !--- compress or expand.  It is .false. for any other dataset, for chunks of
+  !--- more than CHUNK_VALUES values (a file written by another program) and
+  !--- where a query fails: the library then takes the block, and reports what
+  !--- is wrong.
+  subroutine chunks_of_block(dset_id, dims, start, count, chunk, level, shuffled, whole)
+    integer(hid_t), intent(in)  :: dset_id
+    integer,        intent(in)  :: dims(:), start(:), count(:)
+    integer,        intent(out) :: chunk(2), level
+    logical,        intent(out) :: shuffled, whole
+    integer(hsize_t) :: chunk_dims(size(dims))
+    integer(hid_t)   :: plist, dtype
+    integer(size_t)  :: nvalue, name_length
+    integer :: ierr, ierr_close, layout, nfilter, i, id(2), flags, cd(8)
+    character(len=32) :: filter_name
+    logical :: same_type
+    chunk = 1;  level = 0;  shuffled = .false.;  whole = .false.
+    if (size(dims) > 2) return
+    call h5dget_type_f(dset_id, dtype, ierr);  if (ierr /= 0) return
+    call h5tequal_f(dtype, H5T_NATIVE_DOUBLE, same_type, ierr)
+    call h5tclose_f(dtype, ierr_close)
+    if (ierr /= 0 .or. .not. same_type) return
+    call h5dget_create_plist_f(dset_id, plist, ierr);  if (ierr /= 0) return
+    query: block
+      call h5pget_layout_f(plist, layout, ierr)
+      if (ierr /= 0 .or. layout /= H5D_CHUNKED_F) exit query
+      call h5pget_chunk_f(plist, size(dims), chunk_dims, ierr)      ! ierr: the rank, or -1
+      if (ierr /= size(dims)) exit query
+      if (any(chunk_dims > CHUNK_VALUES)) exit query
+      if (product(chunk_dims) > CHUNK_VALUES) exit query
+      call h5pget_nfilters_f(plist, nfilter, ierr)
+      if (ierr /= 0 .or. nfilter < 1 .or. nfilter > 2) exit query
+      do i = 1, nfilter
+         nvalue = size(cd);  name_length = len(filter_name)
+         call h5pget_filter_f(plist, i-1, flags, nvalue, cd, name_length, filter_name, id(i), ierr)
+         if (ierr /= 0) exit query
+      end do
+      if (id(nfilter) /= H5Z_FILTER_DEFLATE_F .or. nvalue < 1) exit query
+      if (nfilter == 2 .and. id(1) /= H5Z_FILTER_SHUFFLE_F) exit query
+      level    = cd(1)
+      shuffled = nfilter == 2
+      chunk(1:size(dims)) = int(chunk_dims)
+      whole = .true.
+      do i = 1, size(dims)
+         whole = whole .and. mod(start(i)-1, chunk(i)) == 0 .and. &
+                 (mod(count(i), chunk(i)) == 0 .or. start(i)-1+count(i) == dims(i))
+      end do
+    end block query
+    call h5pclose_f(plist, ierr_close)
+  end subroutine chunks_of_block
+
+  !--- chunk ic of the block: its first value (0-based) in the block along each
+  !--- axis, the number of values of the block it holds, and its place in the
+  !--- file in the order of the C interface
+  pure subroutine chunk_limits(ic, nchunk, chunk, start, count, first, n, offset)
+    integer,          intent(in)  :: ic, nchunk(2), chunk(2), start(:), count(2)
+    integer,          intent(out) :: first(2), n(2)
+    integer(hsize_t), intent(out) :: offset(2)
+    integer :: i, rank
+    first = [mod(ic-1, nchunk(1)), (ic-1)/nchunk(1)]*chunk
+    n     = min(chunk, count-first)
+    rank  = size(start)
+    offset = 0_hsize_t
+    do i = 1, rank
+       offset(rank+1-i) = start(i)-1+first(i)
+    end do
+  end subroutine chunk_limits
+
+  !--- the bytes of n values rearranged, and back
+  pure subroutine shuffle_bytes(n, bytes, planes)
+    integer,       intent(in)  :: n
+    integer(int8), intent(in)  :: bytes(8,n)
+    integer(int8), intent(out) :: planes(n,8)
+    planes = transpose(bytes)
+  end subroutine shuffle_bytes
+
+  pure subroutine unshuffle_bytes(n, planes, bytes)
+    integer,       intent(in)  :: n
+    integer(int8), intent(in)  :: planes(n,8)
+    integer(int8), intent(out) :: bytes(8,n)
+    bytes = transpose(planes)
+  end subroutine unshuffle_bytes
+
+  !--- one chunk of nvalue values compressed to nbyte bytes of packed (on
+  !--- entry nbyte is the length of packed), and back
+  subroutine compress_chunk(nvalue, level, shuffled, values, packed, nbyte, ok)
+    integer,         intent(in)    :: nvalue, level
+    logical,         intent(in)    :: shuffled
+    real(real64),    intent(in)    :: values(nvalue)
+    integer(c_long), intent(inout) :: nbyte
+    integer(int8),   intent(inout) :: packed(nbyte)
+    logical,         intent(out)   :: ok
+    integer(int8), allocatable :: bytes(:), planes(:)
+    bytes = transfer(values, [0_int8])
+    if (shuffled) then
+       allocate(planes(size(bytes)))
+       call shuffle_bytes(nvalue, bytes, planes)
+       call move_alloc(planes, bytes)
+    endif
+    ok = compress2(packed, nbyte, bytes, 8_c_long*nvalue, int(level, c_int)) == 0
+  end subroutine compress_chunk
+
+  subroutine expand_chunk(nvalue, shuffled, packed, nbyte, values, ok)
+    integer,         intent(in)  :: nvalue
+    logical,         intent(in)  :: shuffled
+    integer(c_long), intent(in)  :: nbyte
+    integer(int8),   intent(in)  :: packed(nbyte)
+    real(real64),    intent(out) :: values(nvalue)
+    logical,         intent(out) :: ok
+    integer(int8), allocatable :: bytes(:), planes(:)
+    integer(c_long) :: expanded
+    allocate(bytes(8*nvalue))
+    expanded = size(bytes, kind=c_long)
+    ok = uncompress(bytes, expanded, packed, nbyte) == 0
+    ok = ok .and. expanded == size(bytes, kind=c_long)
+    values = 0.0_real64
+    if (.not. ok) return
+    if (shuffled) then
+       call move_alloc(bytes, planes)
+       allocate(bytes(8*nvalue))
+       call unshuffle_bytes(nvalue, planes, bytes)
+    endif
+    values = transfer(bytes, values)
+  end subroutine expand_chunk
+
+  subroutine write_whole_chunks(dset_id, start, count, chunk, level, shuffled, values, exact, status)
+    integer(hid_t), intent(in)    :: dset_id
+    integer,        intent(in)    :: start(:), count(2), chunk(2), level
+    logical,        intent(in)    :: shuffled, exact
+    real(real64),   intent(in)    :: values(count(1),count(2))
+    integer,        intent(inout) :: status
+    integer(int8),   allocatable :: packed(:,:)
+    integer(c_long), allocatable :: nbyte(:)
+    real(real64)     :: cell(chunk(1),chunk(2))
+    integer(hsize_t) :: offset(2)
+    integer :: nchunk(2), first(2), n(2), ic, failed
+    logical :: ok
+    nchunk = (count + chunk - 1)/chunk
+    allocate(packed(compressBound(8_c_long*size(cell)), product(nchunk)), nbyte(product(nchunk)))
+    nbyte = size(packed, 1, c_long)
+    failed = 0
+    !$omp parallel do schedule(dynamic, 1) private(ic, first, n, offset, cell, ok) reduction(+:failed)
+    do ic = 1, product(nchunk)
+       call chunk_limits(ic, nchunk, chunk, start, count, first, n, offset)
+       cell = 0.0_real64
+       cell(1:n(1),1:n(2)) = values(first(1)+1:first(1)+n(1), first(2)+1:first(2)+n(2))
+       if (.not. exact) cell = round_to_24_bits(cell)
+       call compress_chunk(size(cell), level, shuffled, cell, packed(:,ic), nbyte(ic), ok)
+       if (.not. ok) failed = failed+1
+    end do
+    !$omp end parallel do
+    if (failed > 0) then; status = HDF5_ERR_BACKEND; return; endif
+    do ic = 1, product(nchunk)
+       call chunk_limits(ic, nchunk, chunk, start, count, first, n, offset)
+       if (H5Dwrite_chunk(dset_id, H5P_DEFAULT_F, 0_c_int32_t, offset, &
+                          int(nbyte(ic), c_size_t), packed(:,ic)) < 0) then
+          status = HDF5_ERR_BACKEND
+          return
+       endif
+    end do
+  end subroutine write_whole_chunks
+
+  !--- done = .false.: a chunk is absent or was stored without a filter, and
+  !--- the library must read the block
+  subroutine read_whole_chunks(dset_id, start, count, chunk, shuffled, values, done, status)
+    integer(hid_t), intent(in)    :: dset_id
+    integer,        intent(in)    :: start(:), count(2), chunk(2)
+    logical,        intent(in)    :: shuffled
+    real(real64),   intent(inout) :: values(count(1),count(2))
+    logical,        intent(out)   :: done
+    integer,        intent(inout) :: status
+    integer(int8),     allocatable :: packed(:,:)
+    integer(hsize_t),  allocatable :: nbyte(:)
+    real(real64)       :: cell(chunk(1),chunk(2))
+    integer(hsize_t)   :: offset(2)
+    integer(c_size_t)  :: buffer_bytes
+    integer(c_int32_t) :: filters
+    integer :: nchunk(2), first(2), n(2), ic, failed
+    logical :: ok
+    done = .false.
+    nchunk = (count + chunk - 1)/chunk
+    allocate(nbyte(product(nchunk)))
+    do ic = 1, product(nchunk)
+       call chunk_limits(ic, nchunk, chunk, start, count, first, n, offset)
+       if (H5Dget_chunk_storage_size(dset_id, offset, nbyte(ic)) < 0) return
+       if (nbyte(ic) == 0_hsize_t) return
+    end do
+    allocate(packed(maxval(nbyte), product(nchunk)))
+    do ic = 1, product(nchunk)
+       call chunk_limits(ic, nchunk, chunk, start, count, first, n, offset)
+       buffer_bytes = size(packed, 1, c_size_t)
+       if (H5Dread_chunk2(dset_id, H5P_DEFAULT_F, offset, filters, packed(:,ic), buffer_bytes) < 0) then
+          status = HDF5_ERR_BACKEND
+          return
+       endif
+       if (filters /= 0_c_int32_t) return
+    end do
+    failed = 0
+    !$omp parallel do schedule(dynamic, 1) private(ic, first, n, offset, cell, ok) reduction(+:failed)
+    do ic = 1, product(nchunk)
+       call chunk_limits(ic, nchunk, chunk, start, count, first, n, offset)
+       call expand_chunk(size(cell), shuffled, packed(:,ic), int(nbyte(ic), c_long), cell, ok)
+       if (.not. ok) then
+          failed = failed+1
+          cycle
+       endif
+       values(first(1)+1:first(1)+n(1), first(2)+1:first(2)+n(2)) = cell(1:n(1),1:n(2))
+    end do
+    !$omp end parallel do
+    if (failed > 0) then; status = HDF5_ERR_BACKEND; return; endif
+    done = .true.
+  end subroutine read_whole_chunks
+
+  !--- the current section's dataset, of shape dims, with the block
+  !--- (start, count) selected in its file space, and a memory space for it
+  subroutine open_image_part(state, dims, start, count, dset_id, file_space, memory_space, status)
+    type(hdf5_state_type), intent(in)    :: state
+    integer,               intent(in)    :: dims(:), start(:), count(:)
+    integer(hid_t),        intent(out)   :: dset_id, file_space, memory_space
+    integer,               intent(inout) :: status
+    integer(hsize_t) :: extent(size(dims)), offset(size(dims)), block(size(dims))
+    integer :: ierr
+    dset_id = -1_hid_t;  file_space = -1_hid_t;  memory_space = -1_hid_t
+    if (status /= 0) return
+    extent = dims
+    offset = start - 1
+    block  = count
+    call h5dopen_f(int(state%cur_group, hid_t), 'data', dset_id, ierr)
+    if (ierr /= 0) then; status = HDF5_ERR_NOT_FOUND; return; endif
+    if (.not. dataset_has_shape(dset_id, extent, size(dims))) then
+       status = HDF5_ERR_SHAPE
+       return
+    endif
+    call h5dget_space_f(dset_id, file_space, ierr)
+    call record_hdf5_error(status, ierr)
+    if (status /= 0) return
+    call h5sselect_hyperslab_f(file_space, H5S_SELECT_SET_F, offset, block, ierr)
+    call record_hdf5_error(status, ierr)
+    call h5screate_simple_f(size(dims), block, memory_space, ierr)
+    call record_hdf5_error(status, ierr)
+  end subroutine open_image_part
+
+  subroutine close_image_part(dset_id, file_space, memory_space, status)
+    integer(hid_t), intent(in)    :: dset_id, file_space, memory_space
+    integer,        intent(inout) :: status
+    integer :: ierr
+    if (memory_space >= 0_hid_t) then
+       call h5sclose_f(memory_space, ierr);  call record_hdf5_error(status, ierr)
+    endif
+    if (file_space >= 0_hid_t) then
+       call h5sclose_f(file_space, ierr);  call record_hdf5_error(status, ierr)
+    endif
+    if (dset_id >= 0_hid_t) then
+       call h5dclose_f(dset_id, ierr);  call record_hdf5_error(status, ierr)
+    endif
+  end subroutine close_image_part
+
+  subroutine hdf5_write_image_part(state, dims, start, count, values, status, exact)
+    type(hdf5_state_type), intent(in)    :: state
+    integer,               intent(in)    :: dims(:), start(:), count(:)
+    real(real64),          intent(in)    :: values(*)
+    integer,               intent(inout) :: status
+    logical,               intent(in)    :: exact
+    integer(hid_t) :: dset_id, file_space, memory_space
+    integer(hsize_t) :: block(size(dims))
+    integer :: ierr, chunk(2), count2(2), level
+    logical :: shuffled, whole
+    real(real64), allocatable :: rounded(:)
+    call open_image_part(state, dims, start, count, dset_id, file_space, memory_space, status)
+    if (status == 0) then
+       call chunks_of_block(dset_id, dims, start, count, chunk, level, shuffled, whole)
+       block = count
+       if (whole) then
+          count2 = 1;  count2(1:size(dims)) = count
+          call write_whole_chunks(dset_id, start, count2, chunk, level, shuffled, values, exact, status)
+       else if (exact) then
+          call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, values, block, ierr, memory_space, file_space)
+          call record_hdf5_error(status, ierr)
+       else
+          allocate(rounded(product(count)))
+          rounded = round_to_24_bits(values(1:size(rounded)))
+          call h5dwrite_f(dset_id, H5T_NATIVE_DOUBLE, rounded, block, ierr, memory_space, file_space)
+          call record_hdf5_error(status, ierr)
+       endif
+    endif
+    call close_image_part(dset_id, file_space, memory_space, status)
+  end subroutine hdf5_write_image_part
+
+  subroutine hdf5_read_image_part(state, dims, start, count, values, status)
+    type(hdf5_state_type), intent(in)    :: state
+    integer,               intent(in)    :: dims(:), start(:), count(:)
+    real(real64),          intent(inout) :: values(*)
+    integer,               intent(inout) :: status
+    integer(hid_t) :: dset_id, file_space, memory_space
+    integer(hsize_t) :: block(size(dims))
+    integer :: ierr, chunk(2), count2(2), level
+    logical :: shuffled, done
+    call open_image_part(state, dims, start, count, dset_id, file_space, memory_space, status)
+    if (status == 0) then
+       call chunks_of_block(dset_id, dims, start, count, chunk, level, shuffled, done)
+       if (done) then
+          count2 = 1;  count2(1:size(dims)) = count
+          call read_whole_chunks(dset_id, start, count2, chunk, shuffled, values, done, status)
+       endif
+       if (.not. done .and. status == 0) then
+          block = count
+          call h5dread_f(dset_id, H5T_NATIVE_DOUBLE, values, block, ierr, memory_space, file_space)
+          call record_hdf5_error(status, ierr)
+       endif
+    endif
+    call close_image_part(dset_id, file_space, memory_space, status)
+  end subroutine hdf5_read_image_part
+
+!=============================================================================
 !  Image read (reads /<cursection>/data)
 !=============================================================================
   !--- .true. when the dataset has rank ndim and the extents dims(1:ndim)
@@ -1935,6 +2397,27 @@ contains
 !  Stubs — compiled when HDF5 support is OFF.  All calls return NOT_BUILT.
 !=============================================================================
   subroutine hdf5_init(status);     integer, intent(inout) :: status; status = HDF5_ERR_NOT_BUILT; end subroutine
+  subroutine hdf5_create_image(state, dims, status)
+    type(hdf5_state_type), intent(inout) :: state
+    integer,               intent(in)    :: dims(:)
+    integer,               intent(inout) :: status
+    status = HDF5_ERR_NOT_BUILT
+  end subroutine
+  subroutine hdf5_write_image_part(state, dims, start, count, values, status, exact)
+    type(hdf5_state_type), intent(in)    :: state
+    integer,               intent(in)    :: dims(:), start(:), count(:)
+    real(real64),          intent(in)    :: values(*)
+    integer,               intent(inout) :: status
+    logical,               intent(in)    :: exact
+    status = HDF5_ERR_NOT_BUILT
+  end subroutine
+  subroutine hdf5_read_image_part(state, dims, start, count, values, status)
+    type(hdf5_state_type), intent(in)    :: state
+    integer,               intent(in)    :: dims(:), start(:), count(:)
+    real(real64),          intent(inout) :: values(*)
+    integer,               intent(inout) :: status
+    status = HDF5_ERR_NOT_BUILT
+  end subroutine
   subroutine hdf5_finalize(status); integer, intent(inout) :: status; status = HDF5_ERR_NOT_BUILT; end subroutine
 
   subroutine hdf5_open_new(state, fname, status)

@@ -329,6 +329,12 @@ private :: c_expm1, c_log1p
      integer            :: out_bitpix      = -32
      logical            :: out_bitpix_force = .false.   ! .true. = keep out_bitpix, skip the float32->float64 auto-promote
      character(len=8)   :: file_format     = 'hdf5'
+     !--- .true.: the arrays over the leaves of an HDF5 output file are stored
+     !--- with 24 significant bits (relative error <= 6e-8, about half the
+     !--- file size); a restart then continues with the rounded state.
+     !--- .false.: all bits are stored.  Leaf positions and sizes are always
+     !--- stored exactly, and FITS files keep all bits.
+     logical            :: round_output    = .true.
      !--- location of a point source.
      real(kind=wp) :: xs_point = 0.0_wp
      real(kind=wp) :: ys_point = 0.0_wp
@@ -1021,6 +1027,11 @@ private :: c_expm1, c_log1p
      logical            :: emis_output  = .false.
      character(len=PATH_LEN) :: line_selection = 'diagnostic'
      real(kind=wp)      :: emis_line_floor = 1.0e-4_wp
+     !--- .true.: a run with solve_te writes the nebular continuum summed over
+     !--- the grid -> '<base>_nebcont.txt'.  It goes over all leaves and
+     !--- frequencies and can take longer than an iteration of a large grid;
+     !--- nothing else depends on it.
+     logical            :: nebcont_output = .true.
      !--- write the ionizing-band mean intensity J_nu(nu, leaf) into
      !--- '<base>_rates' (dataset J_nu).  The binned tally behind it,
      !--- private transport scores and their node-shared result are kept when

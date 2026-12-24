@@ -15,6 +15,7 @@ module lines_mod
   use hydrogenic_recombination_mod, only : lyman_line_case
   use utility, only : abort_run
   use iofile_mod
+  use leaf_image_mod, only : write_leaf_array
   use, intrinsic :: ieee_arithmetic, only : ieee_value, ieee_quiet_nan
   use, intrinsic :: iso_fortran_env, only : iostat_end
   implicit none
@@ -558,7 +559,7 @@ contains
     integer, intent(inout) :: status
     character(len=*), intent(in) :: ion
     real(kind=wp), intent(in) :: maps(:,:), wavelengths(:)
-    call io_append_image(efile, maps, status, bitpix=-64)
+    call write_leaf_array(efile, maps, status)
     call io_put_keyword(efile,'EXTNAME','emis_'//ion, 'emissivities [erg/s/cm^3]; sum(emis*V)=L',status)
     call io_append_image(efile, wavelengths, status, bitpix=-64)
     call io_put_keyword(efile,'EXTNAME','wl_'//ion, 'vacuum wavelengths [A]',status)
@@ -579,7 +580,7 @@ contains
        lxyz(il,2) = leaf_cy(il)
        lxyz(il,3) = leaf_cz(il)
     end do
-    call io_append_image(efile, lxyz, status, bitpix=-64)
+    call write_leaf_array(efile, lxyz, status, exact=.true.)
     call io_put_keyword(efile,'EXTNAME','LeafXYZ', &
          'leaf center x,y,z (code units)',status)
     call write_medium_keywords(efile, status)
@@ -588,28 +589,28 @@ contains
     call write_leaf_size(efile, status)
     allocate(tmp(gas_nleaf))
     tmp = gas_nH(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, tmp, status)
     call io_put_keyword(efile,'EXTNAME','n_H','H density [cm^-3]',status)
     tmp = gas_ne(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, tmp, status)
     call io_put_keyword(efile,'EXTNAME','n_e','electron density [cm^-3]',status)
     tmp = gas_Te(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, tmp, status)
     call io_put_keyword(efile,'EXTNAME','T_e','electron temperature [K]',status)
     tmp = gas_xHI(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, tmp, status)
     call io_put_keyword(efile,'EXTNAME','x_HI','n_HI/n_H',status)
     tmp = gas_xHII(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, tmp, status)
     call io_put_keyword(efile,'EXTNAME','x_HII','n_HII/n_H',status)
     tmp = gas_xHeI(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, tmp, status)
     call io_put_keyword(efile,'EXTNAME','x_HeI','n_HeI/n_He',status)
     tmp = gas_xHeII(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, tmp, status)
     call io_put_keyword(efile,'EXTNAME','x_HeII','n_HeII/n_He',status)
     tmp = gas_xHeIII(1:gas_nleaf)
-    call io_append_image(efile, tmp, status, bitpix=-64)
+    call write_leaf_array(efile, tmp, status)
     call io_put_keyword(efile,'EXTNAME','x_HeIII','n_HeIII/n_He',status)
     deallocate(tmp)
 
