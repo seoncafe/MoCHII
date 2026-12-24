@@ -10,7 +10,7 @@ module iofile_mod
 ! The HDF5 section layout is described in the hdf5io_mod header.
 !
   use, intrinsic :: iso_fortran_env, only: real32, real64, int32, int64
-  use define, only : PATH_LEN
+  use define, only : PATH_LEN, par
   use utility, only : abort_run
   use fitsio_mod
   use hdf5io_mod
@@ -35,6 +35,7 @@ module iofile_mod
   public :: io_open_new, io_open_old, io_close, io_move_to_next_section
   public :: io_put_keyword, io_get_keyword, io_get_column_number
   public :: io_read_image, io_append_image, io_write_image
+  public :: io_create_image, io_write_image_part, io_read_image_part
   public :: io_read_table_column, io_append_table_column, io_write_table_column
   public :: io_detect_format, io_extension, io_file_extension
   public :: io_resolve_filename
@@ -556,6 +557,54 @@ contains
     case default;       array = 0.0_real32; status = IO_ERR_UNKNOWN_FMT
     end select
   end subroutine io_read_4D_real32
+
+  !--- An image of 64-bit reals written or read in blocks, so that it need not
+  !--- be held in memory: io_create_image makes an image of shape dims (keywords
+  !--- can follow), io_write_image_part writes the block of count(:) values that
+  !--- begins at start(:) (1-based) along each axis, and io_read_image_part
+  !--- reads one from the current section, whose shape must be dims.  With
+  !--- par%round_output an HDF5 file keeps 24 significant bits of the values
+  !--- (relative error <= 6e-8; hdf5io_mod), except where exact = .true. asks
+  !--- for all of them; a FITS file always keeps them all.
+  subroutine io_create_image(file, dims, status)
+    type(io_file_type), intent(inout) :: file
+    integer,            intent(in)    :: dims(:)
+    integer,            intent(inout) :: status
+    select case (file%format)
+    case (IO_FMT_FITS); call fits_create_image(file%unit, dims, status)
+    case (IO_FMT_HDF5); call hdf5_create_image(file%hdf5, dims, status)
+    case default;       status = IO_ERR_UNKNOWN_FMT
+    end select
+  end subroutine io_create_image
+
+  subroutine io_write_image_part(file, dims, start, count, values, status, exact)
+    type(io_file_type), intent(in)    :: file
+    integer,            intent(in)    :: dims(:), start(:), count(:)
+    real(real64),       intent(in)    :: values(*)
+    integer,            intent(inout) :: status
+    logical, optional,  intent(in)    :: exact
+    logical :: unrounded
+    select case (file%format)
+    case (IO_FMT_FITS); call fits_write_image_part(file%unit, dims, start, count, values, status)
+    case (IO_FMT_HDF5)
+       unrounded = .not. par%round_output
+       if (present(exact)) unrounded = unrounded .or. exact
+       call hdf5_write_image_part(file%hdf5, dims, start, count, values, status, unrounded)
+    case default;       status = IO_ERR_UNKNOWN_FMT
+    end select
+  end subroutine io_write_image_part
+
+  subroutine io_read_image_part(file, dims, start, count, values, status)
+    type(io_file_type), intent(in)    :: file
+    integer,            intent(in)    :: dims(:), start(:), count(:)
+    real(real64),       intent(inout) :: values(*)
+    integer,            intent(inout) :: status
+    select case (file%format)
+    case (IO_FMT_FITS); call fits_read_image_part(file%unit, dims, start, count, values, status)
+    case (IO_FMT_HDF5); call hdf5_read_image_part(file%hdf5, dims, start, count, values, status)
+    case default;       status = IO_ERR_UNKNOWN_FMT
+    end select
+  end subroutine io_read_image_part
 
   subroutine io_read_1D_real64(file, array, status)
     type(io_file_type), intent(in)    :: file
