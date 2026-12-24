@@ -783,6 +783,7 @@ parameter & default & meaning \\
 \endlastfoot
 \code{jnu\_output} & F & write \code{J\_nu} (band mean intensity per bin and leaf) into \code{\_rates}.  The tally behind it is $n_{\rm bin}\times n_{\rm leaf}$ values on \emph{every} MPI rank, and nothing else reads it except the SEDust emission, so it is kept only with this item or \code{dust\_sed} (off by default since 2026-09-26; the tally was always kept before).  The rates never use it \\
 \code{emis\_output} & F & write \code{\_emis} (HDF5/FITS): leaf-by-leaf line emissivities + the state needed for maps (Section~\ref{sec:outputs}) \\
+\code{nebcont\_output} & T & with \code{solve\_te}, write the nebular continuum summed over the grid, \code{\_nebcont.txt}; F skips its calculation, which goes over all leaves and frequencies and can take longer than an iteration of a large grid \\
 \code{line\_selection} & 'diagnostic' & final line set: \code{'diagnostic'}, \code{'all'}, or \code{'file:<path>'}; see Section~\ref{sec:lineout} \\
 \code{emis\_line\_floor} & 1e-4 & only with \code{line\_selection = 'all'}: positive metal lines at or above this fraction of $L({\rm H}\beta)$ are mapped when $L({\rm H}\beta)>0$ \\
 \code{hei\_metastable} & F & write \code{\_heimeta} (HDF5/FITS): the He\,\textsc{i} 2$^3$S metastable density $n_3$, its photoionization rate $\Phi_3$ and heating $\Gamma_3$, the recombination coefficient into 2$^3$S $\alpha_3$, plus $n_{\rm H}$, $n_e$, $T_e$, and leaf geometry (the 10833~\AA\ absorption diagnostic; Section~\ref{sec:outputs}).  An input that leaves \code{add\_fuv} and \code{efuv\_min} out transports the FUV extension from 4.78~eV, so the soft-UV part of $\Phi_3$ is included \\
@@ -910,6 +911,18 @@ the working directory.
 'fits' (\code{.fits.gz}), in either case, sets the format of the section files (\code{\_rates},
 \code{\_emis}, \code{\_heimeta}, \code{\_dustemis}, \code{\_image}); the
 spectra and line tables are text.
+
+\code{round\_output} (default T; HDF5 files only) stores the arrays over the
+leaves of the \code{\_rates}, \code{\_emis}, \code{\_heimeta}, and
+\code{\_dustemis} files with 24 significant bits, a relative error of at most
+$6\times10^{-8}$.  This reduces a file whose values carry Monte Carlo
+noise to about half, since noise cannot be compressed, and the rounding is far
+below that noise.  The values remain 64-bit reals with their full range, so any HDF5
+reader reads them as before.  A run from \code{restart\_file} then starts from
+the rounded state, and does not repeat an uninterrupted run to the last bit;
+\code{round\_output} = F stores all bits.  Leaf positions and sizes are always
+stored exactly.  In both cases an array of more than 4096 values is
+stored with HDF5's shuffle filter and gzip level 1.
 
 \subsection{Items carried over from MoCafe that MoCHII does not read}
 \label{sec:mocafe_items}
@@ -1202,7 +1215,7 @@ without the rates file.
 \toprule
 file & content \\
 \midrule
-\code{\_nebcont.txt} & (with \code{solve\_te}) nebular continuum integrated over the grid: $\nu$ [Ryd], $\lambda$ [$\mu$m], total $L_\nu$ (free--bound $+$ free--free $+$ two-photon) [erg\,s$^{-1}$\,Hz$^{-1}$], the free--free estimate below the H edge, and the two-photon part \\
+\code{\_nebcont.txt} & (with \code{solve\_te} and \code{nebcont\_output}) nebular continuum integrated over the grid: $\nu$ [Ryd], $\lambda$ [$\mu$m], total $L_\nu$ (free--bound $+$ free--free $+$ two-photon) [erg\,s$^{-1}$\,Hz$^{-1}$], the free--free estimate below the H edge, and the two-photon part \\
 \code{\_dustir.txt} & (with \code{ion\_add\_dust}) equilibrium-mixture dust IR spectrum $L_\nu$ on 1--1000 $\mu$m with the energy-closure header \\
 \code{\_dustsed.txt} & (with \code{ion\_add\_dust} and \code{dust\_sed}) SEDust stochastic dust SED with PAH bands \\
 \code{\_dustesc.txt} & (with \code{ion\_add\_dust} and \code{dust\_emis\_transport}) the infrared spectrum that actually escapes the grid, from the transported packets: the direct transmission and, with \code{ion\_dust\_scatter}, the scattered packets that leave the grid, binned at their own wavelengths.  The header gives \code{L\_emit}, \code{L\_esc} (the integral of the spectrum), \code{L\_lost} (walks ended without leaving the nebula, normally 0) and \code{L\_abs} $=$ \code{L\_emit} $-$ \code{L\_esc} $-$ \code{L\_lost}.  Its ratio to the emitted spectrum in \code{\_dustir.txt}/\code{\_dustsed.txt} is the infrared escape fraction \\

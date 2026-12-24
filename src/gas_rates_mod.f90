@@ -171,6 +171,7 @@ contains
   !--- and the iteration count, so restart_file can resume from it.
   subroutine gas_rates_write(iterate)
     use iofile_mod
+    use leaf_image_mod, only : write_leaf_array
     use utility, only : abort_run
     implicit none
     logical, intent(in), optional :: iterate
@@ -275,14 +276,14 @@ contains
     call append_leaf_rate(file, heat_HeII, status)
     call io_put_keyword(file,'EXTNAME','Heat_HeII','He II photoheating [erg/s per HeII]',status)
     if (par%ion_add_dust) then
-       call io_append_image(file, heat_dust, status, bitpix=-64)
+       call write_leaf_array(file, heat_dust, status)
        !--- with par%dust_emis_transport this carries the reabsorbed thermal
        !--- infrared as well as the transported EUV/FUV band.
        call io_put_keyword(file,'EXTNAME','Heat_dust','grain heating [erg/s/cm^3]',status)
        block
          use dust_temp_mod, only : t_dust
          if (allocated(t_dust)) then
-            call io_append_image(file, t_dust, status, bitpix=-64)
+            call write_leaf_array(file, t_dust, status)
             call io_put_keyword(file,'EXTNAME','T_dust', &
                  'equilibrium mixture dust temperature [K]',status)
          end if
@@ -299,7 +300,7 @@ contains
                            * ion_dnu(inu) * par%distance2cm**2)
           end do
        end do
-       call io_append_image(file, jnu, status, bitpix=-64)
+       call write_leaf_array(file, jnu, status)
        call io_put_keyword(file,'EXTNAME','J_nu','J(nu,leaf) [erg/s/cm^2/Hz/sr]',status)
        deallocate(jnu)
     end if
@@ -311,35 +312,35 @@ contains
       real(kind=wp), allocatable :: tmp(:)
       allocate(tmp(nleaf))
       tmp = gas_xHI(1:nleaf)
-      call io_append_image(file, tmp, status, bitpix=-64)
+      call write_leaf_array(file, tmp, status)
       call io_put_keyword(file,'EXTNAME','x_HI','n_HI/n_H per leaf',status)
       !--- x_HII beside x_HI, to its own relative precision (beyond the
       !--- ionization front 1 - x_HI does not represent it)
       tmp = gas_xHII(1:nleaf)
-      call io_append_image(file, tmp, status, bitpix=-64)
+      call write_leaf_array(file, tmp, status)
       call io_put_keyword(file,'EXTNAME','x_HII','n_HII/n_H per leaf',status)
       tmp = gas_xHeI(1:nleaf)
-      call io_append_image(file, tmp, status, bitpix=-64)
+      call write_leaf_array(file, tmp, status)
       call io_put_keyword(file,'EXTNAME','x_HeI','n_HeI/n_He per leaf',status)
       tmp = gas_xHeII(1:nleaf)
-      call io_append_image(file, tmp, status, bitpix=-64)
+      call write_leaf_array(file, tmp, status)
       call io_put_keyword(file,'EXTNAME','x_HeII','n_HeII/n_He per leaf',status)
       !--- x_HeIII to its own relative precision (1 - x_HeI - x_HeII is
       !--- rounding where He2+ is scarce)
       tmp = gas_xHeIII(1:nleaf)
-      call io_append_image(file, tmp, status, bitpix=-64)
+      call write_leaf_array(file, tmp, status)
       call io_put_keyword(file,'EXTNAME','x_HeIII','n_HeIII/n_He per leaf',status)
       !--- the hydrogen density, 0 in vacuum (the same block, name and
       !--- meaning as n_H in <base>_emis): restart_file tells vacuum from
       !--- gas with it (previous_state_mod)
       tmp = gas_nH(1:nleaf)
-      call io_append_image(file, tmp, status, bitpix=-64)
+      call write_leaf_array(file, tmp, status)
       call io_put_keyword(file,'EXTNAME','n_H','H density [cm^-3]',status)
       tmp = gas_ne(1:nleaf)
-      call io_append_image(file, tmp, status, bitpix=-64)
+      call write_leaf_array(file, tmp, status)
       call io_put_keyword(file,'EXTNAME','n_e','electron density [cm^-3]',status)
       tmp = gas_Te(1:nleaf)
-      call io_append_image(file, tmp, status, bitpix=-64)
+      call write_leaf_array(file, tmp, status)
       call io_put_keyword(file,'EXTNAME','T_e','electron temperature [K]',status)
       !--- He I 2^3S photoionization rate of the last transport pass: the
       !--- 2^3S population behind the He I diffuse channel of the next pass
@@ -352,7 +353,7 @@ contains
               tmp(il) = hei_phi3_rate(il)
            end do
          end block
-         call io_append_image(file, tmp, status, bitpix=-64)
+         call write_leaf_array(file, tmp, status)
          call io_put_keyword(file,'EXTNAME','Phi_HeI_23S', &
               'He I 2^3S photoionization rate [s^-1]',status)
       end if
@@ -373,7 +374,7 @@ contains
             do is = 0, LEDGER_NSRC-1
                call ion_score_ledger_leaf(ia, is, led(:,is))
             end do
-            call io_append_image(file, led, status, bitpix=-64)
+            call write_leaf_array(file, led, status)
             call io_put_keyword(file,'EXTNAME',trim(lname(ia)), &
                  'photons/s absorbed, by leaf and source',status)
          end do
@@ -392,7 +393,7 @@ contains
        leafxyz(il,2) = leaf_cy(il)
        leafxyz(il,3) = leaf_cz(il)
     end do
-    call io_append_image(file, leafxyz, status, bitpix=-64)
+    call write_leaf_array(file, leafxyz, status, exact=.true.)
     call io_put_keyword(file,'EXTNAME','LeafXYZ','leaf center x,y,z (code units)',status)
     deallocate(leafxyz)
 
@@ -400,7 +401,7 @@ contains
     do il = 1, nleaf
        leafsize(il) = 2.0_wp * leaf_half(il)
     end do
-    call io_append_image(file, leafsize, status, bitpix=-64)
+    call write_leaf_array(file, leafsize, status, exact=.true.)
     call io_put_keyword(file,'EXTNAME','LeafSize','leaf full width (code units)',status)
     deallocate(leafsize)
 
@@ -473,6 +474,7 @@ contains
   !=========================================================================
   subroutine append_leaf_rate(file, rate, status)
     use iofile_mod
+    use leaf_image_mod, only : write_leaf_array
     implicit none
     type(io_file_type), intent(inout) :: file
     real(kind=wp),      intent(in)    :: rate(:)
@@ -483,7 +485,7 @@ contains
     do il = 1, size(rate)
        contiguous_rate(il) = rate(il)
     end do
-    call io_append_image(file, contiguous_rate, status, bitpix=-64)
+    call write_leaf_array(file, contiguous_rate, status)
   end subroutine append_leaf_rate
 
   subroutine gas_rates_release()

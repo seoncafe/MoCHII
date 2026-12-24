@@ -603,6 +603,7 @@ contains
   !=========================================================================
   subroutine hei_metastable_write(n2s3, phi3, a3, heat3, nleaf)
     use iofile_mod
+    use leaf_image_mod, only : write_leaf_array
     use utility,       only : abort_run
     use gas_state_mod, only : gas_nH, gas_ne, gas_Te
     implicit none
@@ -619,31 +620,31 @@ contains
                trim(io_file_extension(par%file_format))
     call io_open_new(file, trim(filename), status)
 
-    call io_append_image(file, n2s3, status, bitpix=-64)
+    call write_leaf_array(file, n2s3, status)
     call io_put_keyword(file,'EXTNAME','n_2s3','He I 2^3S density [cm^-3]',status)
     call io_put_keyword(file,'DIST_CM',par%distance2cm,'distance unit (cm)',status)
     call io_put_keyword(file,'A31',hm_A31,'2^3S->1^1S radiative rate [s^-1]',status)
 
-    call io_append_image(file, phi3, status, bitpix=-64)
+    call write_leaf_array(file, phi3, status)
     call io_put_keyword(file,'EXTNAME','Phi_3','2^3S photoionization rate [s^-1]',status)
 
-    call io_append_image(file, a3, status, bitpix=-64)
+    call write_leaf_array(file, a3, status)
     call io_put_keyword(file,'EXTNAME','alpha_3', &
          'f_3S alpha_B(He II) into 2^3S [cm^3 s^-1]',status)
 
-    call io_append_image(file, heat3, status, bitpix=-64)
+    call write_leaf_array(file, heat3, status)
     call io_put_keyword(file,'EXTNAME','Gamma_3', &
          '2^3S photoionization heating [erg/s per atom]',status)
 
     allocate(tmp(nleaf))
     tmp = gas_nH(1:nleaf)
-    call io_append_image(file, tmp, status, bitpix=-64)
+    call write_leaf_array(file, tmp, status)
     call io_put_keyword(file,'EXTNAME','n_H','H density [cm^-3]',status)
     tmp = gas_ne(1:nleaf)
-    call io_append_image(file, tmp, status, bitpix=-64)
+    call write_leaf_array(file, tmp, status)
     call io_put_keyword(file,'EXTNAME','n_e','electron density [cm^-3]',status)
     tmp = gas_Te(1:nleaf)
-    call io_append_image(file, tmp, status, bitpix=-64)
+    call write_leaf_array(file, tmp, status)
     call io_put_keyword(file,'EXTNAME','T_e','electron temperature [K]',status)
     deallocate(tmp)
 
@@ -651,7 +652,7 @@ contains
     do il = 1, nleaf
        lxyz(il,1) = leaf_cx(il);  lxyz(il,2) = leaf_cy(il);  lxyz(il,3) = leaf_cz(il)
     end do
-    call io_append_image(file, lxyz, status, bitpix=-64)
+    call write_leaf_array(file, lxyz, status, exact=.true.)
     call io_put_keyword(file,'EXTNAME','LeafXYZ','leaf center x,y,z (code units)',status)
     deallocate(lxyz)
 
@@ -659,7 +660,7 @@ contains
     do il = 1, nleaf
        tmp(il) = 2.0_wp*leaf_half(il)                  ! full width, code units
     end do
-    call io_append_image(file, tmp, status, bitpix=-64)
+    call write_leaf_array(file, tmp, status, exact=.true.)
     call io_put_keyword(file,'EXTNAME','LeafSize', &
          'leaf full width (code units); V = (size*DIST_CM)^3',status)
     deallocate(tmp)

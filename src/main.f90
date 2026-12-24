@@ -529,7 +529,7 @@ program main
        call hei_metastable_run()
      end block
   end if
-  if (par%solve_te) then
+  if (par%solve_te .and. par%nebcont_output) then
      block
        use nebcont_mod, only : nebcont_setup, nebcont_write
        call nebcont_setup()

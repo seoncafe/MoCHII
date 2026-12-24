@@ -447,6 +447,7 @@ contains
   subroutine dustemis_write(em_band, band_wl, nband)
     use octree_mod, only : amr_grid, leaf_half, leaf_cx, leaf_cy, leaf_cz
     use iofile_mod
+    use leaf_image_mod, only : write_leaf_array
     use utility,    only : abort_run
     implicit none
     real(kind=wp), intent(in) :: em_band(:,:), band_wl(:)
@@ -470,15 +471,15 @@ contains
        lxyz(il,3) = leaf_cz(il)
        tmp(il)    = 2.0_wp*leaf_half(il)
     end do
-    call io_append_image(file, lxyz, status, bitpix=-64)
+    call write_leaf_array(file, lxyz, status, exact=.true.)
     call io_put_keyword(file,'EXTNAME','LeafXYZ', &
          'leaf center x,y,z (code units)',status)
     call io_put_keyword(file,'DIST_CM', par%distance2cm, &
          'distance unit (cm)', status)
-    call io_append_image(file, tmp, status, bitpix=-64)
+    call write_leaf_array(file, tmp, status, exact=.true.)
     call io_put_keyword(file,'EXTNAME','LeafSize', &
          'leaf edge length (code units)',status)
-    call io_append_image(file, em_band(1:nband,:), status, bitpix=-64)
+    call write_leaf_array(file, em_band(1:nband,:), status)
     call io_put_keyword(file,'EXTNAME','emis_dust', &
          'dust band emissivity [erg/s/cm^3/um]',status)
     wl_A = band_wl(1:nband)*1.0e4_wp
