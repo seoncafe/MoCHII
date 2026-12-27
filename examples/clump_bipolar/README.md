@@ -26,7 +26,7 @@ other lines of the line images below).
 | `clump_bipolar_analysis.py` | reads the ledger, the images, the emissivities and the populations; uncovered sky by polar angle; H$\beta$ projection |
 | `plot_clump_bipolar.py` | prints the tables, writes `clump_bipolar_images.png`, `clump_bipolar_escape.png`, `clump_bipolar_line_images.png`, `clump_bipolar_line_ratio_maps.png`, and the radial profiles of the isotropic run `clump_bipolar_projected_profiles.png` and `clump_bipolar_radial_profiles.png` (same functions as the notebook, which writes the same files) |
 | `clump_bipolar.ipynb` | tables, figures, interpretation, saved executed; executing it writes every PNG of this directory |
-| `run.sh` | the four runs (8 MPI tasks each, logs `<run>.log`), the figures, the notebook |
+| `run.sh` | the four runs (8 threads each, logs `<run>.log`), the figures, the notebook |
 
 ## What the code can image (checked in the source)
 

@@ -8,8 +8,10 @@
 # set -e: a failed run stops the script, so the table run and the figure
 # never use the outputs of an earlier run.
 set -e
-mpirun -np 8 ../../MoCHII.x clump_sphere.in
-mpirun -np 8 ../../MoCHII.x clump_table.in
-mpirun -np 8 ../../MoCHII.x clump_table_sed.in
-mpirun -np 8 ../../MoCHII.x clump_sphere_sed.in
+# one MPI process, whose threads share the grid (8 unless OMP_NUM_THREADS is set)
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
+mpirun -np 1 ../../MoCHII.x clump_sphere.in
+mpirun -np 1 ../../MoCHII.x clump_table.in
+mpirun -np 1 ../../MoCHII.x clump_table_sed.in
+mpirun -np 1 ../../MoCHII.x clump_sphere_sed.in
 python3 plot_clump_sphere.py

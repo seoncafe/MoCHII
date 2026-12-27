@@ -63,8 +63,10 @@ Meant for large grids (up to 1024^3 cells). It has the capabilities of v1.20
 and stores less for each cell; more of that is planned. v1.00,
 v1.10 and v1.20 are not reduced further.
 
-- MPI between nodes and OpenMP threads within a node: one process on a node,
-  with a thread for each core, holds one copy of every array over the cells.
+- Hybrid parallel version: MPI between nodes and OpenMP threads within a node.
+  One process on a node, with a thread for each core, holds one copy of every
+  array over the cells. v1.00, v1.10 and v1.20 use MPI alone, with one process
+  for each core.
 - Started from v1.20 on 2026-12-22. Done so far: the MPI-3 shared memory is
   removed, every process holds the grid in ordinary memory, and OpenMP
   threads divide both the calculations that go cell by cell (gas solves, metal

@@ -26,7 +26,7 @@ neutral.
 | `clump_shadow_analysis.py` | reads the rates files and the H$^0$ ledger, and computes the estimate below |
 | `plot_clump_shadow.py` | prints the tables and writes `clump_shadow.png`, `clump_shadow_line_images.png` and `clump_shadow_line_ratio_maps.png` (same functions as the notebook, which writes the same files) |
 | `clump_shadow.ipynb` | tables, figures and interpretation, saved executed; executing it writes every PNG of this directory |
-| `run.sh` | the table, the two runs (8 MPI tasks each, logs `<run>.log`), the figure, the notebook |
+| `run.sh` | the table, the two runs (8 threads each, logs `<run>.log`), the figure, the notebook |
 
 ## Where the numbers come from
 

@@ -44,7 +44,7 @@ the hardest case on both counts (lambda/R_S = 0.41 at eps = 0.01).  rmax is
 the larger of 1.3 R_S and R_S + 3.5 lambda, so that the star's photons meet
 several neutral clumps beyond the front.
 
-Run with `./run.sh` (7 runs on 8 MPI ranks, then the notebook).  The
+Run with `./run.sh` (7 runs with 8 threads each, then the notebook).  The
 measurements are in `ff_analysis.py`; `clump_filling_factor.ipynb` imports
 it and holds the tables, the figures and the reading of them (saved with
 its output cells); `python3 ff_analysis.py` prints the same tables and

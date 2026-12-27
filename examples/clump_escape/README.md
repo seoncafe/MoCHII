@@ -21,7 +21,7 @@ astrodust grains (`global_dgr`, `relative_DGR` = 1, scattering on) to the $f_{\r
 | `clump_escape_analysis.py` | reads the ledger and the populations, computes the uncovered sky; run as a script it writes `reference_placements.npz` (20 RSA and 20 independent placements for each clump count) |
 | `plot_clump_escape.py` | prints the table and writes `clump_escape.png`, then the intrinsic line images `clump_escape_line_images.png` and ratio maps `clump_escape_line_ratio_maps.png`, and the radial profiles `clump_escape_projected_profiles.png` and `clump_escape_radial_profiles.png` (same functions as the notebook, which writes the same files) |
 | `clump_escape.ipynb` | the table, the figures and the interpretation, saved executed; executing it writes every PNG of this directory |
-| `run.sh` | the four runs (8 MPI tasks each, logs `<run>.log`), the reference ensembles, the figure, the notebook |
+| `run.sh` | the four runs (8 threads each, logs `<run>.log`), the reference ensembles, the figure, the notebook |
 
 ## What is measured and where it is read
 

@@ -9,11 +9,13 @@
 # set -e: a failed run stops the script, so the analysis never reads the
 # outputs of an earlier run.
 set -e
+# one MPI process, whose threads share the grid (8 unless OMP_NUM_THREADS is set)
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
 /bin/rm -f walltime.txt
 for b in hhe_eps1 hhe_eps030 hhe_eps010 hhe_eps003 hhe_eps001 \
          metal_eps1 metal_eps010; do
     s=$(date +%s)
-    mpirun -np 8 ../../MoCHII.x $b.in > $b.log 2>&1
+    mpirun -np 1 ../../MoCHII.x $b.in > $b.log 2>&1
     echo "$b rc=0 wall_s=$(( $(date +%s) - s ))" >> walltime.txt
 done
 python3 -m nbconvert --to notebook --execute --inplace clump_filling_factor.ipynb

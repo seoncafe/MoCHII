@@ -5,6 +5,8 @@
 # stochastic).
 # set -e: a failed run stops the script.
 set -e
+# one MPI process, whose threads share the grid (8 unless OMP_NUM_THREADS is set)
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
 for base in cube_global_dgr cube_global_dgr03 cube_laursen09 cube_global_dgr_sed cube_global_dgr03_sed cube_laursen09_sed; do
-   mpirun -np 8 ../../MoCHII.x $base.in
+   mpirun -np 1 ../../MoCHII.x $base.in
 done

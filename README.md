@@ -1,7 +1,7 @@
 # MoCHII v1.30 <img src="docs/mochii_icon.png" width="64" alt="MoCHII icon" align="top">
 
 MoCHII (**Mo**nte **C**arlo for **H II** regions) is a Monte-Carlo
-photoionization and radiative-transfer code (Fortran 90 + MPI) for **dusty
+photoionization and radiative-transfer code (Fortran 90, hybrid MPI + OpenMP) for **dusty
 photoionized nebulae** on adaptive octree (AMR) and uniform Cartesian grids,
 or in a medium of spherical clumps.
 One self-consistent radiation field drives both the gas and the dust: the
@@ -51,7 +51,7 @@ infrared dust/PAH spectrum.
   transported packets and the written continuum describe one nebula.
   Quasi-random launch (`launch_sequence='sobol'`, the default;
   Owen-scrambled Sobol) for the stellar and diffuse packets — the
-  launch set is independent of the MPI task count and the direct-field
+  launch set is independent of the number of MPI processes and threads, and the direct-field
   error scales as 1/N (effective photon gains of 29–222x measured on the
   analytic gate); see `docs/MoCHII_QMC.pdf`.
 - **Sources**: any number of internal point sources, each with its own
@@ -163,7 +163,7 @@ infrared dust/PAH spectrum.
   emergent observable is the boundary intensity I(mu) with the
   reflected/transmitted/absorbed energy budget.  Internal point sources
   also work under the same periodic boundary.
-- **Parallelism and I/O**: MPI between processes, each with one complete copy
+- **Parallelism and I/O**: hybrid MPI + OpenMP: MPI between processes, each with one complete copy
   of the grid in its ordinary memory, and OpenMP threads that share that copy;
   the photons of a transport pass are split statically over the ranks and over
   their threads, or taken by the threads in batches with `use_master_slave`;
@@ -193,9 +193,18 @@ cd SEDust/sed && ./build_lib.sh   # -> SEDust/sed/lib/libsedust.a
 Then, from the repository root:
 
 ```
-make                              # -> MoCHII.x  (MPI Fortran + HDF5)
-mpirun -np 8 ./MoCHII.x input.in
+make                              # -> MoCHII.x  (MPI Fortran + OpenMP + HDF5)
+export OMP_NUM_THREADS=36         # threads of each process: the cores of the node
+export OMP_PLACES=cores OMP_PROC_BIND=spread
+mpirun -np 1 ./MoCHII.x input.in  # one process on each node
 ```
+
+Every MPI process holds its own copy of the grid, which its threads share. So
+run one process on a node and use its cores with threads; `mpirun -np 8` on one
+node takes eight times the memory for the grid. If `OMP_NUM_THREADS` is not set,
+the OpenMP library chooses the number of threads, usually all that the process
+may use. On several nodes start one process on each, with Intel MPI for example
+`mpirun -hosts node1,node2 -ppn 1 -np 2 ./MoCHII.x input.in`.
 
 `par%sed_data_dir` is resolved automatically relative to the executable at run
 time, so dust emission works from any working directory without setting a
@@ -224,4 +233,4 @@ Kwang-Il Seon (KASI / UST)
 
 ---
 
-Last updated: 2026-12-24 19:33 KST
+Last updated: 2026-12-27 16:02 KST

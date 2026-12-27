@@ -5,6 +5,8 @@
 # emission treatments (equilibrium, SEDust stochastic).
 # set -e: a failed run stops the script.
 set -e
+# one MPI process, whose threads share the grid (8 unless OMP_NUM_THREADS is set)
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
 for base in sphere_global_dgr sphere_global_dgr03 sphere_laursen09 sphere_global_dgr_sed sphere_global_dgr03_sed sphere_laursen09_sed sphere_laursen09_pah1 sphere_laursen09_pah1_sed; do
-   mpirun -np 8 ../../MoCHII.x $base.in
+   mpirun -np 1 ../../MoCHII.x $base.in
 done

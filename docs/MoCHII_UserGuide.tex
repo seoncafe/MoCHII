@@ -95,9 +95,10 @@ that sees \code{par} --- and \code{-j} orders itself.  (Before 2026-09-25 there
 was no dependency tracking; an incremental build after such an edit linked
 objects compiled against the old layout.)
 
-Run:
+Run one MPI process on a node, with an OpenMP thread for each core:
 \begin{verbatim}
-   mpirun -np 8 ./MoCHII.x input.in
+   export OMP_NUM_THREADS=36
+   mpirun -np 1 ./MoCHII.x input.in
 \end{verbatim}
 Every MPI process holds one complete copy of the grid in ordinary memory:
 the octree, the opacities, the gas state, the photoionization and heating
@@ -165,7 +166,7 @@ then receives the solved leaves of
 the others, so adding processes or nodes divides the cell work too.  On several
 nodes with Intel MPI, for example
 \begin{verbatim}
-   mpirun -hosts node1,node2 -ppn 36 -np 72 ./MoCHII.x input.in
+   mpirun -hosts node1,node2 -ppn 1 -np 2 ./MoCHII.x input.in
 \end{verbatim}
 from a directory both nodes see: the outputs are written by rank 0 under
 the stem of \code{out\_file}, in its directory (\S\ref{sec:out_file}), so

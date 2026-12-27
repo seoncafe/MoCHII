@@ -5,6 +5,8 @@
 #   low density   -> radiative limit (n_3/n_HeII ~ alpha_3 n_e/A_31)
 #   high density  -> collisional plateau (n_e > n_crit suppresses n_3)
 #   low + FUV     -> soft-UV Phi_3 depletes n_3 near the star
-mpirun -np 8 ../../MoCHII.x hei_low_density.in
-mpirun -np 8 ../../MoCHII.x hei_high_density.in
-mpirun -np 8 ../../MoCHII.x hei_low_density_fuv.in
+# one MPI process, whose threads share the grid (8 unless OMP_NUM_THREADS is set)
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
+mpirun -np 1 ../../MoCHII.x hei_low_density.in
+mpirun -np 1 ../../MoCHII.x hei_high_density.in
+mpirun -np 1 ../../MoCHII.x hei_low_density_fuv.in

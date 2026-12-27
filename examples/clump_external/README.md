@@ -25,7 +25,7 @@ partly neutral. The outer clumps shade the inner ones.
 | `clump_external_analysis.py` | reads the rates file and the ledger, computes the transmission of the field to every clump from the realized population and the photoionization balance |
 | `plot_clump_external.py` | prints the summary, writes `clump_external.png`, `clump_external_line_images.png`, `clump_external_line_ratio_maps.png`, and the radial profiles `clump_external_projected_profiles.png` and `clump_external_radial_profiles.png` (same functions as the notebook, which writes the same files); caches the transmission in `transmission_table.npz` |
 | `clump_external.ipynb` | summary, figures, interpretation, saved executed; executing it writes every PNG of this directory |
-| `run.sh` | the run (8 MPI tasks, log `external.log`), the figure, the notebook |
+| `run.sh` | the run (8 threads, log `external.log`), the figure, the notebook |
 
 ## What is measured
 

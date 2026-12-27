@@ -2,7 +2,8 @@
 
 Run templates, following the MoCafe examples/ pattern (one directory per case
 with an input namelist + `run.sh`). Each `run.sh` launches the case with
-`mpirun -np 8 ../../MoCHII.x <name>.in` from the case directory; `out_file`
+`mpirun -np 1 ../../MoCHII.x <name>.in` from the case directory, with 8 OpenMP
+threads unless `OMP_NUM_THREADS` is set; `out_file`
 carries no directory there, so the outputs (`<base>_rates.h5`, `<base>_lines.txt`,
 ...) are written next to the input.  A directory in `out_file` is kept (relative
 to the working directory) and must exist, or the run stops at setup.

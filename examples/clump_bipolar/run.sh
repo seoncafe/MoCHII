@@ -3,12 +3,14 @@
 # whole sphere: the two runs with peel-off images toward the pole and the
 # equator, then for each the escape along 162 directions from its
 # converged state (restart_file, gas_niter = 0), the figures and the
-# executed notebook.  8 MPI tasks each; the logs carry the absorption
+# executed notebook.  8 threads each; the logs carry the absorption
 # ledger and a WALL line.
 # set -e: a failed step stops the script, so the figures never use the
 # outputs of an earlier run.
 set -e
-run() { /usr/bin/time -f "WALL %e s" mpirun -np 8 ../../MoCHII.x "$1.in" > "$1.log" 2>&1; }
+# one MPI process, whose threads share the grid (8 unless OMP_NUM_THREADS is set)
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
+run() { /usr/bin/time -f "WALL %e s" mpirun -np 1 ../../MoCHII.x "$1.in" > "$1.log" 2>&1; }
 run bipolar
 run isotropic
 run bipolar_directions

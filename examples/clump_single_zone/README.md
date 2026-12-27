@@ -50,7 +50,7 @@ Not matched: the surface of the resolved sphere is a staircase (the same
 volume, a larger area), and the grid resolves the front only to one cell
 (0.0075 pc = 0.037 of the diameter).
 
-`run.sh` makes the tables, runs all 29 inputs with `mpirun -np 8` and
+`run.sh` makes the tables, runs all 29 inputs with 8 threads each and
 executes `clump_single_zone.ipynb` in place.  `sz_analysis.py` holds the
 measurements; the notebook imports it, and `python3 sz_analysis.py` prints
 the same tables and writes `sz_hlines.png`, `sz_hstate.png`,

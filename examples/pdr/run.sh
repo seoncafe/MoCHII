@@ -1,3 +1,5 @@
 #!/bin/bash
 # Photodissociation region: FUV grain photoelectric heating and metal-line cooling
-mpirun -np 8 ../../MoCHII.x pdr.in
+# one MPI process, whose threads share the grid (8 unless OMP_NUM_THREADS is set)
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
+mpirun -np 1 ../../MoCHII.x pdr.in
