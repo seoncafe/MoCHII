@@ -8,7 +8,7 @@ module ion_balance_mod
 !     n_HeI (Gamma_HeI + n_e C_HeI)  = alpha_[AB](He II)  n_e n_HeII
 !     n_HeII(Gamma_HeII+ n_e C_HeII) = alpha_[AB](He III) n_e n_HeIII
 ! with the closure  n_e = nH [ x_HII + y_He (x_HeII + 2 x_HeIII) ]
-! by fixed-point iteration on n_e with secant steps.
+! by fixed-point iteration on n_e (closure_step).
 ! alpha_B when the ground-recombination photons are absorbed on the spot
 ! (par%recombination_continuum = 'on_the_spot'), alpha_A when they are
 ! transported (the default) or escape.
@@ -91,8 +91,8 @@ module ion_balance_mod
 contains
 
   !=========================================================================
-  ! Single-cell H/He equilibrium at temperature T: fixed point on n_e with
-  ! secant steps (next_electron_density).  x* are in/out (start = current state).
+  ! Single-cell H/He equilibrium at temperature T: fixed point on n_e.
+  ! x* are in/out (start = current state).
   ! Shared by gas_equilibrium_update (fixed Te) and thermal_mod (Te solve).
   !=========================================================================
   ! With par%metal_ne and the optional leaf index il, electrons from the
@@ -172,7 +172,7 @@ contains
     !--- solve starts from max(0, 1 - x_HeI - x_HeII).
     real(kind=wp), intent(inout), optional :: xHeIII
     !--- .true. when the fixed point met its n_e and stage tests before the
-    !--- 200-iteration cap (the state returned is the last iterate either way)
+    !--- cap on the passes (the state returned is the last iterate either way)
     logical, intent(out), optional :: settled_out
     logical :: fixed_point_met
     real(kind=wp) :: aH, aHe2, aHe3, cH, cHe1, cHe2, yHe
@@ -182,7 +182,10 @@ contains
     real(kind=wp) :: k21, k12, k32, k23, rhe_in, rhe_out, xHI_old, xHeII_old
     real(kind=wp) :: xHe3_old
     real(kind=wp) :: gHt, gHe1t, dgHI, dgHeI, dh1, dh2, dh3
-    logical :: with_metal_ne, with_metal_cx, with_he_cx, with_sec, settled, ne_settled
+    logical :: with_metal_ne, with_metal_cx, with_he_cx, with_sec, settled
+    logical :: accelerated            ! step from the slope of the last passes
+    real(kind=wp) :: x_start(5)       ! x_HI, x_HII, x_HeI, x_HeII, x_HeIII
+    real(kind=wp) :: ne_step, ne_before, ne_map   ! closure_step
     logical :: with_meta, with_ots, with_heii_ots
     type(hei_triplet_rates_type) :: hr
     type(hei_ground_nodes_type)  :: gnodes
@@ -193,7 +196,6 @@ contains
     real(kind=wp) :: phi3, r_pen, u3, num1, den1, gHe1b
     logical :: joint
     type(metal_cascade_sums_type) :: cascade
-    real(kind=wp) :: ne_prev, dne_prev
     integer :: it
 
     !--- the two feedbacks are independent: counting the metal electrons is
@@ -291,7 +293,39 @@ contains
     nem = 0.0_wp;  r_cx_in = 0.0_wp;  r_cx_out = 0.0_wp
     sfix = 0.0_wp
     fixed_point_met = .false.
-    do it = 1, 200
+    !--- share of the way from n_e to the n_e of the solved state that a pass
+    !--- moves: 1/(1 - G') for the map G of the pass, at the start with the G'
+    !--- of pure hydrogen, d ln x_HII/d ln n_e = -x_HI, then from the last two
+    !--- passes (closure_step).  That slope describes a pass that is a function
+    !--- of n_e alone, or nearly (the lagged helium charge exchange and 2^3S).
+    !--- The secondary electrons and the on-the-spot photons feed the last
+    !--- state back too strongly for it: there the share is 1/2 from the
+    !--- start.  A cell that 40 passes did not settle starts again from its
+    !--- initial state with the share 1/2.  Where 200 passes with 1/2 did not
+    !--- settle either, the state jumps back and forth (secondary electrons of
+    !--- keV photons), and the share is 1/4 for up to 200 more.
+    accelerated = .not. (with_sec .or. with_ots .or. with_heii_ots)
+    x_start     = [xHI, yH, xHeI, xHeII, xHe3]
+    if (accelerated) then
+       ne_step = 1.0_wp/(1.0_wp + min(max(xHI, 0.0_wp), 1.0_wp))
+    else
+       ne_step = 0.5_wp
+    end if
+    it = 0
+    do while (it < 400)
+       it = it + 1
+       if (accelerated .and. it > 40) then
+          xHI   = x_start(1)
+          yH    = x_start(2)
+          xHeI  = x_start(3)
+          xHeII = x_start(4)
+          xHe3  = x_start(5)
+          ne    = max(nH*(yH + yHe*(xHeII + 2.0_wp*xHe3)), NE_FLOOR_PER_H*nH)
+          ne_step     = 0.5_wp
+          accelerated = .false.
+          it          = 1
+       end if
+       if (it > 200) ne_step = 0.25_wp
        ne_old = ne
        xHI_old = xHI;  yH_old = yH;  xHeII_old = xHeII;  xHe3_old = xHe3
        !--- ln(n_HII/n_HI) of the previous iterate, where the root search of
@@ -440,14 +474,21 @@ contains
        end if
        ne = nH * (yH + yHe*(xHeII + 2.0_wp*xHe3))
        if (with_metal_ne) ne = ne + nem
-       call next_electron_density(it, ne_old, ne, nH, ne_prev, dne_prev, ne_settled)
-       settled = ne_settled
+       ne = max(ne, NE_FLOOR_PER_H*nH)
+       if (accelerated .and. it > 1) &
+          call closure_step(it, ne_old, ne, ne_before, ne_map, ne_step)
+       ne_before = ne_old
+       ne_map    = ne
+       ne = max(ne_old + ne_step*(ne_map - ne_old), NE_FLOOR_PER_H*nH)
+       settled = .true.
        if (with_he_cx .or. with_sec .or. with_meta .or. with_ots &
-           .or. with_heii_ots) settled = settled .and. &
+           .or. with_heii_ots) settled = &
           hydrogen_settled() &
           .and. abs(xHeII - xHeII_old) <= 1.0e-10_wp*xHeII + tiny(1.0_wp) &
           .and. abs(xHe3 - xHe3_old) <= 1.0e-10_wp*xHe3 + tiny(1.0_wp)
-       if (settled) then
+       !--- the distance of n_e from the n_e of its state, whatever step
+       !--- follows
+       if (abs(ne_map - ne_old) <= 2.0e-10_wp*ne_old .and. settled) then
           fixed_point_met = .true.
           exit
        end if
@@ -1026,7 +1067,7 @@ contains
   ! The metal stage fractions f_i depend on n_e themselves (recombination
   ! goes as n_e alpha), so this is a scalar fixed point, solved with the
   ! same steps and tolerance solve_ion_cell uses for its own n_e closure
-  ! (next_electron_density).  A single evaluation of the metal term at the H/He-only
+  ! (closure_step).  A single evaluation of the metal term at the H/He-only
   ! electron density is NOT the solution: beyond the ionization front the
   ! H/He term vanishes, so that argument is the n_e -> 0 limit in which
   ! nothing can recombine and every low-IP metal comes out fully ionized.
@@ -1049,63 +1090,43 @@ contains
     use species_mod, only : species_ne_prepare, species_ne_cached
     integer,       intent(in) :: il
     real(kind=wp), intent(in) :: T, nH, ne_HHe, xHI, xHII, ne_seed
-    real(kind=wp) :: ne_old, nHI, nHII, ne_prev, dne_prev
-    logical :: ne_settled
+    real(kind=wp) :: ne_old, nHI, nHII, ne_step, ne_before, ne_map
     integer :: it
 
     call species_ne_prepare(il, T)
     nHI  = nH*xHI
     nHII = nH*xHII
     ne   = max(ne_seed, NE_FLOOR_PER_H*nH)
+    ne_step = 1.0_wp
     do it = 1, 200
        ne_old = ne
        ne = ne_HHe + species_ne_cached(nH, ne_old, nHI, nHII)
-       call next_electron_density(it, ne_old, ne, nH, ne_prev, dne_prev, ne_settled)
-       if (ne_settled) exit
+       ne = max(ne, NE_FLOOR_PER_H*nH)
+       if (it > 1) call closure_step(it, ne_old, ne, ne_before, ne_map, ne_step)
+       ne_before = ne_old
+       ne_map    = ne
+       ne = max(ne_old + ne_step*(ne_map - ne_old), NE_FLOOR_PER_H*nH)
+       if (abs(ne_map - ne_old) <= 2.0e-10_wp*ne_old) exit
     end do
   end function charge_neutrality_ne
 
   !=========================================================================
-  ! The next iterate of the charge-neutrality fixed point n_e = g(n_e).
-  !   ne_old          the n_e of this pass
-  !   ne              in: g(ne_old), the electrons of the stages balanced at
-  !                   ne_old; out: the n_e of the next pass
-  !   ne_prev, dne_prev   ne_old and g(ne_old) - ne_old of the pass before
-  !                   (set here)
-  !   settled         |g(ne_old) - ne_old| <= 2e-10 n_e, or n_e at its floor
-  !
-  ! Secant step on D(n_e) = g(n_e) - n_e.  More electrons recombine more
-  ! ions, so g falls with n_e (metals locked to hydrogen by charge exchange
-  ! make it rise, by less than n_e does) and D falls.  The slope is -2, i.e.
-  ! the mean of n_e and g(n_e), in the first pass, where the secant slope is
-  ! outside [-100, -0.05], where the last step did not halve D, and after 20
-  ! passes; g also depends on the previous iterate through the terms
-  ! solve_ion_cell lags, and the mean is the step that does not amplify
-  ! that.  The mean alone only halves the error in a pass (29 passes for a
-  ! temperature trial in the 128^3 cloud, 8 with the secant).
+  ! The step of the electron-density fixed point n_e = G(n_e) from its last
+  ! two passes, x0 -> G0 and x -> G: 1/(1 - G') with the secant slope G', the
+  ! step that ends at the fixed point of a linear map.  G' is kept in
+  ! [-3, 0.5]; a change of n_e too small to give a slope keeps the last step;
+  ! after 40 passes the step is 1/2, which converges for every G' in (-3, 1).
   !=========================================================================
-  pure subroutine next_electron_density(pass, ne_old, ne, nH, ne_prev, dne_prev, settled)
+  pure subroutine closure_step(pass, x, G, x0, G0, step)
     integer,       intent(in)    :: pass
-    real(kind=wp), intent(in)    :: ne_old, nH
-    real(kind=wp), intent(inout) :: ne, ne_prev, dne_prev
-    logical,       intent(out)   :: settled
-    real(kind=wp), parameter :: MEAN_SLOPE = -2.0_wp
-    real(kind=wp) :: dne, slope
-
-    dne = ne - ne_old
-    slope = MEAN_SLOPE
-    if (pass > 1 .and. pass <= 20) then
-       if (ne_old /= ne_prev .and. abs(dne) <= 0.5_wp*abs(dne_prev)) then
-          slope = (dne - dne_prev)/(ne_old - ne_prev)
-          if (slope < -100.0_wp .or. slope > -0.05_wp) slope = MEAN_SLOPE
-       end if
+    real(kind=wp), intent(in)    :: x, G, x0, G0
+    real(kind=wp), intent(inout) :: step
+    if (pass > 40) then
+       step = 0.5_wp
+    else if (abs(x - x0) > 1.0e-13_wp*x) then
+       step = 1.0_wp/(1.0_wp - min(max((G - G0)/(x - x0), -3.0_wp), 0.5_wp))
     end if
-    ne_prev = ne_old;  dne_prev = dne
-    ne = ne_old - dne/slope
-    if (slope /= MEAN_SLOPE) ne = min(max(ne, 0.1_wp*ne_old), 10.0_wp*ne_old)
-    ne = max(ne, NE_FLOOR_PER_H*nH)
-    settled = abs(dne) <= 2.0e-10_wp*ne .or. ne == ne_old
-  end subroutine next_electron_density
+  end subroutine closure_step
 
   !=========================================================================
   ! Relative residual of hydrogen's ionization balance on the WRITTEN state

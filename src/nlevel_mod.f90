@@ -1,5 +1,4 @@
 module nlevel_mod
-  use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
 !---------------------------------------------------------------------------
 ! MoCHII: electron excitation, statistical equilibrium, and line emissivity.
 !
@@ -168,7 +167,7 @@ contains
           read(line,*,iostat=ios) key, upper_K, extra
           if (ios == 0) call atom_bad(fname, 'extra constant upper value')
           if (ios > 0) call atom_bad(fname, 'invalid constant upper record')
-          if (.not. ieee_is_finite(upper_K) .or. upper_K <= 0.0_wp) &
+          if (.not. finite_number(upper_K) .or. upper_K <= 0.0_wp) &
               call atom_bad(fname, 'invalid constant upper temperature')
           have_constant_upper = .true.
           first_record = .false.
@@ -184,7 +183,7 @@ contains
           read(line,*,iostat=ios) key, atom%bt_tmin_K, extra
           if (ios == 0) call atom_bad(fname, 'extra BT_TMIN_K value')
           if (ios > 0) call atom_bad(fname, 'invalid BT_TMIN_K record')
-          if (.not. ieee_is_finite(atom%bt_tmin_K)) &
+          if (.not. finite_number(atom%bt_tmin_K)) &
               call atom_bad(fname, 'nonfinite BT_TMIN_K')
           if (atom%bt_tmin_K <= 0.0_wp) &
               call atom_bad(fname, 'nonpositive BT_TMIN_K')
@@ -218,8 +217,8 @@ contains
              if (ios < 0) call atom_bad(fname, 'truncated level rows')
              read(line,*,iostat=ios) i, atom%g(k), atom%e_cm1(k)
              if (ios /= 0) call atom_bad(fname, 'invalid level row')
-             if (i /= k .or. .not. ieee_is_finite(atom%g(k)) .or. &
-                 .not. ieee_is_finite(atom%e_cm1(k))) call atom_bad(fname, 'invalid level index or value')
+             if (i /= k .or. .not. finite_number(atom%g(k)) .or. &
+                 .not. finite_number(atom%e_cm1(k))) call atom_bad(fname, 'invalid level index or value')
              if (atom%g(k) <= 0.0_wp) call atom_bad(fname, 'nonpositive statistical weight')
           end do
        case ('NRAD')
@@ -233,7 +232,7 @@ contains
              read(line,*,iostat=ios) atom%rl(k), atom%ru(k), atom%A(k)
              if (ios /= 0) call atom_bad(fname, 'invalid radiative row')
              if (.not. valid_pair(atom, atom%rl(k), atom%ru(k)) .or. &
-                 .not. ieee_is_finite(atom%A(k))) call atom_bad(fname, 'invalid radiative pair or rate')
+                 .not. finite_number(atom%A(k))) call atom_bad(fname, 'invalid radiative pair or rate')
              if (atom%A(k) < 0.0_wp) call atom_bad(fname, 'negative radiative rate')
           end do
        case ('NODES')
@@ -273,18 +272,18 @@ contains
                 read(line,*,iostat=ios) atom%ul_l(k), atom%ul_u(k), atom%ttype(k), &
                    atom%cups(k), atom%dery(k), atom%st_lo(k), atom%st_hi(k), &
                    atom%logf(k), atom%nc(k), atom%coef(1:atom%nc(k),k)
-                if (ios /= 0 .or. .not. all(ieee_is_finite(atom%coef(1:atom%nc(k),k)))) &
+                if (ios /= 0 .or. .not. all(finite_number(atom%coef(1:atom%nc(k),k)))) &
                    call atom_bad(fname, 'invalid legacy coefficients')
                 if (atom%logf(k) /= 0 .and. atom%logf(k) /= 1) call atom_bad(fname, 'invalid log flag')
-                if (.not. ieee_is_finite(atom%st_lo(k)) .or. .not. ieee_is_finite(atom%st_hi(k))) &
+                if (.not. finite_number(atom%st_lo(k)) .or. .not. finite_number(atom%st_hi(k))) &
                    call atom_bad(fname, 'invalid source interval')
                 if (atom%st_lo(k) > atom%st_hi(k)) call atom_bad(fname, 'reversed source interval')
              else
                 read(line,*,iostat=ios) atom%ul_l(k), atom%ul_u(k), model, atom%ttype(k), &
                    atom%cups(k), atom%dery(k), interpolation_name, atom%nc(k)
                 if (ios /= 0) call atom_bad(fname, 'invalid source collision row')
-                if (.not. ieee_is_finite(atom%cups(k)) .or. &
-                    .not. ieee_is_finite(atom%dery(k))) call atom_bad(fname, 'nonfinite source parameters')
+                if (.not. finite_number(atom%cups(k)) .or. &
+                    .not. finite_number(atom%dery(k))) call atom_bad(fname, 'nonfinite source parameters')
                 select case (trim(model))
                 case ('BT_SOURCE'); atom%source_model(k) = BT_SOURCE
                 case ('TEMPERATURE_TABLE'); atom%source_model(k) = TEMPERATURE_TABLE
@@ -313,8 +312,8 @@ contains
                    if (ios < 0) call atom_bad(fname, 'truncated source nodes')
                    read(line,*,iostat=ios) atom%node_x(j), atom%node_y(j)
                    if (ios /= 0) call atom_bad(fname, 'invalid source node')
-                   if (.not. ieee_is_finite(atom%node_x(j)) .or. &
-                       .not. ieee_is_finite(atom%node_y(j))) call atom_bad(fname, 'nonfinite source node')
+                   if (.not. finite_number(atom%node_x(j)) .or. &
+                       .not. finite_number(atom%node_y(j))) call atom_bad(fname, 'nonfinite source node')
                    if (atom%source_model(k) == TEMPERATURE_TABLE) then
                       if (atom%node_x(j) <= 0.0_wp .or. atom%node_y(j) <= 0.0_wp) &
                          call atom_bad(fname, 'nonpositive temperature table node')
@@ -340,8 +339,8 @@ contains
              end if
              if (atom%source_model(k) /= TEMPERATURE_TABLE) then
                 if (atom%ttype(k) < 1 .or. atom%ttype(k) > 6 .or. &
-                    .not. ieee_is_finite(atom%cups(k)) .or. &
-                    .not. ieee_is_finite(atom%dery(k))) call atom_bad(fname, 'invalid BT parameters')
+                    .not. finite_number(atom%cups(k)) .or. &
+                    .not. finite_number(atom%dery(k))) call atom_bad(fname, 'invalid BT parameters')
                 if (atom%cups(k) <= 0.0_wp .or. atom%dery(k) <= 0.0_wp) &
                    call atom_bad(fname, 'nonpositive BT parameters')
              end if
@@ -448,9 +447,9 @@ contains
                 'lower -> upper in '//trim(fname))
           if (atom%hc_form(k) /= 1 .and. atom%hc_form(k) /= 2) &
              call hcoll_bad(hname, 'has an unknown form')
-          if (.not. ieee_is_finite(atom%hc_tmin(k)) .or. &
-              .not. ieee_is_finite(atom%hc_tmax(k)) .or. &
-              .not. all(ieee_is_finite(atom%hc_c(:,k)))) &
+          if (.not. finite_number(atom%hc_tmin(k)) .or. &
+              .not. finite_number(atom%hc_tmax(k)) .or. &
+              .not. all(finite_number(atom%hc_c(:,k)))) &
              call hcoll_bad(hname, 'has a nonfinite rate parameter')
           if (atom%hc_tmin(k) <= 0.0_wp .or. atom%hc_tmax(k) < atom%hc_tmin(k)) &
              call hcoll_bad(hname, 'has an invalid temperature interval')
@@ -619,10 +618,10 @@ contains
           end if
        end if
     end do
-    if (.not. all(ieee_is_finite(atom%poly_a(o:o+n-2))) .or. &
-        .not. all(ieee_is_finite(atom%poly_b(o:o+n-2))) .or. &
-        .not. all(ieee_is_finite(atom%poly_c(o:o+n-2))) .or. &
-        .not. all(ieee_is_finite(atom%poly_d(o:o+n-2)))) &
+    if (.not. all(finite_number(atom%poly_a(o:o+n-2))) .or. &
+        .not. all(finite_number(atom%poly_b(o:o+n-2))) .or. &
+        .not. all(finite_number(atom%poly_c(o:o+n-2))) .or. &
+        .not. all(finite_number(atom%poly_d(o:o+n-2)))) &
        call atom_bad(fname, 'nonfinite source interpolation')
   end subroutine source_polynomial
 
@@ -673,7 +672,7 @@ contains
     real(kind=wp) :: et, st, u, y, b0, b1, b2, T_source
     integer :: j
 
-    if (.not. ieee_is_finite(T)) error stop 'nonfinite excitation temperature'
+    if (.not. finite_number(T)) error stop 'nonfinite excitation temperature'
     if (T <= 0.0_wp) error stop 'nonpositive excitation temperature'
     if (k < 1 .or. k > atom%nups) error stop 'invalid collision row index'
     if (atom%source_model(k) == TEMPERATURE_TABLE) then
@@ -691,7 +690,7 @@ contains
        else
           ups=exp(source_value(atom,k,st))
        end if
-       if (.not. ieee_is_finite(ups) .or. ups <= 0.0_wp) &
+       if (.not. finite_number(ups) .or. ups <= 0.0_wp) &
           error stop 'invalid temperature table strength'
        return
     end if
@@ -730,7 +729,7 @@ contains
     case (5);  ups = y/et
     case default;  ups = 10.0_wp**y
     end select
-    if (.not. ieee_is_finite(ups) .or. ups < 0.0_wp) &
+    if (.not. finite_number(ups) .or. ups < 0.0_wp) &
        error stop 'invalid effective collision strength'
   end function nlevel_upsilon
 
@@ -864,7 +863,7 @@ contains
 
     if (size(R,1) < n .or. size(R,2) < n .or. size(pop) < n) &
        error stop 'short population matrix or vector'
-    if (.not. all(ieee_is_finite(R(1:n,1:n)))) error stop 'nonfinite transition rate'
+    if (.not. all(finite_number(R(1:n,1:n)))) error stop 'nonfinite transition rate'
     allocate(M(n,n), LU(n,n), rhs(n,1), x(n,1), correction(n,1), ipiv(n))
     M = 0.0_wp
     do j = 1, n
@@ -877,7 +876,7 @@ contains
     end do
     do i=2,n
        scale=maxval(abs(M(i,1:n)))
-       if (scale == 0.0_wp .or. .not. ieee_is_finite(scale)) &
+       if (scale == 0.0_wp .or. .not. finite_number(scale)) &
           error stop 'singular statistical equilibrium row'
        M(i,1:n)=M(i,1:n)/scale
     end do
@@ -897,7 +896,7 @@ contains
     x = x + correction
     pop = 0.0_wp
     pop(1:n) = x(1:n,1)
-    if (.not. all(ieee_is_finite(pop(1:n)))) error stop 'nonfinite level population'
+    if (.not. all(finite_number(pop(1:n)))) error stop 'nonfinite level population'
     if (minval(pop(1:n)) < -1.0e-12_wp) error stop 'negative level population'
     if (abs(sum(pop(1:n))-1.0_wp) > 1.0e-9_wp) &
        error stop 'unnormalized level populations'
@@ -932,7 +931,7 @@ contains
     if (size(Rcoll,1) < atom%nlev .or. size(Rcoll,2) < atom%nlev .or. &
         size(Rrad,1) < atom%nlev .or. size(Rrad,2) < atom%nlev) &
        error stop 'short rate matrix'
-    if (.not. ieee_is_finite(T)) error stop 'nonfinite excitation temperature'
+    if (.not. finite_number(T)) error stop 'nonfinite excitation temperature'
     if (T <= 0.0_wp) error stop 'nonpositive excitation temperature'
     Rcoll = 0.0_wp
     Rrad  = 0.0_wp
@@ -961,7 +960,7 @@ contains
     real(kind=wp) :: de_erg
     integer :: k, lo, hi
 
-    if (.not. ieee_is_finite(ne)) error stop 'nonfinite electron density'
+    if (.not. finite_number(ne)) error stop 'nonfinite electron density'
     if (ne <= 0.0_wp) error stop 'nonpositive electron density'
     if (size(Rcoll,1) < atom%nlev .or. size(Rcoll,2) < atom%nlev .or. &
         size(Rrad,1) < atom%nlev .or. size(Rrad,2) < atom%nlev) &
@@ -1039,7 +1038,7 @@ contains
 
     dP = 0.0_wp
     if (atom%nhc == 0 .or. nHI <= 0.0_wp) return
-    if (.not. ieee_is_finite(T) .or. T <= 0.0_wp) &
+    if (.not. finite_number(T) .or. T <= 0.0_wp) &
        error stop 'nlevel_hcoll_cooling: nonpositive or nonfinite temperature'
     m = hcoll_thermal_levels(atom, T_levels)
     dP = hcoll_cooling_lowest_levels(atom, T, ne, nHI, m)
@@ -1084,48 +1083,121 @@ contains
 
   !=========================================================================
   ! dP of nlevel_hcoll_cooling from the levels 1..m: electron collisions,
-  ! radiative decays and hydrogen collisions among them, two statistical
-  ! equilibria, the radiated power of their lines.
+  ! radiative decays and hydrogen collisions among them.
+  !
+  ! Hydrogen connects only the lowest levels 1..mh (the ground term), so the
+  ! levels above are eliminated once, for both statistical equilibria.  The
+  ! balance of level k against the levels below it,
+  !    n_k sum_(j<k) R(j,k) = sum_(j<k) R(k,j) n_j ,
+  ! gives n_k = sum_j (R(k,j)/s_k) n_j, s_k = sum_(j<k) R(j,k); put into the
+  ! balances of the levels below it adds R(i,k) R(k,j)/s_k to R(i,j), and its
+  ! share of the normalization and of the radiated power to those of the
+  ! levels j (Grassmann, Taksar & Heyman 1985, Oper. Res. 33, 1107: every
+  ! operation is a sum, product or quotient of positive numbers, so no digits
+  ! are lost and no pivoting or refinement is needed).
   !=========================================================================
   real(kind=wp) function hcoll_cooling_lowest_levels(atom, T, ne, nHI, m) result(dP)
     implicit none
     type(nlevel_atom_type), intent(in) :: atom
     real(kind=wp),          intent(in) :: T, ne, nHI
     integer,                intent(in) :: m
-    real(kind=wp), allocatable :: Rcoll(:,:), Rrad(:,:), Rh(:,:), R(:,:), pe(:), peh(:)
-    real(kind=wp) :: q_ul, q_lu, de_erg, ups
-    integer :: j, k, l, u_
+    real(kind=wp) :: R(m,m), share(m), power(m)
+    real(kind=wp) :: q_ul, q_lu, de_erg, inv_kT, pref
+    real(kind=wp), allocatable :: Rh(:,:), Rlow(:,:), pe(:), peh(:)
+    integer :: j, k, l, u_, mh
 
-    allocate(Rcoll(m,m), Rrad(m,m), Rh(m,m), R(m,m), pe(m), peh(m))
-    Rcoll = 0.0_wp;  Rrad = 0.0_wp;  Rh = 0.0_wp
+    R      = 0.0_wp
+    inv_kT = 1.0_wp/(kboltz_cgs*T)
+    pref   = ne*COLL_PREF/sqrt(T)
     associate (among => atom%among_lowest(m))
     do j = 1, size(among%electron)
        k = among%electron(j)
        call emitting_level(atom, atom%ul_l(k), atom%ul_u(k), l, u_, de_erg)
-       ups  = nlevel_upsilon(atom, k, T)
-       q_ul = COLL_PREF/(atom%g(u_)*sqrt(T))*ups
-       q_lu = (atom%g(u_)/atom%g(l))*q_ul*exp(-de_erg/(kboltz_cgs*T))
-       Rcoll(u_,l) = Rcoll(u_,l) + q_lu   ! excitation    l -> u
-       Rcoll(l,u_) = Rcoll(l,u_) + q_ul   ! de-excitation u -> l
+       q_ul = pref/atom%g(u_)*nlevel_upsilon(atom, k, T)
+       q_lu = (atom%g(u_)/atom%g(l))*q_ul*exp(-de_erg*inv_kT)
+       R(u_,l) = R(u_,l) + q_lu   ! excitation    l -> u
+       R(l,u_) = R(l,u_) + q_ul   ! de-excitation u -> l
     end do
+    !--- radiated power [erg s^-1] of an ion in each level
+    power = 0.0_wp
     do j = 1, size(among%radiative)
        k = among%radiative(j)
        call emitting_level(atom, atom%rl(k), atom%ru(k), l, u_, de_erg)
-       Rrad(l,u_) = Rrad(l,u_) + atom%A(k)
-    end do
-    call hcoll_rate_matrix(atom, T, Rh)
-    R = ne*Rcoll + Rrad
-    call level_populations(m, R, pe)
-    R = R + nHI*Rh
-    call level_populations(m, R, peh)
-    dP = 0.0_wp
-    do j = 1, size(among%radiative)
-       k = among%radiative(j)
-       call emitting_level(atom, atom%rl(k), atom%ru(k), l, u_, de_erg)
-       dP = dP + (peh(u_) - pe(u_))*atom%A(k)*de_erg
+       R(l,u_)   = R(l,u_) + atom%A(k)
+       power(u_) = power(u_) + atom%A(k)*de_erg
     end do
     end associate
+
+    share = 1.0_wp
+    mh = max(maxval(atom%hc_lo(1:atom%nhc)), maxval(atom%hc_hi(1:atom%nhc)))
+    call eliminate_levels(R, share, power, m, mh)
+
+    allocate(Rh(mh,mh), Rlow(mh,mh), pe(mh), peh(mh))
+    Rh = 0.0_wp
+    call hcoll_rate_matrix(atom, T, Rh)
+    Rlow = R(1:mh,1:mh)
+    call lowest_populations(Rlow, share(1:mh), pe)
+    Rlow = R(1:mh,1:mh) + nHI*Rh
+    call lowest_populations(Rlow, share(1:mh), peh)
+    dP = sum((peh - pe)*power(1:mh))
+    if (.not. finite_number(dP)) error stop 'nonfinite hydrogen-impact cooling'
   end function hcoll_cooling_lowest_levels
+
+  !--- levels m, m-1, ... mh+1 taken out of the rates among the levels below,
+  !--- of the ions each level stands for (share) and of the power (above)
+  pure subroutine eliminate_levels(R, share, power, m, mh)
+    integer,       intent(in)    :: m, mh
+    real(kind=wp), intent(inout) :: R(m,m), share(m), power(m)
+    real(kind=wp) :: loss, frac
+    integer :: i, j, k
+    do k = m, mh+1, -1
+       loss = 0.0_wp
+       do i = 1, k-1
+          loss = loss + R(i,k)
+       end do
+       if (loss <= 0.0_wp) error stop 'hydrogen-impact cooling: no way down from an excited level'
+       do j = 1, k-1
+          frac = R(k,j)/loss         ! n_k from one ion in level j
+          if (frac == 0.0_wp) cycle
+          do i = 1, k-1
+             R(i,j) = R(i,j) + R(i,k)*frac
+          end do
+          share(j) = share(j) + share(k)*frac
+          power(j) = power(j) + power(k)*frac
+       end do
+    end do
+  end subroutine eliminate_levels
+
+  !--- populations of the levels left, with sum_j share(j) pop(j) = 1; R is
+  !--- used up
+  pure subroutine lowest_populations(R, share, pop)
+    real(kind=wp), intent(inout) :: R(:,:)
+    real(kind=wp), intent(in)    :: share(:)
+    real(kind=wp), intent(out)   :: pop(:)
+    real(kind=wp) :: loss(size(pop))
+    integer :: k, n
+    n = size(pop)
+    do k = n, 2, -1
+       loss(k) = sum(R(1:k-1,k))
+       if (loss(k) <= 0.0_wp) error stop 'hydrogen-impact cooling: no way down from an excited level'
+       call eliminate_one(R, loss(k), k, n)
+    end do
+    pop(1) = 1.0_wp
+    do k = 2, n
+       pop(k) = sum(R(k,1:k-1)*pop(1:k-1))/loss(k)
+    end do
+    pop = pop/sum(share*pop)
+  end subroutine lowest_populations
+
+  pure subroutine eliminate_one(R, loss, k, n)
+    integer,       intent(in)    :: k, n
+    real(kind=wp), intent(in)    :: loss
+    real(kind=wp), intent(inout) :: R(n,n)
+    integer :: j
+    do j = 1, k-1
+       R(1:k-1,j) = R(1:k-1,j) + R(1:k-1,k)*(R(k,j)/loss)
+    end do
+  end subroutine eliminate_one
 
 
   !=========================================================================

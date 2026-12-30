@@ -75,6 +75,7 @@ module grain_photoelectric_mod
   use define
   use grain_size_bins_mod, only : grain_bin_type, CARBONACEOUS, SILICATE, &
                                           gbin, n_gbin, egrid, n_egrid
+  use rank_sum_mod, only : sum_to_all_ranks
   implicit none
   private
 
@@ -95,8 +96,12 @@ module grain_photoelectric_mod
   real(kind=wp), parameter :: L_ESCAPE_ANG = 10.0_wp
   real(kind=wp), parameter :: DE_PDT = 3.0_wp, F_PDT = 0.5_wp
   real(kind=wp), parameter :: DE_STRIDE = 0.05_wp
-  !--- f(Z) is followed out from its mode until it falls below this
-  real(kind=wp), parameter :: LN_F_FLOOR = -20.0_wp
+  !--- f(Z)/f(mode) is followed out from the mode until it falls below this
+  real(kind=wp), parameter :: F_FLOOR = 2.061153622438558e-9_wp   ! exp(-20)
+  !--- charges with a tabulated band response: (Z+1) e^2/a from -PHI_TABLE up
+  !--- to h nu_max.  Below it (more negative than any plasma at te_max makes a
+  !--- grain) the rates are summed over the energy grid as they are needed.
+  real(kind=wp), parameter :: PHI_TABLE = 12.0_wp                 ! [eV]
   real(kind=wp) :: sigma_pdt0 = 0.0_wp   ! eq. 19 constant [cm^2]
   real(kind=wp) :: e_top = 0.0_wp        ! h nu_max [eV]
 
@@ -104,11 +109,33 @@ module grain_photoelectric_mod
   type :: photo_cache_type
      integer :: zmin = 0, zmax = 0, stride = 1, nnode = 0
      integer :: zmode_last = 0      ! the last mode found: the search starts there
+     integer :: node_first = 0, node_last = -1   ! nodes in the response table
+     integer :: row = 0                          ! table column of node_first, less 1
      integer(kind=int64), allocatable :: stamp(:)
      real(kind=wp), allocatable :: jpe(:), gpe(:)
   end type photo_cache_type
   type(photo_cache_type), allocatable :: cache(:)
   real(kind=wp), allocatable :: nphot_loaded(:)
+
+  !--- Response of the photo rates to the band field.  J_pe and the heating of
+  !--- a grain at a charge are linear in the field, so for a field given by its
+  !--- band integrals fband(b) [erg cm^-2 s^-1]
+  !---    J_pe = sum_b response(b,1,node) fband(b),   heating likewise with 2.
+  !--- One table for the threads of a process.
+  real(kind=wp), allocatable :: response(:,:,:)                     ! (band, 2, node)
+  real(kind=wp), allocatable :: fband_loaded(:)
+  logical :: band_field = .false.              ! the loaded field is fband_loaded
+
+  !--- what the bins need to know of the plasma: the fluxes n v [cm^-2 s^-1] of
+  !--- the electrons and of the ions, summed over the ions of equal charge
+  integer, parameter :: MAX_CHARGES = 4        ! different ion charges
+  type :: plasma_type
+     real(kind=wp) :: kT = 0.0_wp, kTd = 0.0_wp          ! [erg]
+     real(kind=wp) :: flux_e = 0.0_wp
+     integer       :: n_charges = 0
+     real(kind=wp) :: q(MAX_CHARGES) = 0.0_wp, flux(MAX_CHARGES) = 0.0_wp
+  end type plasma_type
+
   integer(kind=int64) :: field_stamp = 0       ! one more for each leaf solved
   integer :: leaf_loaded = -1
   logical :: ready = .false.
@@ -119,7 +146,8 @@ module grain_photoelectric_mod
   !--- builds its cache (setup) or loads its field (field) again.
   integer :: setup_count = 0, field_count = 0
   integer :: cache_setup = -1, leaf_field = -1
-  !$omp threadprivate(cache, nphot_loaded, field_stamp, leaf_loaded, cache_setup, leaf_field)
+  !$omp threadprivate(cache, nphot_loaded, field_stamp, leaf_loaded, cache_setup, leaf_field, &
+  !$omp&              fband_loaded, band_field)
 
 contains
 
@@ -132,18 +160,81 @@ contains
     e_top = egrid(n_egrid)
     setup_count = setup_count + 1
     call grain_cache_build()
+    call response_table_setup()
     ready = .true.
   end subroutine grain_photoelectric_setup
+
+  !=========================================================================
+  ! The response table: photo_cross_sections at every tabulated charge, summed
+  ! over the energies of each band with the photon rates of a unit band field
+  ! (photon_rates_from_band).
+  !=========================================================================
+  subroutine response_table_setup()
+    use ion_band_mod,        only : ion_eedge, nnu_band
+    use grain_size_bins_mod, only : photon_rates_from_band, egrid_band, egrid_de
+    real(kind=wp) :: photons(n_egrid), sj(n_egrid), sg(n_egrid), unit_field(nnu_band)
+    integer, allocatable :: bin_of_row(:), charge_of_row(:)
+    integer :: ib, j, k, row, nrow, k0
+
+    if (allocated(response)) deallocate(response)
+    !--- on an energy grid other than that of the transport bands (a field
+    !--- given to grain_field_load) the rates are summed over the grid
+    if (.not. grid_of_bands()) return
+    if (n_gbin == 0) return
+
+    nrow = cache(n_gbin)%row + cache(n_gbin)%node_last - cache(n_gbin)%node_first + 1
+    allocate(response(nnu_band,2,nrow), bin_of_row(nrow), charge_of_row(nrow))
+    response = 0.0_wp
+    do ib = 1, n_gbin
+       do j = cache(ib)%node_first, cache(ib)%node_last
+          row = cache(ib)%row + j - cache(ib)%node_first + 1
+          bin_of_row(row)    = ib
+          charge_of_row(row) = cache(ib)%zmin + j*cache(ib)%stride
+       end do
+    end do
+
+    unit_field = 1.0_wp
+    call photon_rates_from_band(unit_field, ion_eedge(1:nnu_band+1), photons)
+    !$omp parallel do schedule(dynamic, 64) private(row, k, k0, sj, sg)
+    do row = mpar%p_rank + 1, nrow, mpar%nproc
+       call photo_cross_sections(gbin(bin_of_row(row)), charge_of_row(row), sj, sg, k0)
+       do k = k0, n_egrid
+          response(egrid_band(k),1,row) = response(egrid_band(k),1,row) + photons(k)*sj(k)
+          response(egrid_band(k),2,row) = response(egrid_band(k),2,row) + photons(k)*sg(k)
+       end do
+    end do
+    !$omp end parallel do
+    call sum_to_all_ranks(response)
+    if (mpar%p_rank == 0) write(*,'(a,i0,a,f8.1,a)') ' GRAIN PE: response table of ', nrow, &
+         ' charge states,', 16.0_wp*nnu_band*nrow/1.0e6_wp, ' MB in each process'
+
+  contains
+
+    !--- each energy interval lies inside its transport band, and together
+    !--- they fill the bands
+    logical function grid_of_bands() result(same)
+      real(kind=wp) :: tol
+      same = .false.
+      if (.not. allocated(ion_eedge)) return
+      if (maxval(egrid_band) /= nnu_band) return
+      tol = 1.0e-9_wp*ion_eedge(nnu_band+1)
+      if (any(egrid - 0.5_wp*egrid_de < ion_eedge(egrid_band)   - tol)) return
+      if (any(egrid + 0.5_wp*egrid_de > ion_eedge(egrid_band+1) + tol)) return
+      same = abs(sum(egrid_de) - (ion_eedge(nnu_band+1) - ion_eedge(1))) <= tol
+    end function grid_of_bands
+  end subroutine response_table_setup
 
   !=========================================================================
   ! The cache of the calling thread for the present bins.
   !=========================================================================
   subroutine grain_cache_build()
-    integer :: ib, zmin, zmax, s
+    use ion_band_mod, only : nnu_band
+    integer :: ib, zmin, zmax, s, nrow
     real(kind=wp) :: e2a
 
     if (allocated(cache)) deallocate(cache)
     allocate(cache(n_gbin))
+    nrow = 0
     do ib = 1, n_gbin
        call grain_bin_charge_range(gbin(ib), zmin, zmax)
        e2a = E2_EV_ANG/gbin(ib)%a_ang
@@ -153,7 +244,16 @@ contains
        allocate(cache(ib)%stamp(0:cache(ib)%nnode), cache(ib)%jpe(0:cache(ib)%nnode), &
                 cache(ib)%gpe(0:cache(ib)%nnode))
        cache(ib)%stamp = -1
+       cache(ib)%node_first = max(0, int((-PHI_TABLE*gbin(ib)%a_ang/E2_EV_ANG &
+                                          - 1.0_wp - real(zmin, wp))/real(s, wp)))
+       cache(ib)%node_last  = cache(ib)%nnode
+       cache(ib)%row        = nrow
+       nrow = nrow + cache(ib)%node_last - cache(ib)%node_first + 1
     end do
+    if (allocated(fband_loaded)) deallocate(fband_loaded)
+    allocate(fband_loaded(nnu_band))
+    fband_loaded = 0.0_wp
+    band_field = .false.
     if (allocated(nphot_loaded)) deallocate(nphot_loaded)
     allocate(nphot_loaded(n_egrid))
     nphot_loaded = 0.0_wp
@@ -197,6 +297,7 @@ contains
     real(kind=wp), intent(in) :: nphot(:)
     if (cache_setup /= setup_count) call grain_cache_build()
     nphot_loaded = nphot
+    band_field = .false.
     field_stamp = field_stamp + 1
     leaf_loaded = -1
   end subroutine grain_field_load
@@ -234,6 +335,10 @@ contains
        fband = jt_ion_sum(1:nnu_band, il)*fac
        call photon_rates_from_band(fband, ion_eedge(1:nnu_band+1), nphot)
        call grain_field_load(nphot)
+       if (allocated(response)) then
+          fband_loaded = fband
+          band_field = .true.
+       end if
        leaf_loaded = il
        leaf_field = field_count
     end if
@@ -255,12 +360,14 @@ contains
     type(grain_collider_type), intent(in) :: ions(:)
     real(kind=wp), intent(out) :: gamma, lambda
     real(kind=wp) :: g1, l1, d
+    type(plasma_type) :: plasma
     integer :: ib
     gamma = 0.0_wp;  lambda = 0.0_wp
+    plasma = plasma_state(T, Td, ne, ions)
     do ib = 1, n_gbin
        d = (1.0_wp - gbin(ib)%pah_share)*dens_other + gbin(ib)%pah_share*dens_pah
        if (d <= 0.0_wp) cycle
-       call grain_bin_terms(ib, T, Td, ne, ions, g1, l1)
+       call bin_charge_balance(ib, plasma, g1, l1)
        gamma  = gamma  + d*gbin(ib)%n_per_H*g1
        lambda = lambda + d*gbin(ib)%n_per_H*l1
     end do
@@ -277,30 +384,71 @@ contains
     type(grain_collider_type), intent(in) :: ions(:)
     real(kind=wp), intent(out) :: g1, l1
     real(kind=wp), intent(out), optional :: zmean, f_neutral
-    real(kind=wp) :: a, area, kT, tau_e, ve, se0, sep, ncarb
-    real(kind=wp) :: vi(size(ions))
-    real(kind=wp) :: lnf, fsum, gsum, lsum, zsum, jpe, gpe, up, down, fzero
-    integer :: zmin, zmax, lo, hi, mid, zmode, z, i, step, s
-    real(kind=wp) :: kap
+    call bin_charge_balance(ib, plasma_state(T, Td, ne, ions), g1, l1, zmean, f_neutral)
+  end subroutine grain_bin_terms
+
+  !--- mean speeds sqrt(8 k T/(pi m)); ions of equal charge act on a grain
+  !--- through the sum of their n v alone
+  function plasma_state(T, Td, ne, ions) result(p)
+    real(kind=wp), intent(in) :: T, Td, ne
+    type(grain_collider_type), intent(in) :: ions(:)
+    type(plasma_type) :: p
+    integer :: i, k
+
+    p%kT     = kboltz_cgs*T
+    p%kTd    = kboltz_cgs*Td
+    p%flux_e = ne*sqrt(8.0_wp*p%kT/(pi*me_cgs))
+    do i = 1, size(ions)
+       if (ions(i)%n <= 0.0_wp) cycle
+       do k = 1, p%n_charges
+          if (p%q(k) == ions(i)%q) exit
+       end do
+       if (k > p%n_charges) then
+          if (k > MAX_CHARGES) error stop 'grain charging: more ion charges than MAX_CHARGES'
+          p%n_charges = k
+          p%q(k)      = ions(i)%q
+       end if
+       p%flux(k) = p%flux(k) + ions(i)%n*sqrt(8.0_wp*p%kT/(pi*ions(i)%m))
+    end do
+  end function plasma_state
+
+  !=========================================================================
+  ! The charge distribution of a grain of bin ib and its heating and cooling.
+  !=========================================================================
+  subroutine bin_charge_balance(ib, p, g1, l1, zmean, f_neutral)
+    integer,           intent(in)  :: ib
+    type(plasma_type), intent(in)  :: p
+    real(kind=wp),     intent(out) :: g1, l1
+    real(kind=wp),     intent(out), optional :: zmean, f_neutral
+
+    !--- one charge state: rates out of it upward and downward [s^-1],
+    !--- photoelectric heating and collisional cooling [erg s^-1]
+    type :: state_type
+       real(kind=wp) :: up, down, heat, cool
+    end type state_type
+    type(state_type) :: mode, here, next
+    real(kind=wp) :: area, tau_e, se0, sep, ncarb
+    real(kind=wp) :: tau_q(MAX_CHARGES), inv_q(MAX_CHARGES)
+    real(kind=wp) :: f, fsum, gsum, lsum, zsum, up, down, fzero, kap
+    integer :: zmin, zmax, lo, hi, mid, zmode, z, step, s
 
     associate (c => cache(ib))
-    zmin = c%zmin;  zmax = c%zmax
-    a = gbin(ib)%a_cm
-    area = pi*a*a
-    kT = kboltz_cgs*T
-    tau_e = a*kT/E_ESU**2
-    ve = sqrt(8.0_wp*kT/(pi*me_cgs))
-    do i = 1, size(ions)
-       vi(i) = sqrt(8.0_wp*kT/(pi*ions(i)%m))
+    zmin  = c%zmin
+    zmax  = c%zmax
+    area  = pi*gbin(ib)%a_cm**2
+    tau_e = gbin(ib)%a_cm*p%kT/E_ESU**2
+    do s = 1, p%n_charges
+       inv_q(s) = 1.0_wp/p%q(s)
+       tau_q(s) = tau_e*inv_q(s)**2
     end do
     ncarb = 468.0_wp*(gbin(ib)%a_ang/10.0_wp)**3
-    sep = 0.5_wp*(1.0_wp - exp(-gbin(ib)%a_ang/L_ESCAPE_ANG))
-    se0 = sep/(1.0_wp + exp(min(20.0_wp - ncarb, 700.0_wp)))
+    sep   = 0.5_wp*(1.0_wp - exp(-gbin(ib)%a_ang/L_ESCAPE_ANG))
+    se0   = sep/(1.0_wp + exp(min(20.0_wp - ncarb, 700.0_wp)))
 
     !--- mode: the largest Z with f(Z) > f(Z-1), i.e. up(Z-1) > down(Z);
     !--- up(Z) falls and down(Z) rises with Z, so the test is monotone.  The
     !--- bracket is found by doubling steps from the last mode of this bin
-    !--- (the thermal bisection moves it little), then bisected.
+    !--- (the search for T moves it little), then bisected.
     z = min(max(c%zmode_last, zmin), zmax)
     if (rising(z)) then
        lo = z;  s = 1
@@ -332,10 +480,10 @@ contains
     zmode = lo
     c%zmode_last = zmode
 
-    !--- f by eq. 21 outward from the mode, in logs.  Where the distribution
-    !--- spans many charges (large grains) it is sampled every `step`
-    !--- charges, each sample standing for `step` states and ln f advanced by
-    !--- step ln r at the middle of the step; step is at most the photo-rate
+    !--- f by eq. 21 outward from the mode.  Where the distribution spans many
+    !--- charges (large grains) it is sampled every `step` charges, each
+    !--- sample standing for `step` states and f advanced by r^step with r the
+    !--- ratio at the middle of the step; step is at most the photo-rate
     !--- stride and at most half the width sigma = kappa^(-1/2),
     !--- kappa = -d ln r/dZ at the mode, so the error is O((step/sigma)^2).
     step = 1
@@ -345,28 +493,53 @@ contains
        if (kap > 0.0_wp) step = max(1, min(c%stride, int(0.5_wp/sqrt(kap))))
     end if
     fsum = 0.0_wp;  gsum = 0.0_wp;  lsum = 0.0_wp;  zsum = 0.0_wp;  fzero = 0.0_wp
-    call accumulate(zmode, 0.0_wp, real(step, wp))
-    lnf = 0.0_wp
+    call evaluate(zmode, mode)
+    call accumulate(zmode, mode, real(step, wp))
+
+    f = 1.0_wp
     z = zmode
+    here = mode
     do while (z < zmax)
        s = min(step, zmax - z)
-       up = rate_up(z + (s-1)/2);  down = rate_down(z + (s-1)/2 + 1)
-       if (up <= 0.0_wp) exit
-       lnf = lnf + real(s, wp)*log(up/down)
-       if (lnf < LN_F_FLOOR) exit
+       if (s == 1) then
+          if (here%up <= 0.0_wp) exit
+          call evaluate(z + 1, next)
+          f = f*(here%up/next%down)
+          if (f < F_FLOOR) exit
+       else
+          up   = rate_up(z + (s-1)/2)
+          down = rate_down(z + (s-1)/2 + 1)
+          if (up <= 0.0_wp) exit
+          f = f*(up/down)**s
+          if (f < F_FLOOR) exit
+          call evaluate(z + s, next)
+       end if
        z = z + s
-       call accumulate(z, lnf, real(s, wp))
+       here = next
+       call accumulate(z, here, f*real(s, wp))
     end do
-    lnf = 0.0_wp
+
+    f = 1.0_wp
     z = zmode
+    here = mode
     do while (z > zmin)
        s = min(step, z - zmin)
-       down = rate_down(z - (s+1)/2 + 1);  up = rate_up(z - (s+1)/2)
-       if (down <= 0.0_wp) exit
-       lnf = lnf + real(s, wp)*log(down/up)
-       if (lnf < LN_F_FLOOR) exit
+       if (s == 1) then
+          if (here%down <= 0.0_wp) exit
+          call evaluate(z - 1, next)
+          f = f*(here%down/next%up)
+          if (f < F_FLOOR) exit
+       else
+          down = rate_down(z - (s+1)/2 + 1)
+          up   = rate_up(z - (s+1)/2)
+          if (down <= 0.0_wp) exit
+          f = f*(down/up)**s
+          if (f < F_FLOOR) exit
+          call evaluate(z - s, next)
+       end if
        z = z - s
-       call accumulate(z, lnf, real(s, wp))
+       here = next
+       call accumulate(z, here, f*real(s, wp))
     end do
     g1 = gsum/fsum
     l1 = lsum/fsum
@@ -376,35 +549,43 @@ contains
 
   contains
 
-    !--- f(Z) = exp(lnf) relative to the mode: heating and cooling sums
-    subroutine accumulate(zz, lnfz, weight)
-      integer,       intent(in) :: zz
-      real(kind=wp), intent(in) :: lnfz, weight
-      real(kind=wp) :: ff, cool, ion_flux
+    !--- rates, heating and cooling of a grain at charge zz.  The cooling is
+    !--- the kinetic energy brought in by the electrons and ions that stick,
+    !--- less (b) the 2 k T_d with which the neutralized ions return as atoms,
+    !--- plus (a) eq. 42's second term at Z_min.
+    subroutine evaluate(zz, state)
+      integer,          intent(in)  :: zz
+      type(state_type), intent(out) :: state
+      real(kind=wp) :: jpe, j_e, l_e, j_q, l_q, ion_rate, ion_energy, stick
       integer :: k
-      ff = weight*exp(lnfz)
-      call photo_rates(ib, zz, jpe, gpe)
-      !--- kinetic energy brought in by the electrons and ions that stick
-      cool = ne*electron_sticking(zz)*ve*area*kT &
-             *reduced_cooling(tau_e, -real(zz, wp))
-      ion_flux = 0.0_wp
-      do k = 1, size(ions)
-         if (ions(k)%n <= 0.0_wp) cycle
-         cool = cool + ions(k)%n*vi(k)*area*kT &
-                *reduced_cooling(tau_e/ions(k)%q**2, real(zz, wp)/ions(k)%q)
-         ion_flux = ion_flux + ions(k)%n*vi(k)*area &
-                *reduced_rate(tau_e/ions(k)%q**2, real(zz, wp)/ions(k)%q)
+
+      call photo_rates(ib, zz, jpe, state%heat)
+      ion_rate   = 0.0_wp
+      ion_energy = 0.0_wp
+      do k = 1, p%n_charges
+         call reduced_rate_cooling(tau_q(k), real(zz, wp)*inv_q(k), j_q, l_q)
+         ion_rate   = ion_rate   + p%flux(k)*j_q
+         ion_energy = ion_energy + p%flux(k)*l_q
       end do
-      !--- (b) the neutralized ions return as atoms at 2 k T_d
-      cool = cool - ion_flux*2.0_wp*kboltz_cgs*Td
-      !--- (a) eq. 42's second term at Z_min
-      if (zz == zmin .and. zmin < 0) then
-         cool = cool + ne*se0*ve*area*( kT*reduced_cooling(tau_e, -real(zz, wp)) &
-                + reduced_rate(tau_e, -real(zz, wp))*electron_affinity(zz)*ev2erg )
-      end if
+      call reduced_rate_cooling(tau_e, -real(zz, wp), j_e, l_e)
+
+      stick      = electron_sticking(zz)
+      state%up   = jpe + ion_rate*area
+      state%down = p%flux_e*stick*area*j_e
+      state%cool = area*(p%flux_e*stick*p%kT*l_e + ion_energy*p%kT - ion_rate*2.0_wp*p%kTd)
+      if (zz == zmin .and. zmin < 0) &
+         state%cool = state%cool + p%flux_e*se0*area &
+                      *(p%kT*l_e + j_e*electron_affinity(zz)*ev2erg)
+    end subroutine evaluate
+
+    !--- sums over the distribution; ff = f(Z) times the states it stands for
+    subroutine accumulate(zz, state, ff)
+      integer,          intent(in) :: zz
+      type(state_type), intent(in) :: state
+      real(kind=wp),    intent(in) :: ff
       fsum = fsum + ff
-      gsum = gsum + ff*gpe
-      lsum = lsum + ff*cool
+      gsum = gsum + ff*state%heat
+      lsum = lsum + ff*state%cool
       zsum = zsum + ff*real(zz, wp)
       if (zz == 0) fzero = ff
     end subroutine accumulate
@@ -434,20 +615,19 @@ contains
     !--- rate out of Z upward: photoemission + photodetachment + ion capture
     real(kind=wp) function rate_up(zz) result(r)
       integer, intent(in) :: zz
+      real(kind=wp) :: jpe, gpe
       integer :: k
       call photo_rates(ib, zz, jpe, gpe)
       r = jpe
-      do k = 1, size(ions)
-         if (ions(k)%n <= 0.0_wp) cycle
-         r = r + ions(k)%n*vi(k)*area &
-             *reduced_rate(tau_e/ions(k)%q**2, real(zz, wp)/ions(k)%q)
+      do k = 1, p%n_charges
+         r = r + p%flux(k)*area*reduced_rate(tau_q(k), real(zz, wp)*inv_q(k))
       end do
     end function rate_up
 
     !--- rate into Z from Z+1... i.e. electron capture by a grain of charge zz
     real(kind=wp) function rate_down(zz) result(r)
       integer, intent(in) :: zz
-      r = ne*electron_sticking(zz)*ve*area*reduced_rate(tau_e, -real(zz, wp))
+      r = p%flux_e*electron_sticking(zz)*area*reduced_rate(tau_e, -real(zz, wp))
     end function rate_down
 
     !--- WD01 eqs. 28-30
@@ -475,7 +655,7 @@ contains
       end if
     end function electron_affinity
 
-  end subroutine grain_bin_terms
+  end subroutine bin_charge_balance
 
   !=========================================================================
   ! Photoemission rate J_pe [s^-1] and heating Gamma'_pe + Gamma'_pd
@@ -511,7 +691,12 @@ contains
       real(kind=wp), intent(out) :: jv, gv
       associate (c => cache(ib))
       if (c%stamp(jn) /= field_stamp) then
-         call photoemission(gbin(ib), zn, nphot_loaded, c%jpe(jn), c%gpe(jn))
+         if (band_field .and. jn >= c%node_first .and. jn <= c%node_last) then
+            call photoemission_band(size(fband_loaded), fband_loaded, &
+                 response(:,:,c%row + jn - c%node_first + 1), c%jpe(jn), c%gpe(jn))
+         else
+            call photoemission(gbin(ib), zn, nphot_loaded, c%jpe(jn), c%gpe(jn))
+         end if
          c%stamp(jn) = field_stamp
       end if
       jv = c%jpe(jn);  gv = c%gpe(jn)
@@ -519,19 +704,51 @@ contains
     end subroutine node
   end subroutine photo_rates
 
-  !=========================================================================
-  ! WD01 eqs. 2-20, 25, 39-40 for one grain at charge z in the photon rates
-  ! nphot [cm^-2 s^-1] on the energy grid.
-  !=========================================================================
+  !--- the photo rates in the loaded band field, from the response table
+  pure subroutine photoemission_band(nb, fband, resp, jpe, gpe)
+    integer,       intent(in)  :: nb
+    real(kind=wp), intent(in)  :: fband(nb), resp(nb,2)
+    real(kind=wp), intent(out) :: jpe, gpe
+    integer :: b
+    jpe = 0.0_wp
+    gpe = 0.0_wp
+    do b = 1, nb
+       jpe = jpe + resp(b,1)*fband(b)
+       gpe = gpe + resp(b,2)*fband(b)
+    end do
+  end subroutine photoemission_band
+
+  !--- the photo rates in the photon rates nphot [cm^-2 s^-1] on the energy grid
   subroutine photoemission(b, z, nphot, jpe, gpe)
     type(grain_bin_type), intent(in) :: b
     integer,              intent(in) :: z
     real(kind=wp),        intent(in) :: nphot(:)
     real(kind=wp),        intent(out) :: jpe, gpe
+    real(kind=wp) :: sj(n_egrid), sg(n_egrid)
+    integer :: k, k0
+    call photo_cross_sections(b, z, sj, sg, k0)
+    jpe = 0.0_wp
+    gpe = 0.0_wp
+    do k = k0, n_egrid
+       jpe = jpe + nphot(k)*sj(k)
+       gpe = gpe + nphot(k)*sg(k)
+    end do
+  end subroutine photoemission
+
+  !=========================================================================
+  ! WD01 eqs. 2-20, 25, 39-40 for one grain at charge z: what one photon cm^-2
+  ! at each energy of the grid does, sj(k) = electrons emitted [cm^2] and
+  ! sg(k) = energy given to the gas [erg cm^2], for k >= k0 (zero below).
+  !=========================================================================
+  subroutine photo_cross_sections(b, z, sj, sg, k0)
+    type(grain_bin_type), intent(in) :: b
+    integer,              intent(in) :: z
+    real(kind=wp),        intent(out) :: sj(:), sg(:)
+    integer,              intent(out) :: k0
     real(kind=wp) :: a, e2a, w, ipv, emin, epet, epdt, ea1, phi, x
     real(kind=wp) :: e, theta, t, y0, eh, el, y2, ymin, ke, cabs, sig, epd
     real(kind=wp) :: zz
-    integer :: k, k0
+    integer :: k
     logical :: carb
 
     a = b%a_ang
@@ -560,12 +777,11 @@ contains
        epdt = max(ea1 + emin, 0.0_wp)
     end if
     phi = (zz + 1.0_wp)*e2a
-    jpe = 0.0_wp;  gpe = 0.0_wp
+    sj = 0.0_wp;  sg = 0.0_wp
     !--- first grid energy above the lower threshold
     k0 = first_above(min(epet, epdt))
     do k = k0, n_egrid
        e = egrid(k)
-       if (nphot(k) <= 0.0_wp) cycle
        if (e > epet) then
           if (z >= 0) then
              theta = e - epet + phi
@@ -592,25 +808,25 @@ contains
              eh = e - epet;  el = -phi
              y2 = eh*eh*(eh - 3.0_wp*el)/theta**3
              ke = eh**3*(eh - 2.0_wp*el)/(2.0_wp*theta**3)
-             jpe = jpe + nphot(k)*cabs*y2*ymin
-             gpe = gpe + nphot(k)*cabs*ymin*ke
+             sj(k) = cabs*y2*ymin
+             sg(k) = cabs*ymin*ke
           else
              !--- every attempting electron escapes; mean energy midway
              !--- between E_min and E_min + h nu - h nu_pet
-             jpe = jpe + nphot(k)*cabs*ymin
-             gpe = gpe + nphot(k)*cabs*ymin*(emin + 0.5_wp*(e - epet))
+             sj(k) = cabs*ymin
+             sg(k) = cabs*ymin*(emin + 0.5_wp*(e - epet))
           end if
        end if
        if (z < 0 .and. e > epdt) then
           x = (e - epdt)/DE_PDT
           sig = sigma_pdt0*abs(zz)*x/(1.0_wp + x*x/3.0_wp)**2
           epd = e - epdt + emin
-          jpe = jpe + nphot(k)*sig
-          gpe = gpe + nphot(k)*sig*epd
+          sj(k) = sj(k) + sig
+          sg(k) = sg(k) + sig*epd
        end if
     end do
-    gpe = gpe*ev2erg
-  end subroutine photoemission
+    sg = sg*ev2erg
+  end subroutine photo_cross_sections
 
   pure integer function first_above(e0) result(k)
     real(kind=wp), intent(in) :: e0
@@ -652,24 +868,32 @@ contains
   end function reduced_rate
 
   !=========================================================================
-  ! DS87 reduced cooling Lambda~(tau, nu): eqs. 3.8-3.10
+  ! DS87 reduced cooling Lambda~(tau, nu): eqs. 3.8-3.10, and with it the
+  ! reduced rate of reduced_rate
   !=========================================================================
-  pure real(kind=wp) function reduced_cooling(tau, nu) result(l)
-    real(kind=wp), intent(in) :: tau, nu
-    real(kind=wp) :: th
+  pure subroutine reduced_rate_cooling(tau, nu, j, l)
+    real(kind=wp), intent(in)  :: tau, nu
+    real(kind=wp), intent(out) :: j, l
+    real(kind=wp) :: x, boltz
     if (nu == 0.0_wp) then
-       l = 2.0_wp + 1.5_wp*sqrt(pi/(2.0_wp*tau))
+       x = sqrt(pi/(2.0_wp*tau))
+       j = 1.0_wp + x
+       l = 2.0_wp + 1.5_wp*x
     else if (nu < 0.0_wp) then
-       l = (2.0_wp - nu/tau)*(1.0_wp + 1.0_wp/sqrt(tau - nu))
+       x = nu/tau
+       j = (1.0_wp - x)*(1.0_wp + sqrt(2.0_wp/(tau - 2.0_wp*nu)))
+       l = (2.0_wp - x)*(1.0_wp + 1.0_wp/sqrt(tau - nu))
     else
-       th = nu/(1.0_wp + 1.0_wp/sqrt(nu))
-       if (th/tau > 700.0_wp) then
+       x = nu/((1.0_wp + 1.0_wp/sqrt(nu))*tau)
+       if (x > 700.0_wp) then
+          j = 0.0_wp
           l = 0.0_wp
        else
-          l = (2.0_wp + nu/tau)*(1.0_wp + 1.0_wp/sqrt(1.5_wp/tau + 3.0_wp*nu)) &
-              *exp(-th/tau)
+          boltz = exp(-x)
+          j = (1.0_wp + 1.0_wp/sqrt(4.0_wp*tau + 3.0_wp*nu))**2*boltz
+          l = (2.0_wp + nu/tau)*(1.0_wp + 1.0_wp/sqrt(1.5_wp/tau + 3.0_wp*nu))*boltz
        end if
     end if
-  end function reduced_cooling
+  end subroutine reduced_rate_cooling
 
 end module grain_photoelectric_mod
