@@ -374,7 +374,7 @@ contains
             do is = 0, LEDGER_NSRC-1
                call ion_score_ledger_leaf(ia, is, led(:,is))
             end do
-            call write_leaf_array(file, led, status)
+            call write_leaf_array(file, led, status, leaf_axis=1)
             call io_put_keyword(file,'EXTNAME',trim(lname(ia)), &
                  'photons/s absorbed, by leaf and source',status)
          end do
@@ -393,7 +393,7 @@ contains
        leafxyz(il,2) = leaf_cy(il)
        leafxyz(il,3) = leaf_cz(il)
     end do
-    call write_leaf_array(file, leafxyz, status, exact=.true.)
+    call write_leaf_array(file, leafxyz, status, exact=.true., leaf_axis=1)
     call io_put_keyword(file,'EXTNAME','LeafXYZ','leaf center x,y,z (code units)',status)
     deallocate(leafxyz)
 

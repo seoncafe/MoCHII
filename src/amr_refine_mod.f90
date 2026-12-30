@@ -72,7 +72,7 @@ contains
     real(kind=wp), allocatable :: s_nH(:), s_x1(:), s_x1p(:), s_x2(:), &
                                   s_x3(:), s_x4(:), s_ne(:), s_te(:), s_rk(:)
     real(kind=wp) :: half, xr, dx
-    integer :: il, jl, icell, jcell, iface, nold, nfront, ierr, ie, nst
+    integer :: il, jl, iface, nold, nfront, ierr, ie, nst
     !--- photoionization rates (rate, leaf), old grid and new grid
     type :: rate_pair
        real(kind=wp), allocatable :: old(:,:), new(:,:)
@@ -80,6 +80,7 @@ contains
     type(rate_pair), allocatable :: mrate(:)
     type(rate_pair) :: phi3
     logical :: carry_phi3
+    integer, allocatable :: row_of_leaf(:)
 
     nold = amr_grid%nleaf
     half = 0.5_wp*amr_grid%L_box
@@ -94,12 +95,9 @@ contains
           front(il) = .true.
           cycle
        end if
-       icell = amr_grid%icell_of_leaf(il)
        do iface = 1, 6
-          jcell = amr_grid%neighbor(iface, icell)
-          if (jcell <= 0) cycle
-          jl = amr_grid%ileaf(jcell)
-          if (jl <= 0) cycle
+          jl = amr_grid%leaf_table(iface,il)
+          if (jl <= 0) cycle      ! outside, or smaller leaves there
           if (gas_nH(jl) <= 0.0_wp) cycle
           dx = abs(gas_xHI(jl) - xr)
           if (dx > par%refine_dx) then
@@ -182,11 +180,12 @@ contains
     if (mpar%p_rank == 0) write(*,'(a)') &
        ' AMR: recycled the shared-memory windows of the old grid'
 
-    !--- 5. rebuild the octree + neighbors + rhokap
+    !--- 5. rebuild the octree + rhokap
     call amr_build_tree(nx_(1:nnew), ny_(1:nnew), nz_(1:nnew), &
                         nlev_(1:nnew), nnew, -half, half, -half, half, &
-                        -half, half)
-    call amr_build_neighbors
+                        -half, half, row_of_leaf)
+    if (allocated(row_of_leaf)) &
+       call abort_run('AMR re-refinement: the new leaves are not in Morton order.')
     call amr_alloc_phys()
     if (dust_opacity_used() .and. mpar%h_rank == 0) amr_grid%rhokap(1:nnew) = s_rk
     call amr_opacity_sync()

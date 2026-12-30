@@ -471,7 +471,7 @@ contains
        lxyz(il,3) = leaf_cz(il)
        tmp(il)    = 2.0_wp*leaf_half(il)
     end do
-    call write_leaf_array(file, lxyz, status, exact=.true.)
+    call write_leaf_array(file, lxyz, status, exact=.true., leaf_axis=1)
     call io_put_keyword(file,'EXTNAME','LeafXYZ', &
          'leaf center x,y,z (code units)',status)
     call io_put_keyword(file,'DIST_CM', par%distance2cm, &
