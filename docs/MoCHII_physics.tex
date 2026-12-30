@@ -33,7 +33,7 @@ field), the $n$-level emissivity solver, the ported nebular
 continuum and Storey \& Hummer recombination lines, and the
 quantitative validation gates: rate
 integrals vs.\ analytic attenuation (bias $+0.004\%$); the Str\"omgren
-sphere vs.\ an exact 1D reference ($+1.01\%$ in the ionized-volume radius at level 6, $+0.69\%$ at level 7; AMR
+sphere vs.\ an exact 1D reference ($+0.51\%$ in the ionized-volume radius at level 6, $+0.18\%$ at level 7; AMR
 $\equiv$ uniform); the thermal H/He nebula (median $0.12\%$ in $T_e$);
 the MOCASSIN Lexington benchmarks ($T_e = 8176$~K at HII40 and 6942~K at
 HII20 with the density-suppressed cooling default, run to the drift stopping
@@ -96,7 +96,7 @@ extends it to the process scope of MOCASSIN v2 at current data
 \item \emph{Removed and refused} with their replacement named:
   \code{metal\_inner\_shell\_absorption}, \code{additional\_line\_cooling},
   \code{high\_charge\_exchange} (now \code{langevin\_charge\_exchange}),
-  \code{fe\_levels\_full}, \code{pe\_scale}, and
+  \code{fe\_levels\_full}, \code{pe\_scale}, \code{car\_walk}, and
   \code{metal\_excitation\_model = 'extended'}
   (\code{setup.f90::refuse\_removed\_items}).
 \end{itemize}
@@ -4971,14 +4971,31 @@ images exactly like line maps.
 
 \subsection{Cartesian (car) grids}
 \label{sec:uniform}
-\code{par\%grid\_type = 'car'} builds a single-level Cartesian grid and
-stores its leaves in raster order: leaf $=$ cell $=$
-$1 + i_x + n_x(i_y + n_y i_z)$.  No tree topology, no neighbor
+\code{par\%grid\_type = 'car'} builds a single-level Cartesian grid of
+$n_x{\times}n_y{\times}n_z$ cubic cells.  No tree topology, no neighbor
 table, and no geometry arrays are built.  (\code{'uniform'} is accepted
 as a backward-compatible alias.)  The leaf list comes either from a file
 (\code{par\%amr\_file}, single level) or --- with \code{amr\_file} empty
 --- directly from the namelist: \code{par\%nx/ny/nz} cells over the box
 $[-x_{\max},x_{\max}]{\times}\dots$ (cubic cells required).
+
+\paragraph{Order of the leaves.}  In memory the leaves of both grids are in
+Morton order: the bits of the three cell coordinates, taken in turn with $x$
+lowest, form the number of a cell.  Cells close to each other in space are then
+close to each other in memory, and the walk of a ray reads fewer distinct parts
+of the memory than in raster order.  The octree is numbered depth first, which
+is the Morton order of its leaves whatever their sizes.  The car grid is
+divided into blocks of $2^m$ cells a side, $2^m$ being the largest power of two
+that divides $n_x$, $n_y$ and $n_z$; the cells of a block are in Morton order,
+and the blocks follow one another with $x$ fastest.  A grid of $2^n$ cells a
+side is one block.  A grid with an odd number of cells on an axis has blocks of
+one cell, which is raster order.
+
+The files do not show this order.  Every output lists the leaves of a car grid
+in raster order, $1 + i_x + n_x(i_y + n_y i_z)$, and those of an octree in the
+order of its leaf file (\code{octree\_mod::leaf\_of\_row}).  An octree file
+whose leaves overlap or do not fill the box is refused, and so is one with a
+level outside 0--21.
 
 \paragraph{Uniform density and sphere/shell geometry.}  A gas-density
 model is applied on the leaf centers before either grid (\code{'car'} or
@@ -4993,58 +5010,68 @@ uniform density on \code{'amr'} as well as \code{'car'}.
 \paragraph{Analytic geometry.}  All geometry queries go through
 accessor functions in \code{octree\_mod} (\code{cell\_cx/cy/cz/ch},
 \code{leaf\_cell}, \code{leaf\_cx/cy/cz/half}).  On the octree these
-are plain array reads; on the car grid they decode the raster
+are plain array reads; on the car grid they decode the leaf
 index and evaluate
-$c_x = x_{\min} + (i_x + \tfrac12)\,\Delta$ --- the same
-floating-point expression that previously filled the arrays, so
-nothing changes numerically.  The car build therefore allocates
-\emph{none} of the tree arrays: not only \code{children}
-($8{\times}$), \code{neighbor} ($6{\times}$), and \code{parent}, but
-also the cell centers, half-widths, and the leaf${\leftrightarrow}$cell
-maps.  At $512^3$ this removes the entire ${\sim}10$~GB of shared
-tree memory; the grid costs only its physical fields.  All physics
+$c_x = x_{\min} + (i_x + \tfrac12)\,\Delta$.  The car build therefore allocates
+\emph{none} of the tree arrays: neither the child list, the table of neighbors
+and the leaf${\leftrightarrow}$cell maps nor the cell centers and half-widths.
+At $512^3$ these arrays would take ${\sim}15$~GB of shared memory (114 bytes for
+each leaf); the grid
+costs only its physical fields.  All physics
 modules (thermal, ionization, diffuse, lines, dust) read geometry
 exclusively through the accessors, so they run unchanged on either
 grid.
 
-\paragraph{Traversal (\code{par\%car\_walk}).}  The car grid is not a
-physics choice --- both walks discretize the same transport integral and
-agree to rounding --- so \code{par\%car\_walk} selects only \emph{how}
-the ray is stepped:
-\begin{itemize}
-\item \code{'dda'} (default): dedicated incremental Amanatides--Woo
-  walks, the natural car traversal.  Each ray precomputes, once, the
-  parametric distance to the next face crossing per axis
-  ($t_{\max,x/y/z}$) and the crossing period
-  ($t_{\Delta,x/y/z} = \Delta/|k_{x/y/z}|$); the inner loop advances
-  by comparisons and additions alone --- no exit-face solve at each
-  step, no leaf re-lookup.  The tally expressions (analytic
-  first-flight $w\,(e^{-\tau_{\rm in}} - e^{-\tau_{\rm out}})/\kappa$,
-  pathlength sums, $\tau$-target stop) are identical to the \code{'amr'}
-  walks.  It is the fastest mode: $\times 1.64$ over the \code{'amr'} walk,
-  $\times 2.0$ over the octree (total Str\"omgren run time
-  $13.0 \to 6.5$ minutes).
-\item \code{'amr'} (verification): the octree band walks
-  (\code{raytrace\_ion\_to\_edge\_amr}, \code{\_to\_tau\_amr},
-  \code{\_tau\_only\_amr}) run unchanged; only their two geometry
-  primitives branch on the grid mode --- the leaf finder
-  \code{amr\_find\_leaf} becomes three integer divisions
-  (\code{car\_index}) and the face-neighbor step
-  \code{amr\_next\_leaf} becomes pure integer arithmetic on the
-  raster index (\code{car\_next}).  The exit face and distance are
-  still recomputed each step from the cell center and half-width
-  (\code{amr\_cell\_exit}), exactly as on the octree.  Because the
-  floating-point order along each ray is then unchanged, the same-seed
-  Str\"omgren run is \emph{bit-identical} to the single-level-octree
-  run ($\max|\Delta x_{\rm HI}| = 0$) --- the cross-check the DDA walk
-  cannot provide (it differs at rounding by design,
-  $\max|\Delta x_{\rm HI}| = 2.7\times10^{-15}$, $V_{\rm ion}$
-  identical).  This certifies the raster backend rather than serving
-  production (it is $\times 1.25$ over the octree, slower than DDA).
-\end{itemize}
+\paragraph{Walk of a ray.}  One walk serves the octree and the car grid
+(\code{ray\_walk\_start}, \code{ray\_walk\_segment}, \code{ray\_walk\_cross} in
+\code{octree\_mod}).  As in Amanatides and Woo (1987), the ray carries for each
+axis the path length $t_{\rm face}$ at which it meets the next cell face and
+the path length $\Delta t = \Delta/|k|$ across a cell.  The smallest of the
+three $t_{\rm face}$ is the exit from the present leaf, and crossing that face
+adds $\Delta t$ to it.  An axis with a zero direction cosine never supplies the
+exit.  The faces lie at $c + (n - N/2)\Delta$, with $c$ the center of the box
+and $N$ its width in cells, so that a face is the same number for the cells on
+both sides of it.
 
-Everything downstream is untouched (the gas modules only consume
-leaf-indexed arrays) and \code{refine\_front} is octree-only.  The third
+The next leaf follows from the Morton number.  A step along one axis adds 1 to
+every third bit: the bits of the other two axes are set to 1 before the
+addition, so that the carry passes over them, and restored after it.  Inside a
+cube of leaves of one size the leaf number changes by the same amount as the
+Morton number, and no table is read.  The whole block of the car grid is such a
+cube; between blocks the leaf number changes by a constant of the axis.  On the
+octree \code{leaf\_table} holds, for each leaf, the size of its cube, its
+level, and the leaf or the divided cell behind each of its six faces; it is
+read only when the ray leaves the cube.  Where the cell size changes,
+$t_{\rm face}$, $\Delta t$ and the Morton number go to the parent cell or to a
+child cell, one level at a time, without reading the geometry of the cells.
+
+\begin{table}[ht]
+\centering
+\caption{Time of the ionizing-band transport for each cell that a ray crosses,
+in ns on one core of an Intel Xeon Gold 6254 (3.1~GHz), measured with 14 MPI
+processes and hydrogen and helium only: median of four runs with a spread of
+10--20\%.}
+\label{tab:walktime}
+\begin{tabular}{lcc}
+\toprule
+grid & car & octree \\
+\midrule
+$64^3$  & 141 & 137 \\
+$128^3$ & 179 & 179 \\
+$256^3$ & 215 & 212 \\
+levels 5--9, $3.2{\times}10^6$ leaves & -- & 241 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:walktime} lists the time of a crossing.  It covers the opacity,
+the tallies and the walk.  The two grids take the same time, and the octree
+takes the same time whatever the order of its leaf file ($179$~ns at $128^3$
+from a file in raster order).  The time grows with the number of cells because
+the state and the tallies of the leaves no longer fit in the cache.  With C,
+N, O, Ne and S the same crossing takes $575$~ns at $128^3$.
+
+\code{refine\_front} is octree-only.  The third
 medium, \code{par\%grid\_type = 'clump'}, holds the state in spherical clumps
 instead of cubes (\S\ref{sec:clump}).
 
@@ -5057,12 +5084,12 @@ $z$ faces escape.  The medium may vary only in $z$ (a 1D column,
 repeated periodically.  The wrap is source-agnostic --- it is a boundary
 condition on the transport, so an internal source under \code{xy\_periodic} is
 a horizontally periodic array of sources, and the external slab illumination
-below rides on the same wrap.  In the octree walks the wrap re-enters the
-packet at the opposite face's exact boundary coordinate (not by
-$x\!\pm\!x_{\rm range}$, which can land a rounding-epsilon outside the box and
-have the leaf lookup drop the packet); the incremental DDA wraps the integer
-index (\code{modulo}), the parametric $t$-coordinates being
-translation-invariant on a uniform grid.
+below rides on the same wrap.  On the car grid the walk goes on in the first
+cells of the same row, and the origin of the ray moves back by the width of the
+box.  On the octree the ray starts again at the opposite face: the crossed
+coordinate is set to the boundary value itself and the other two are kept
+within the box, so that rounding cannot put the point outside the grid where
+the ray meets an edge.
 
 External illumination (\code{source\_geometry\,=\,'slab'}) enters the top
 ($+z$) and/or bottom ($-z$) face, each as a collimated beam at incidence angle
@@ -6725,13 +6752,15 @@ center, the voxelized sphere edge outside).}
 
 \subsection{Str\"omgren sphere}
 Uniform $n_{\rm H} = 100$ sphere, $Q_{\rm H} = 10^{49}\,{\rm s^{-1}}$
-($T_\star = 4{\times}10^4$~K, 32 bins), case B, $T_e = 10^4$~K.  The
-reference is an exact 1D radial marching with identical bins and rates
+($T_\star = 4{\times}10^4$~K, 32 diagnostic bins), case B, $T_e = 10^4$~K.  The
+reference is an exact 1D radial marching with identical rates on 256
+logarithmic energy bins (its radius is the same with 64 to 1024 bins and
+0.5\% smaller with 32)
 --- necessarily \emph{Gauss--Seidel} (each shell solved with the
 already-updated interior opacity): a Jacobi sweep advances the front
 only one absorption length per pass and never converges.  Sharp-edge
 analytic $R_S = 3.157$~pc; the 1D reference gives
-$R_{\rm eff} = (3V_{\rm ion}/4\pi)^{1/3} = 3.0355$~pc (the $\sim$4\%
+$R_{\rm eff} = (3V_{\rm ion}/4\pi)^{1/3} = 3.0509$~pc (the $\sim$3\%
 gap is physical: He consumes photons and the model re-emits none).
 
 \begin{center}
@@ -6739,9 +6768,9 @@ gap is physical: He consumes photons and the model re-emits none).
 \toprule
 run & leaves & $R_{\rm eff}$ [pc] & vs.\ 1D \\
 \midrule
-uniform level 6            & 262\,144 & 3.0663 & $+1.01\%$ \\
-front-refined levels 4--6  & 74\,320  & 3.0668 & $+1.03\%$ \\
-center-refined levels 4--6 & 7\,568   & 3.1204 & $+2.80\%$ \\
+uniform level 6            & 262\,144 & 3.0663 & $+0.51\%$ \\
+front-refined levels 4--6  & 74\,320  & 3.0668 & $+0.52\%$ \\
+center-refined levels 4--6 & 7\,568   & 3.1204 & $+2.28\%$ \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -6755,7 +6784,7 @@ needing resolution (Figure~\ref{fig:g1}).
 \centering
 \includegraphics[width=\textwidth]{figures/g1_stromgren_check.png}
 \caption{Str\"omgren gate: H and He ionization structure against the 1D exact
-reference (black); uniform level-6 (blue), center-refined (orange),
+reference (black); uniform level-6 (blue), center-refined (red squares),
 front-refined (green, overlying blue).}
 \label{fig:g1}
 \end{figure}
@@ -7004,15 +7033,15 @@ hydrogenic $\alpha_B$, \code{results/continuous\_energy/m10\_drift\_test/g1\_g4/
 \toprule
 run & leaves & $R_{\rm eff}$ [pc] & vs.\ 1D \\
 \midrule
-re-refined 5$\rightarrow$7 & 467\,272   & 3.0562 & $+0.68\%$ \\
-native uniform level 7     & 2\,097\,152 & 3.0559 & $+0.67\%$ \\
+re-refined 5$\rightarrow$7 & 467\,272   & 3.0562 & $+0.18\%$ \\
+native uniform level 7     & 2\,097\,152 & 3.0559 & $+0.16\%$ \\
 \bottomrule
 \end{tabular}
 \end{center}
 The two agree to $+0.012\%$ with $4.5\times$ fewer leaves, and both
-improve on level 6 ($+1.01\%$) --- resolution-convergent, as the
+improve on level 6 ($+0.51\%$) --- resolution-convergent, as the
 resolution-convergence requirement expects.  The G1 input on the same
-uniform level-7 grid gives 3.0563~pc ($+0.69\%$).  The front profiles overlie
+uniform level-7 grid gives 3.0563~pc ($+0.18\%$).  The front profiles overlie
 exactly.
 
 The post-processing demonstration runs MoCHII on an Illustris-TNG
@@ -7042,28 +7071,25 @@ the re-refined cell size, in the source plane.}
 With the MW D03 dust of Section~\ref{sec:dust} added to the Str\"omgren
 configuration ($\tau_{\rm d,abs}(13.6\,{\rm eV}) = 1.7$ over the
 dust-free radius), against the 1D reference carrying the identical
-dust absorption in every bin:
+dust absorption at every energy:
 
 \begin{center}
 \begin{tabular}{lccc}
 \toprule
 case & $R_{\rm eff}$(1D) [pc] & $R_{\rm eff}$(MC) [pc] & dev \\
 \midrule
-dust-free            & 3.0355 & 3.0663 & $+1.02\%$ \\
-full MW dust        & 2.1966 & 2.2120 & $+0.70\%$ \\
-\code{laursen09\_live} & 3.0206 & 3.0518 & $+1.03\%$ \\
+dust-free            & 3.0509 & 3.0663 & $+0.51\%$ \\
+full MW dust        & 2.1961 & 2.2120 & $+0.73\%$ \\
+\code{laursen09\_live} & 3.0351 & 3.0518 & $+0.55\%$ \\
 \bottomrule
 \end{tabular}
 \end{center}
 (All runs of 2026-09-27, level 6, stopped on the drift test with gas\_tol = $5\times10^{-3}$.)  The gate is on what the dust adds: each
-dusty deviation less the dust-free one on the same grid, $-0.31\%$ and
-$+0.02\%$, against a tolerance of 1\%; the dust-free $+1.02\%$ is the
+dusty deviation less the dust-free one on the same grid, $+0.22\%$ and
+$+0.04\%$, against a tolerance of 1\%; the dust-free $+0.51\%$ is the
 finite width of the front on the 0.125~pc cells, which the level-7 grid
-reduces to $+0.69\%$.  The gate used to test the deviation alone, which
-measured that resolution bias along with the dust and failed the nearly
-dust-free \code{laursen09\_live} run at $+1.03\%$ once the hydrogenic
-$\alpha_B$ moved the fronts out.
-The classic dusty reduction ($R/R_0 = 0.724$ in 1D, 0.721 between the
+reduces to $+0.18\%$.
+The classic dusty reduction ($R/R_0 = 0.720$ in 1D, 0.721 between the
 MC runs) is reproduced; the live
 ionization-dependent dust drives itself to near dust-free
 ($R/R_0 = 0.995$: interior dust vanishes with the computed
@@ -7075,8 +7101,8 @@ luminosity in the full-dust case
 \textbf{Scattering bracket.}  Turning the scattering on must land the
 sphere between two analytically defined bounds: treating the dust
 extinction entirely as absorption (scattered photons destroyed; 1D
-$R_{\rm eff} = 2.057$~pc) and the absorption-only treatment (scattered
-photons never interact; 2.197~pc, MC counterpart 2.212~pc).  The
+$R_{\rm eff} = 2.056$~pc) and the absorption-only treatment (scattered
+photons never interact; 2.196~pc, MC counterpart 2.212~pc).  The
 full-scattering run gives $R_{\rm eff} = 2.203$~pc --- inside the
 bracket (a criterion of \code{tests/d\_dusty/check\_dusty.py} since
 2026-09-26) and close to the absorption-only bound, exactly as the strong
@@ -7182,11 +7208,9 @@ exercised throughout:
 \item \textbf{xy-periodic wrap.}  A tall thin periodic column ionizes fully
   ($\langle x_{\rm HII}\rangle = 0.9999$) where the isolated (non-periodic)
   control reaches only $0.7072$ --- the wrap re-injects the lateral flux; the
-  octree (\code{car\_walk\,=\,'amr'} / \code{grid\_type\,=\,'amr'}) and the
-  DDA agree to $8.5{\times}10^{-17}$ for \code{nx}$\ge$2, and after the
-  exact-face wrap fix (Section~\ref{sec:slab}) also at \code{nx\,=\,1}
-  ($1.3{\times}10^{-18}$).  The AMR leaf-list and car density-cube file inputs
-  both run correctly under \code{xy\_periodic}.
+    car grid and the octree give the same rates in every leaf ($32^3$ cells, a
+  sphere of gas, beam at $50^{\circ}$).  The leaf-list and density-cube file inputs
+both run correctly under \code{xy\_periodic}.
 \item \textbf{Beam attenuation.}  A frozen neutral slab illuminated by a
   collimated beam gives a photoionization-rate profile $\Gamma_{\rm HI}(z)$
   that is a \emph{perfect} single exponential ($R^2 = 1.00000$); at

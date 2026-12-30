@@ -127,8 +127,8 @@ volume 41 percent of the grid is ionized and 51 percent neutral.
 
 \subsection{Arrays sized by the number of cells}
 \Source The \code{car} grid has no tree arrays: cell centers, sizes, and
-neighbors follow from the raster index, and the traversal is a
-three-dimensional DDA (\src{octree_mod.f90}{53--62,\allowbreak 646--675}).
+neighbors follow from the leaf number, and the walk of a ray steps through the
+Morton order of the leaves (\path{octree_mod.f90}, \code{ray\_walk\_cross}).
 The arrays that scale with the number of cells are those of
 Table~\ref{tab:inventory}. The run is hydrogen and helium with a
 transported diffuse field, \code{diffuse\_launch = 'leaf\_emissivity'},

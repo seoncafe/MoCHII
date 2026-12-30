@@ -580,7 +580,7 @@ contains
        lxyz(il,2) = leaf_cy(il)
        lxyz(il,3) = leaf_cz(il)
     end do
-    call write_leaf_array(efile, lxyz, status, exact=.true.)
+    call write_leaf_array(efile, lxyz, status, exact=.true., leaf_axis=1)
     call io_put_keyword(efile,'EXTNAME','LeafXYZ', &
          'leaf center x,y,z (code units)',status)
     call write_medium_keywords(efile, status)

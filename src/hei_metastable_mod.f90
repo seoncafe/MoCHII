@@ -653,7 +653,7 @@ contains
     do il = 1, nleaf
        lxyz(il,1) = leaf_cx(il);  lxyz(il,2) = leaf_cy(il);  lxyz(il,3) = leaf_cz(il)
     end do
-    call write_leaf_array(file, lxyz, status, exact=.true.)
+    call write_leaf_array(file, lxyz, status, exact=.true., leaf_axis=1)
     call io_put_keyword(file,'EXTNAME','LeafXYZ','leaf center x,y,z (code units)',status)
     deallocate(lxyz)
 

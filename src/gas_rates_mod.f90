@@ -464,7 +464,7 @@ contains
             do is = 0, LEDGER_NSRC-1
                call ion_score_ledger_leaf(ia, is, led(:,is))
             end do
-            call write_leaf_array(file, led, status)
+            call write_leaf_array(file, led, status, leaf_axis=1)
             call io_put_keyword(file,'EXTNAME',trim(lname(ia)), &
                  'photons/s absorbed, by leaf and source',status)
          end do
@@ -483,7 +483,7 @@ contains
        leafxyz(il,2) = leaf_cy(il)
        leafxyz(il,3) = leaf_cz(il)
     end do
-    call write_leaf_array(file, leafxyz, status, exact=.true.)
+    call write_leaf_array(file, leafxyz, status, exact=.true., leaf_axis=1)
     call io_put_keyword(file,'EXTNAME','LeafXYZ','leaf center x,y,z (code units)',status)
     deallocate(leafxyz)
 
@@ -535,26 +535,26 @@ contains
          call write_leaf_array(file, event, status)
          call io_put_keyword(file,'EXTNAME','GasAbsorbedPower','measured path absorption [erg/s]',status)
          call diffuse_leaf_emission(ch)
-         call write_leaf_array(file, transpose(ch), status)
+         call write_leaf_array(file, transpose(ch), status, leaf_axis=1)
          call io_put_keyword(file,'EXTNAME','DiffuseStateLuminosity','frozen L_c [erg/s], leaf then channel',status)
          call diffuse_explicit_leaf_emission(ch)
-         call write_leaf_array(file, transpose(ch), status)
+         call write_leaf_array(file, transpose(ch), status, leaf_axis=1)
          call io_put_keyword(file,'EXTNAME','DiffuseExplicitLuminosity','explicit X_c [erg/s], leaf then channel',status)
          call ion_score_reemission_leaf(re,event)
-         call write_leaf_array(file, transpose(re), status)
+         call write_leaf_array(file, transpose(re), status, leaf_axis=1)
          call io_put_keyword(file,'EXTNAME','ReemittedLuminosity','measured Re_c [erg/s], leaf then channel',status)
          call write_leaf_array(file, event, status)
          call io_put_keyword(file,'EXTNAME','GasEventAbsorption','gas event absorption [erg/s]',status)
          call diffuse_absorber_leaf(psi,q,nr,na,f)
-         call write_leaf_array(file, transpose(nr), status)
+         call write_leaf_array(file, transpose(nr), status, leaf_axis=1)
          call io_put_keyword(file,'EXTNAME','RecombinationRate','N_rec [1/s]; H0 He0 He+',status)
-         call write_leaf_array(file, transpose(na), status)
+         call write_leaf_array(file, transpose(na), status, leaf_axis=1)
          call io_put_keyword(file,'EXTNAME','PhotoionizationRatePrev','raw previous N_abs [1/s]; H0 He0 He+',status)
-         call write_leaf_array(file, transpose(psi), status)
+         call write_leaf_array(file, transpose(psi), status, leaf_axis=1)
          call io_put_keyword(file,'EXTNAME','ReemissionPsi','N_abs/N_rec; -1 inactive; H0 He0 He+',status)
-         call write_leaf_array(file, transpose(q), status)
+         call write_leaf_array(file, transpose(q), status, leaf_axis=1)
          call io_put_keyword(file,'EXTNAME','ReemissionEnergy','eps_re/max(psi,1) [erg]; H0 He0 He+',status)
-         call write_leaf_array(file, transpose(f), status)
+         call write_leaf_array(file, transpose(f), status, leaf_axis=1)
          call io_put_keyword(file,'EXTNAME','ReemissionFraction','eps_re/eps; H0 He0 He+',status)
          if (par%absorption_ledger) then
             call ion_score_ledger_channels(le,la,ls,ll)

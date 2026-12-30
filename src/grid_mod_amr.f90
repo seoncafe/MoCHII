@@ -30,18 +30,16 @@ contains
   real(wp), allocatable :: xleaf(:), yleaf(:), zleaf(:)
   real(wp), allocatable :: radius(:), Te(:)
   integer,  allocatable :: lev(:)
-  real(wp), allocatable :: nH(:)
+  real(wp), allocatable :: nH(:), cube(:,:,:)
+  integer,  allocatable :: row_of_leaf(:)   ! row of the leaf list each leaf comes from
   real(wp), allocatable :: Zarr(:), xHIarr(:), ndustarr(:)
-  logical  :: have_Z, have_xHI, have_ndust, raster
-  integer  :: nleaf, il, ierr, ix, iy, iz
+  logical  :: have_Z, have_xHI, have_ndust
+  integer  :: nleaf, il, ierr, ix, iy, iz, nside
   real(wp) :: boxlen, ox, oy, oz, cxb, cyb, czb, half
   real(wp) :: rho, taupole, tauhomo_real, vol, volsum, kapsum, opac_norm
-  real(wp) :: dcx, dcy, dcz, xc, yc, zc
+  real(wp) :: dcx, dcy, dcz
 
   !--- par%amr_type is 'generic' here: setup_mod::read_input refuses the rest.
-  !--- raster: the single-level Cartesian grid of the namelist or of a density
-  !--- cube, whose leaf centers follow from the leaf index (no coordinate list).
-  raster = .false.
   if (par%grid_type == 'clump') then
      call clump_population(xleaf,yleaf,zleaf,radius,nH,xHIarr,Te,ndustarr)
      nleaf = size(nH)
@@ -67,13 +65,11 @@ contains
      !--- density cube (FITS/HDF5, NAXIS1/2/3 = nx/ny/nz, values = nH [cm^-3]);
      !--- otherwise nx/ny/nz are from the namelist and nH is uniform (set by
      !--- the density model below).  The box is par%xmax/ymax/zmax; the car
-     !--- traversal uses one cell size, so the cells must be cubic.  The
-     !--- leaves are in raster order, il = 1 + ix + nx*(iy + ny*iz) (x
-     !--- fastest), so a leaf center follows from il and no coordinate list
-     !--- is kept.  World rank 0 reads the cube dimensions and broadcasts
-     !--- them; h_rank 0 of each node reads the cube straight into the
-     !--- node-shared gas_nH, whose leaf order is the array order of the cube.
-     raster = .true.
+     !--- walk uses one cell size, so the cells must be cubic.  No coordinate
+     !--- list is kept: a leaf center follows from the leaf number (octree_mod
+     !--- ::car_leaf).  World rank 0 reads the cube dimensions and broadcasts
+     !--- them; h_rank 0 of each node reads the cube, whose raster order it
+     !--- changes to the order of the leaves.
      if (len_trim(par%density_file) > 0) then
         block
           integer :: dims(5)    ! status, nx, ny, nz, reduce_factor
@@ -104,16 +100,22 @@ contains
      nleaf  = par%nx*par%ny*par%nz
      boxlen = 2.0_wp*par%xmax
      half   = par%xmax
+     call amr_build_car(par%nx, par%ny, par%nz, -par%xmax, par%xmax, &
+                        -par%ymax, par%ymax, -par%zmax, par%zmax)
      call gas_density_allocate(nleaf)
      if (mpar%h_rank == 0) then
         if (len_trim(par%density_file) > 0) then
-           block
-             real(wp), pointer :: cube(:,:,:)
-             cube(1:par%nx, 1:par%ny, 1:par%nz) => gas_nH
-             call read_3D(trim(par%density_file), cube, &
-                          reduce_factor=par%reduce_factor, centering=par%centering)
-             nullify(cube)
-           end block
+           allocate(cube(par%nx,par%ny,par%nz))
+           call read_3D(trim(par%density_file), cube, &
+                        reduce_factor=par%reduce_factor, centering=par%centering)
+           do iz = 0, par%nz - 1
+              do iy = 0, par%ny - 1
+                 do ix = 0, par%nx - 1
+                    gas_nH(car_leaf(ix, iy, iz)) = cube(ix+1,iy+1,iz+1)
+                 end do
+              end do
+           end do
+           deallocate(cube)
         else
            gas_nH(:) = 1.0_wp
         end if
@@ -154,78 +156,55 @@ contains
      if (par%rmin > 0.0_wp)      write(*,'(a,f12.5)')  ' GRID: rmin       = ', par%rmin
   end if
 
-  !--- build the octree + neighbor table (shared memory), or — for
-  !--- grid_type='car' — the raster-ordered Cartesian grid with DDA
-  !--- traversal (no tree, no neighbor table).
+  !--- build the octree of a leaf file, or the uniform grid of a leaf file of
+  !--- one level (that of the namelist or a density cube is built above).  The
+  !--- leaves are in Morton order (octree_mod): put the columns of the file in
+  !--- that order.
   if (par%grid_type == 'clump') then
      call amr_build_clump(nleaf,xleaf,yleaf,zleaf,radius)
      call clump_search_build()
   else if (trim(par%grid_type) == 'car') then
-     if (len_trim(par%amr_file) > 0) then
-        !--- file 'car' grid: a single-level octree-style leaf list, permuted
-        !--- from file row to raster slot so that leaf index = raster index.
-        block
-          integer,  allocatable :: perm(:)
-          real(wp), allocatable :: tmp(:)
-          real(wp) :: dc
-          integer :: nxu, ix, iy, iz, idx
-          if (any(lev /= lev(1))) then
-             call abort_run( &
-                'grid_type=''car'' from a file needs a single-level leaf list.')
-          end if
-          nxu = 2**lev(1)
-          if (nleaf /= nxu**3) then
-             block
-               character(len=1024) :: reason
-               write(reason,'(a,i0,a,i0)') &
-                   'car grid from a file expects nleaf = (2^level)^3 = ', &
-                   nxu**3, ', got ', nleaf
-               call abort_run(trim(reason))
-             end block
-          end if
-          dc = boxlen/real(nxu, wp)
-          allocate(perm(nleaf), tmp(nleaf))
-          perm = 0
-          do il = 1, nleaf
-             ix = min(max(int((xleaf(il) + half)/dc), 0), nxu-1)
-             iy = min(max(int((yleaf(il) + half)/dc), 0), nxu-1)
-             iz = min(max(int((zleaf(il) + half)/dc), 0), nxu-1)
-             idx = 1 + ix + nxu*(iy + nxu*iz)
-             if (perm(idx) /= 0) then
-                call abort_run( &
-                   'car grid: two leaves map to one raster cell.')
-             end if
-             perm(idx) = il
-          end do
-          tmp = xleaf;  xleaf = tmp(perm)
-          tmp = yleaf;  yleaf = tmp(perm)
-          tmp = zleaf;  zleaf = tmp(perm)
-          tmp = nH;     nH    = tmp(perm)
-          if (have_Z)     then;  tmp = Zarr;     Zarr     = tmp(perm);  end if
-          if (have_xHI)   then;  tmp = xHIarr;   xHIarr   = tmp(perm);  end if
-          if (have_ndust) then;  tmp = ndustarr; ndustarr = tmp(perm);  end if
-          deallocate(perm, tmp)
-          call amr_build_car(nxu, nxu, nxu, -half, half, -half, half, &
-                             -half, half)
-        end block
-     else
-        !--- namelist 'car' grid: already in raster order.
-        call amr_build_car(par%nx, par%ny, par%nz, &
-                           -par%xmax, par%xmax, -par%ymax, par%ymax, &
-                           -par%zmax, par%zmax)
+     if (allocated(nH)) then
+        if (any(lev /= lev(1))) then
+           call abort_run('grid_type=''car'' from a file needs a single-level leaf list.')
+        end if
+        !--- 8**10 leaves are the most that a 32-bit leaf number can hold
+        nside = 0
+        if (lev(1) >= 0 .and. lev(1) <= 10) nside = 2**lev(1)
+        if (nleaf /= nside**3) then
+           block
+             character(len=1024) :: reason
+             write(reason,'(a,i0,a,i0,a)') 'A car grid from a leaf file needs 8**level leaves; '// &
+                'the file has ', nleaf, ' leaves of level ', lev(1), '.'
+             call abort_run(trim(reason))
+           end block
+        end if
+        call amr_build_car(nside, nside, nside, -half, half, -half, half, -half, half)
+        allocate(row_of_leaf(nleaf), source=0)
+        do il = 1, nleaf
+           associate (leaf => row_of_leaf(car_index(xleaf(il), yleaf(il), zleaf(il))))
+             if (leaf /= 0) call abort_run('car grid: two leaves of the file are one cell.')
+             leaf = il
+           end associate
+        end do
      end if
   else
      call amr_build_tree(xleaf, yleaf, zleaf, lev, nleaf, &
-                         -half, half, -half, half, -half, half)
-     call amr_build_neighbors
+                         -half, half, -half, half, -half, half, row_of_leaf)
+  end if
+  if (allocated(row_of_leaf)) then
+     call put_in_leaf_order(nH, row_of_leaf)
+     call put_in_leaf_order(Zarr, row_of_leaf)
+     call put_in_leaf_order(xHIarr, row_of_leaf)
+     call put_in_leaf_order(ndustarr, row_of_leaf)
+     deallocate(row_of_leaf)
   end if
   if (.not.amr_grid%clump) call amr_alloc_phys()
 
-  !--- MoCHII: the node-shared density of the leaves.  The raster grid
+  !--- MoCHII: the node-shared density of the leaves.  The grid of the namelist
   !--- filled gas_nH above; the leaf file and the clump table hand their
-  !--- density over here (after the raster permutation of a file 'car'
-  !--- grid) and drop the private copy.
-  if (.not. raster) then
+  !--- density over here and drop the private copy.
+  if (allocated(nH)) then
      call gas_density_allocate(nleaf)
      if (mpar%h_rank == 0) then
         do il = 1, nleaf
@@ -243,17 +222,7 @@ contains
         gas_nH(:) = par%nH_const
      if (par%rmax > 0.0_wp .or. par%rmin > 0.0_wp) then
         do il = 1, nleaf
-           if (raster) then
-              ix = mod(il-1, par%nx)
-              iy = mod((il-1)/par%nx, par%ny)
-              iz = (il-1)/(par%nx*par%ny)
-              xc = -par%xmax + (real(ix,wp)+0.5_wp)*dcx
-              yc = -par%ymax + (real(iy,wp)+0.5_wp)*dcy
-              zc = -par%zmax + (real(iz,wp)+0.5_wp)*dcz
-           else
-              xc = xleaf(il);  yc = yleaf(il);  zc = zleaf(il)
-           end if
-           rho = sqrt(xc**2 + yc**2 + zc**2)
+           rho = sqrt(leaf_cx(il)**2 + leaf_cy(il)**2 + leaf_cz(il)**2)
            if (par%rmax > 0.0_wp .and. rho > par%rmax) gas_nH(il) = 0.0_wp
            if (par%rmin > 0.0_wp .and. rho < par%rmin) gas_nH(il) = 0.0_wp
         end do
@@ -403,25 +372,39 @@ contains
   !=========================================================================
   real(wp) function amr_pole_tau() result(tau)
   implicit none
-  integer  :: il, il_new, icell, iface
-  real(wp) :: x, y, z, kx, ky, kz, t_exit, off
+  type(ray_walk_type) :: ray
+  integer  :: il
+  real(wp) :: seg, off
   tau = 0.0_wp
   if (.not. dust_opacity_used()) return   ! no dust: zero optical depth
   off = amr_grid%L_box / real(2**(amr_grid%levelmax+3), wp)   ! << smallest leaf
-  x = off;  y = off;  z = 0.0_wp
-  kx = 0.0_wp;  ky = 0.0_wp;  kz = 1.0_wp
-  il = amr_find_leaf(x, y, z)
-  do while (il > 0)
-     icell = leaf_cell(il)
-     call amr_cell_exit(icell, x, y, z, kx, ky, kz, t_exit, iface)
-     tau = tau + amr_grid%rhokap(il) * t_exit
-     x = x + t_exit*kx;  y = y + t_exit*ky;  z = z + t_exit*kz
-     if (z >= amr_grid%zmax) exit
-     il_new = amr_next_leaf(icell, iface, x, y, z)
-     if (il_new <= 0) exit
-     il = il_new
+  il  = amr_find_leaf(off, off, 0.0_wp)
+  if (il <= 0) return
+  call ray_walk_start(ray, il, off, off, 0.0_wp, 0.0_wp, 0.0_wp, 1.0_wp)
+  do while (ray%il > 0)
+     call ray_walk_segment(ray, seg)
+     tau = tau + amr_grid%rhokap(ray%il)*seg
+     call ray_walk_cross(ray)
   end do
   end function amr_pole_tau
+
+  !=========================================================================
+  ! Put an array over the rows of the leaf file in the order of the leaves.
+  !=========================================================================
+  subroutine put_in_leaf_order(values, row_of_leaf)
+  implicit none
+  real(wp), allocatable, intent(inout) :: values(:)
+  integer,               intent(in)    :: row_of_leaf(:)
+  real(wp), allocatable :: ordered(:)
+  integer :: il
+
+  if (.not. allocated(values)) return
+  allocate(ordered(size(values)))
+  do il = 1, size(values)
+     ordered(il) = values(row_of_leaf(il))
+  end do
+  call move_alloc(ordered, values)
+  end subroutine put_in_leaf_order
 
   !=========================================================================
   subroutine grid_destroy_amr()

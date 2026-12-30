@@ -1,0 +1,373 @@
+%% Review of adaptive ray splitting (Kim et al. 2017) as a way to speed up the
+%% stellar transport of MoCHII. Test scripts: ../results/ray_splitting/.
+\documentclass[english,a4paper]{my_memo}
+\synctex=1
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{placeins}
+\hypersetup{hidelinks}
+\setlength{\belowcaptionskip}{4pt}
+% my_memo.cls puts a period into \thesection, which would appear in every \ref.
+\makeatletter
+\renewcommand{\thesection}{\@arabic\c@section}
+\renewcommand{\thesubsection}{\thesection.\@arabic\c@subsection}
+\makeatother
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\MoCHII}{\textsc{MoCHII}}
+\newcommand{\src}[2]{\texttt{\detokenize{#1}}:\allowbreak#2}
+\newcommand{\cube}[1]{#1^{3}}
+\newcolumntype{P}[1]{>{\raggedright\arraybackslash}p{#1}}
+\begin{document}
+\title{Adaptive Ray Splitting for the Stellar Transport of MoCHII:\\Two Reviews}
+\author{Kwang-Il Seon}
+\date{\docmoddate}
+\rhead{\bfseries Ray splitting in MoCHII}
+\maketitle
+\begin{abstract}
+Kim et al.\ (2017) trace HEALPix rays from a point source that start few in
+number and split into four as they move outward. This memo records two
+independent reviews, one by Claude (review~A) and one by Codex (review~B), of
+whether the same idea would make \MoCHII\ faster. Both advise against adopting
+it for general use. Splitting shortens only the direct stellar flights, by a
+factor of 1.5--3 in the number of cell crossings, and these flights take about
+half of an iteration in the Lexington runs and 4--24 percent at $\cube{1024}$.
+If the child rays keep the photon energy of the parent, the error of the
+photoionization rate near the edge of the nebula grows by a factor of 10 or more; the error stays the same
+at the edge only if each child draws a new energy, which requires the column of
+every absorber to be carried along the ray. A fixed-state test on the HII40
+benchmark shows that the stellar field is already far more accurate than the
+diffuse field at equal packet numbers. Fewer stellar packets than diffuse
+packets would therefore save as much time as an ideal splitting scheme, with a
+much smaller change of the code; the cost is a larger noise at the ionization
+front. No source code was changed for this review.
+\end{abstract}
+\tableofcontents
+
+\section{The method of Kim et al.}\label{sec:paper}
+
+The direct field of point sources is integrated along rays whose directions are
+the $N_{\rm ray}(\ell) = 12\times4^{\ell}$ pixel centers of HEALPix (G\'orski et al.\ 2005) level
+$\ell$. A ray carries the luminosity $L/N_{\rm ray}$ and loses
+$\Delta L = L_{\rm in}(1-e^{-\Delta\tau})$ in each cell. It splits into four
+children of level $\ell+1$, which share its remaining luminosity equally, when
+the solid angle of a cell face falls below $m_{\rm ray}$ times that of the ray,
+that is, at
+\begin{equation}
+  r_{\max}(\ell) = \left(\frac{3}{\pi m_{\rm ray}}\right)^{1/2}
+                   2^{\ell}\,\Delta x .
+\end{equation}
+The children start on the sphere of this radius, each on its own direction from
+the source, with the optical depth of the parent. The starting level is
+$\ell_0 = 4$ (3072 rays) and $m_{\rm ray} = 4$. A ray ends at the boundary or at
+$\tau > 7$, and all directions are rotated at random in every time step.
+
+In vacuum the median error of the radiation energy density is 1--4 percent for
+$m_{\rm ray}=4$ and follows $2.0\,(m_{\rm ray}/4)^{-1.32}$ percent for
+$m_{\rm ray}=2$--256. The strong scaling efficiency is 21 percent from 1 to 1024
+cores on $\cube{256}$ cells and 67 percent from 32 to 1024 cores on
+$\cube{512}$.
+
+Two points matter for \MoCHII. First, the method treats the direct field only,
+with one or a few photon energies; diffuse and scattered light are left out.
+Second, the good parallel performance comes from the nonblocking communication
+between subdomains that follows Rosen et al.\ (2017), not from the splitting.
+The factor of more than 10 over Rosen et al.\ quoted in the paper compares two
+codes that both split their rays.
+
+\section{The stellar transport of MoCHII v1.20}\label{sec:mochii}
+
+A stellar packet takes its energy and direction from one point of a
+three-dimensional scrambled Sobol sequence
+(\src{ionizing_field_mod.f90}{436--467}) and is followed to the boundary of the
+grid or to $\tau = 745.2$, where $e^{-\tau}$ leaves the range of double
+precision (\src{raytrace_amr.f90}{46, 531--724}). Every cell on the way receives
+the analytic path integral
+\begin{equation}
+  P = L_{\rm packet}\, w\, e^{-\tau_{\rm in}}\,
+      \frac{1-e^{-\chi s}}{\chi},
+\end{equation}
+from which the photoionization and heating rates of all absorbers are summed at
+the exact energy of the packet (\src{ion_score_mod.f90}{447--538}). The direct
+field is thus already free of the noise of sampled absorption positions. A
+packet is one sample of direction and one sample of energy at the same time.
+
+The diffuse recombination packets start in the cells of the nebula, with a
+separate Sobol sequence. Their number equals that of the stellar packets of the
+ionizing band, \code{no\_photons} (\src{ionizing_field_mod.f90}{166--190}). The
+FUV segment has its own number, \code{no\_photons\_fuv}, one quarter of it by
+default.
+
+\section{Cell crossings saved}\label{sec:crossings}
+
+If the number of rays in a cell is to be constant with radius, the number of
+rays must grow as $r^2$, and the crossings are
+$\int_0^R (r/R)^2 dr / R = 1/3$ of those of rays that all start at the source.
+Three is the limit of the gain. Splitting by four adds rays in steps, and the
+gain depends on where the last step lies. For a last split at $R/2$ the density
+of rays never falls below that at $R$, and the gain is 1.75 for a sphere. A last
+split closer to the edge saves more but leaves fewer rays in the cells inside it
+than at the edge.
+
+Review~B counted the crossings of a source at the center of a cube without
+absorption, for the levels and radii of the paper (Table~\ref{tab:count}); the
+last split then lies near the face of the cube and the gain is close to 3.
+Review~A obtained 1.48 for a last split at 14 cells and 2.12 at 22 cells, in a
+sphere with its ionization front at 28 cells and neutral gas outside
+(Section~\ref{sec:accuracy}). The two results agree with the estimate above and
+differ in the place of the last split.
+
+\begin{table}[ht]
+\centering
+\caption{Cell crossings of rays from the center of a cube (review~B).}
+\label{tab:count}
+\begin{tabular}{lrrrr}
+\toprule
+grid & rays at the edge & all from the source & split & ratio\\
+\midrule
+$\cube{64}$   & 196,608    & $1.145\times10^{7}$  & $3.915\times10^{6}$  & 2.93\\
+$\cube{512}$  & 12,582,912 & $5.951\times10^{9}$  & $1.927\times10^{9}$  & 3.09\\
+$\cube{1024}$ & 50,331,648 & $4.766\times10^{10}$ & $1.537\times10^{10}$ & 3.10\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The numbers of the paper cannot be set against the packet numbers of a \MoCHII\
+run. With $2^{25}$ packets a level~6 run makes 500 times more crossings than the
+split rays, but those packets also sample the spectrum. At $\cube{1024}$ a run
+with $2^{23}$ packets already makes only half as many crossings as the split
+rays with $m_{\rm ray}=4$.
+
+\section{Accuracy at equal work}\label{sec:accuracy}
+
+\subsection{The energy of the child rays}
+
+Review~A computed the photoionization rate of hydrogen in a sphere on
+$\cube{64}$ cells, with a neutral fraction like that of a Str\"omgren sphere, a
+front at 28 cells, $\sigma\propto E^{-3}$, and a $4\times10^4$~K blackbody
+between 13.6 and 100~eV. The rays used the same kind of scrambled Sobol sequence
+as \MoCHII. The first $4^{\ell}$ points of the sequence place exactly one point
+in each of the $2^{\ell}\times2^{\ell}$ squares of the two direction
+coordinates, so that a child finds its parent by its square, and every level is
+a complete Sobol set. Two rules for the energy were compared: a child keeps the
+energy of its parent, or it draws a new energy and forms its optical depth from
+the column of the parent. Table~\ref{tab:split} lists the errors against a
+reference of $2\times4^{14}$ rays.
+
+\begin{table}[ht]
+\centering
+\caption{Root-mean-square relative error of the photoionization rate in percent,
+$4^{10} = 1.05\times10^{6}$ rays at the edge, four seeds (review~A). The radii
+are in cells; the front is at 28.}
+\label{tab:split}
+\begin{tabular}{lrrrrrr}
+\toprule
+rays & crossings & 5--7 & 10--14 & 18--21 & 24--27 & 27--29\\
+\midrule
+pseudorandom, no split            & 1.00 & 2.27 & 4.53 & 7.21 & 9.15 & 22.5\\
+Sobol, no split                   & 1.00 & 0.020 & 0.12 & 0.36 & 0.62 & 16.3\\
+split at 3.5, 7, 14; new energies & 0.68 & 0.52 & 0.57 & 0.35 & 0.61 & 16.4\\
+split at 5.5, 11, 22; new energies & 0.47 & 0.88 & 0.95 & 1.70 & 0.61 & 16.4\\
+split at 3.5, 7, 14; energy kept  & 0.68 & 1.94 & 8.77 & 18.9 & 21.2 & 37.6\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+With new energies the split rays reach the same error at the edge with 0.68 or
+0.47 of the crossings, and lose accuracy only inside, where it is highest
+without splitting. With the energy of the parent the error at 24--27 cells is
+34 times larger, more than that of pseudorandom rays. Many children do not add
+samples of the spectrum.
+
+Review~B found the same in a different test: HEALPix rays with $(m_{\rm ray},
+\ell_0) = (4,4)$ and inherited energies against $65{,}536$ Sobol packets, in a
+transparent medium, at equal numbers of crossings (3.9 and
+3.8$\times10^{6}$). For an energy-independent quantity the split rays were more
+accurate outside (2.8 against 19.2 percent at 32--40 cells). For the hydrogen
+photoionization rate the Sobol packets were more accurate at every radius (25.5
+against 57.9 percent over all cells). With inherited energies, 91--95 percent of
+the cells at radii of 8--30 cells received no photon above 35.1~eV, which rules this
+scheme out for the metal ions.
+
+New energies for the children have their own price. The optical depth at a new
+energy follows from the columns of all absorbers on the way: H$^0$, He$^0$,
+He$^+$, dust, and each metal stage that contributes to the opacity. Review~A
+tested a single absorber only.
+
+\subsection{Several energies on one ray}
+
+A ray could also carry several energies, so that the walk and the reading of the
+cell are shared. In the test of review~A the total error is then set mainly by
+the number of directions: 16 energies on each of $4^{9}$ rays give 1.84 percent
+at 24--27 cells, against 2.86 percent with one energy and 0.62 percent for
+$4^{10}$ rays with one energy. Sixteen times more evaluations buy less than a
+factor of four in rays. Review~B tested split rays with six Gauss points in
+energy on a grid of $\cube{32}$ cells: averaged over four rotations they reach
+2.9 percent with $2.1\times10^{6}$ ray--cell crossings and
+$1.24\times10^{7}$ evaluations, where $2^{17}$ Sobol packets reach 3.1 percent
+with $3.8\times10^{6}$ of each. This pays off only if less than about 16 percent
+of the cost of a crossing scales with the number of energies. That share has not
+been measured. Six energies are not known to suffice with metals and dust.
+
+\section{Time saved in a whole iteration}\label{sec:time}
+
+Only the direct stellar flights become shorter. The diffuse flights start in
+every cell, scattered flights start where the photon was scattered, and the cell
+solves and the reductions do not depend on the rays. If the stellar flights take
+a fraction $f$ of an iteration and become $s$ times faster, the iteration
+becomes $1/(1-f+f/s)$ times faster. Table~\ref{tab:time} uses the fractions that
+review~B derived from existing logs. Review~A read the same logs separately and
+found 0.52, 0.47, and 0.97 for the first three rows. All flights of the FUV
+segment are counted as stellar, and the cost of splitting is neglected, so the
+entries are upper limits.
+
+\begin{table}[ht]
+\centering
+\caption{Speedup of an iteration for a stellar transport that is $s$ times
+faster. The rows at $\cube{512}$ and $\cube{1024}$ are first iterations of
+v1.30; the metal run dates from December 24, 2026.}
+\label{tab:time}
+\begin{tabular}{lrrrrr}
+\toprule
+run & time [s] & $f$ & $s=1.48$ & $s=2.12$ & $s=3$\\
+\midrule
+HII40, level 6                    & 69.3   & 0.528 & 1.21 & 1.39 & 1.54\\
+HII20, level 6                    & 68.5   & 0.475 & 1.18 & 1.34 & 1.46\\
+Str\"omgren sphere, level 6, on the spot & 6.2 & 0.969 & 1.46 & 2.05 & 2.82\\
+$\cube{512}$, H and He            & 97.9   & 0.45  & 1.17 & 1.31 & 1.43\\
+$\cube{1024}$, H and He           & 350.6  & 0.24  & 1.08 & 1.15 & 1.19\\
+$\cube{1024}$, five metals        & 17,326 & 0.041 & 1.01 & 1.02 & 1.03\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+In the metal run at $\cube{1024}$ the thermal solve took 15,404~s, or 89 percent
+of the iteration. Removing the stellar transport altogether would speed that
+iteration up by a factor of 1.04.
+
+\section{Which field sets the noise}\label{sec:noise}
+
+Review~A measured the noise of the two fields in \MoCHII\ v1.20 itself. The
+converged HII40 state was held fixed (\code{gas\_niter = 0}) and the rates were
+computed once with the recombination continuum on the spot, which leaves the
+star alone, and once with it transported. Table~\ref{tab:noise} gives the
+rms difference between two seeds divided by $\sqrt2$.
+
+\begin{table}[ht]
+\centering
+\caption{Noise of the photoionization rates of the HII40 state in percent
+(review~A). The hydrogen front lies near 4.75~pc and the helium front near
+4.25~pc.}
+\label{tab:noise}
+\begin{tabular}{llrrrrr}
+\toprule
+ & & \multicolumn{3}{c}{$\Gamma({\rm H}^0)$} & \multicolumn{2}{c}{$\Gamma({\rm He}^0)$}\\
+\cmidrule(lr){3-5}\cmidrule(lr){6-7}
+field & packets & 3--4 pc & 4--4.5 pc & 4.5--4.8 pc & 2--3 pc & 3--4 pc\\
+\midrule
+star           & $2^{21}$ & 0.263 & 0.601 & 4.218 & 1.400 & 2.262\\
+               & $2^{23}$ & 0.054 & 0.141 & 1.285 & 0.316 & 0.542\\
+               & $2^{25}$ & 0.011 & 0.031 & 0.424 & 0.062 & 0.115\\
+\addlinespace
+star + diffuse & $2^{21}$ & 2.501 & 3.802 & 10.49 & 3.170 & 6.301\\
+               & $2^{23}$ & 1.127 & 1.652 & 3.283 & 1.436 & 2.790\\
+               & $2^{25}$ & 0.524 & 0.717 & 1.183 & 0.704 & 1.319\\
+\midrule
+star $2^{23}$, diffuse $2^{25}$ & (derived) & 0.527 & 0.730 & 1.69 & 0.769 & 1.42\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Inside the nebula the diffuse field carries nearly all of the noise. The stellar
+field with $2^{21}$ packets is more accurate at 4--4.5~pc than the sum of both
+fields with $2^{25}$. The Sobol error of the star falls by a factor of 3--5 for
+four times more packets, that of the diffuse field, which samples position,
+direction, channel, and energy, by a factor of about 2. Making the stellar field
+more accurate, by splitting or otherwise, does not improve the result there. At
+the fronts the stellar field contributes a larger share. Beyond the hydrogen
+front (4.8--5.2~pc) both have a scatter of about 100 percent, because the rate
+there is carried by very few packets.
+
+The last row combines the variances for four times fewer stellar packets. The
+noise rises by 1--2 percent of its value for hydrogen inside 4.5~pc, by 8--9
+percent for helium inside 4~pc, and by 43 percent in the cells next to the
+hydrogen front. The stellar ionizing band takes 34.0~s of the 69.3~s of an
+iteration, so the iteration would take about 44~s, a factor of 1.6. This is what
+an ideal splitting scheme with $s=3$ would give.
+
+\section{Other conditions}\label{sec:conditions}
+
+\begin{description}[leftmargin=1.5em,itemsep=2pt]
+\item[Ionization front, clumps, and shadows.] A child inherits the column of a
+parent that took a slightly different path. The error is small when a cell holds
+many rays and large behind small opaque structures that the parent hit or
+missed.
+\item[Octree grids.] The splitting rule must know the smallest cells ahead of
+the ray; a ray that misses a small cell gets no chance to split for it.
+\item[Several sources.] The gain holds for each source separately, and every
+source needs its own set of starting rays. \MoCHII\ distributes a fixed number
+of packets over the sources by luminosity.
+\item[Extended and external sources.] The $r^2$ argument does not apply.
+\item[Iteration.] \MoCHII\ repeats the same launch sample in every iteration.
+Random rotation of the rays between iterations, as in the paper, would add noise
+to the convergence test.
+\item[Memory.] Rays that are followed depth first need no more than about 21
+waiting rays for each thread at $\cube{1024}$, so the splitting itself costs
+little. It does not reduce the grid arrays, which set the limit there. A scheme
+that processes one level after another must store the columns of a whole level.
+\end{description}
+
+\section{Conclusions}\label{sec:conclusions}
+
+The two reviews agree on the following points.
+\begin{enumerate}[itemsep=2pt]
+\item Ray splitting is not recommended for the general transport of \MoCHII. It
+is of interest only when a few point sources dominate, without scattering or a
+transported diffuse field, and when the direct flights take most of the time.
+\item Child rays must not inherit the photon energy.
+\item At $\cube{1024}$ with metals the time goes into the thermal solve, not
+into the stellar flights.
+\end{enumerate}
+
+They differ in emphasis. Review~B expects no gain at equal accuracy for a
+continuous spectrum, on the basis of inherited energies and of several energies
+on a ray. Review~A finds that a gain of 1.5--2 in the direct flights is possible
+with new energies drawn from the stored columns, but that it is not worth the
+effort because the diffuse field sets the noise.
+
+Simpler ways to save time, none of which is implemented:
+\begin{enumerate}[itemsep=2pt]
+\item \emph{Separate numbers of stellar and diffuse packets.} About a factor of
+1.6 in time for HII40 with four times fewer stellar packets, with the noise of
+Table~\ref{tab:noise}; or, at the same time, more diffuse packets and a lower
+noise. This needs a new input parameter. The effect on front positions and line
+luminosities has to be checked in converged runs.
+\item \emph{A faster thermal solve,} for large grids with metals. A reduction of
+its time by 20 percent would speed up the $\cube{1024}$ iteration of
+Table~\ref{tab:time} by a factor of 1.22.
+\item \emph{An earlier end of the walk in opaque gas.} In the sphere of
+Section~\ref{sec:accuracy}, ending the rays at $\tau = 40$ instead of 745
+removes 15 percent of the crossings; $\tau = 7$ removes only another 1 percent.
+The gain depends on how much neutral gas surrounds the nebula and has not been
+measured in \MoCHII. The limit $\tau=7$ of the paper would change the rates
+beyond the front.
+\end{enumerate}
+
+\subsection*{What was measured}
+The errors of Section~\ref{sec:accuracy} come from small test programs that
+share no transport code with \MoCHII; the noise of Section~\ref{sec:noise} comes from \MoCHII\
+v1.20; the times of Section~\ref{sec:time} come from existing logs. The
+speedups are derived. Ray splitting was not implemented in \MoCHII, and its
+effect on converged models was not tested. The scripts and their output are in
+\code{results/ray\_splitting/}.
+
+\section*{References}
+\begin{description}[leftmargin=1.5em,itemsep=1pt,font=\normalfont]
+\item G\'orski, K. M., Hivon, E., Banday, A. J., et al. 2005, ApJ, 622, 759
+\item Kim, J.-G., Kim, W.-T., Ostriker, E. C., \& Skinner, M. A. 2017, ApJ, 851, 93
+\item Rosen, A. L., Krumholz, M. R., Oishi, J. S., Lee, A. T., \& Klein, R. I. 2017, J.\ Comput.\ Phys., 330, 924
+\end{description}
+\end{document}
