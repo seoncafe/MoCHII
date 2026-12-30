@@ -38,7 +38,6 @@ module nlevel_cooling_mod
   use define
   use nlevel_mod, only : nlevel_atom_type, nlevel_load, &
                          nlevel_cooling_prepT, nlevel_cooling_solve, metal_excitation_data_file
-  use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
   implicit none
   private
 
@@ -334,7 +333,7 @@ contains
     real(kind=wp) :: lne, w1, wt, wn, L0, L1
     integer :: it, je
     call cooling_temperature_cell(idx, T, it, w1, wt)
-    if (.not. ieee_is_finite(ne)) &
+    if (.not. finite_number(ne)) &
        error stop 'NLCOOL: electron density must be positive and finite'
     if (ne <= 0.0_wp) &
        error stop 'NLCOOL: electron density must be positive and finite'
@@ -488,7 +487,7 @@ contains
     real(kind=wp), intent(out) :: w1, wt
     real(kind=wp) :: lt
     integer :: ntemp
-    if (.not. ieee_is_finite(T)) &
+    if (.not. finite_number(T)) &
        error stop 'NLCOOL: temperature must be positive and finite'
     if (T <= 0.0_wp) &
        error stop 'NLCOOL: temperature must be positive and finite'

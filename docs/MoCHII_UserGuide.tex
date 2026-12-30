@@ -1573,9 +1573,9 @@ Huang labels are adopted; see \code{make\_element\_data.py}).
   \code{sed\_data\_dir} (blank: \code{<executable dir>/SEDust/data}).
   Building the grain model is a startup cost every rank pays (measured
   2026-08-07 at \code{sed\_NT} $=200$: 153~s astrodust, 2.4~s DL07, 0.18~s
-  Zubko) whenever the run carries dust; the exact stochastic solve then costs
-  $\sim$0.05--0.1~s for each gas leaf (distributed over ranks; not
-  re-measured since).
+  Zubko) whenever the run carries dust; the stochastic solve then costs
+  $\sim$0.06~s of one core for a leaf (astrodust, \code{sed\_NT} $=200$;
+  distributed over ranks).
 \end{itemize}
 
 \end{document}

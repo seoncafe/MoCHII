@@ -75,8 +75,8 @@ module ion_balance_mod
 contains
 
   !=========================================================================
-  ! Single-cell H/He equilibrium at temperature T: damped fixed point on
-  ! n_e.  x* are in/out (start = current state).
+  ! Single-cell H/He equilibrium at temperature T: fixed point on n_e.
+  ! x* are in/out (start = current state).
   ! Shared by gas_equilibrium_update (fixed Te) and thermal_mod (Te solve).
   !=========================================================================
   ! With par%metal_ne and the optional leaf index il, electrons from the
@@ -101,7 +101,7 @@ contains
   ! to hydrogen's balance, and n_HI k21 / n_HII k12 (k32 / k23 for the next
   ! stage) to helium's recombination / ionization, so the charge each
   ! reaction moves is counted on both sides.  The He fractions in R_he are
-  ! those of the previous iterate (the lag nem carries); because an exchange
+  ! those of the previous iterate; because an exchange
   ! moves charge without changing n_e, the loop then also requires x_HI and
   ! x_HeII to have stopped moving before it exits.
   !
@@ -155,16 +155,19 @@ contains
     !--- solve starts from max(0, 1 - x_HeI - x_HeII).
     real(kind=wp), intent(inout), optional :: xHeIII
     !--- .true. when the fixed point met its n_e and stage tests before the
-    !--- 200-iteration cap (the state returned is the last iterate either way)
+    !--- cap on the passes (the state returned is the last iterate either way)
     logical, intent(out), optional :: settled_out
     logical :: fixed_point_met
     real(kind=wp) :: aH, aHe2, aHe3, cH, cHe1, cHe2, yHe
     real(kind=wp) :: ne_old, xHe3, r1, r2
+    real(kind=wp) :: ne_step, ne_before, ne_map   ! closure_step
     real(kind=wp) :: nem, r_cx_in, r_cx_out
     real(kind=wp) :: k21, k12, k32, k23, rhe_in, rhe_out, xHI_old, xHeII_old
     real(kind=wp) :: xHe3_old
     real(kind=wp) :: gHt, gHe1t, dgHI, dgHeI, dh1, dh2, dh3
     logical :: with_metal_ne, with_metal_cx, with_he_cx, with_sec, settled
+    logical :: accelerated            ! step from the slope of the last passes
+    real(kind=wp) :: x_start(5)       ! x_HI, x_HII, x_HeI, x_HeII, x_HeIII
     logical :: with_meta, with_ots, with_heii_ots
     type(hei_triplet_rates_type) :: hr
     type(hei_ground_nodes_type)  :: gnodes
@@ -271,7 +274,39 @@ contains
     nem = 0.0_wp;  r_cx_in = 0.0_wp;  r_cx_out = 0.0_wp
     sfix = 0.0_wp
     fixed_point_met = .false.
-    do it = 1, 200
+    !--- share of the way from n_e to the n_e of the solved state that a pass
+    !--- moves: 1/(1 - G') for the map G of the pass, at the start with the G'
+    !--- of pure hydrogen, d ln x_HII/d ln n_e = -x_HI, then from the last two
+    !--- passes (closure_step).  That slope describes a pass that is a function
+    !--- of n_e alone, or nearly (the lagged helium charge exchange and 2^3S).
+    !--- The secondary electrons and the on-the-spot photons feed the last
+    !--- state back too strongly for it: there the share is 1/2 from the
+    !--- start.  A cell that 40 passes did not settle starts again from its
+    !--- initial state with the share 1/2.  Where 200 passes with 1/2 did not
+    !--- settle either, the state jumps back and forth (secondary electrons of
+    !--- keV photons), and the share is 1/4 for up to 200 more.
+    accelerated = .not. (with_sec .or. with_ots .or. with_heii_ots)
+    x_start     = [xHI, yH, xHeI, xHeII, xHe3]
+    if (accelerated) then
+       ne_step = 1.0_wp/(1.0_wp + min(max(xHI, 0.0_wp), 1.0_wp))
+    else
+       ne_step = 0.5_wp
+    end if
+    it = 0
+    do while (it < 400)
+       it = it + 1
+       if (accelerated .and. it > 40) then
+          xHI   = x_start(1)
+          yH    = x_start(2)
+          xHeI  = x_start(3)
+          xHeII = x_start(4)
+          xHe3  = x_start(5)
+          ne    = max(nH*(yH + yHe*(xHeII + 2.0_wp*xHe3)), NE_FLOOR_PER_H*nH)
+          ne_step     = 0.5_wp
+          accelerated = .false.
+          it          = 1
+       end if
+       if (it > 200) ne_step = 0.25_wp
        ne_old = ne
        xHI_old = xHI;  yH_old = yH;  xHeII_old = xHeII;  xHe3_old = xHe3
        !--- ln(n_HII/n_HI) of the previous iterate, where the root search of
@@ -309,30 +344,6 @@ contains
           rhe_out = yHe*nH*(xHeII*k21 + xHe3*k32)
           rhe_in  = yHe*nH*(xHeI*k12  + xHeII*k23)
        end if
-       !--- the stage densities the two charge-exchange sums need depend on
-       !--- n_HI and n_HII through the charge-exchange terms of the cascade
-       !--- itself, so they are taken from the previous iterate of this fixed
-       !--- point — the same lag the electron sum carries.
-       !--- This lag is what nem carries.  It used to bind x_HI as well, and
-       !--- there it was the whole difficulty: substituting into hydrogen's
-       !--- balance with the charge-exchange terms lagged gives a map of slope
-       !--- R_in/(R_in + alpha_H n_e), which tends to 1 in partially neutral
-       !--- gas, so the exit test below was met only after 124 passes at
-       !--- x_HII = 0.18, 239 at 0.10 and 1285 at 0.021 against the 200-pass
-       !--- cap, and such a cell left this loop with x_HII high by ~8%.
-       !--- hydrogen_ionization_balance removes that by solving the balance at
-       !--- this n_e rather than substituting into it: one call now reaches the
-       !--- converged state to 3.6e-11 at every x_HII down to 0.02.  What
-       !--- remains lagged is only nem, whose own map is a long way from
-       !--- marginal (md/ION_BALANCE_CONVERGENCE_PLAN.md, S1 to S3).
-       if (with_metal_ne .or. with_metal_cx) then
-          call species_metal_sums(nH, ne_old, nH*xHI, nH*yH, &
-                                  nem, r_cx_in, r_cx_out)
-          if (.not. with_metal_cx) then
-             r_cx_in  = 0.0_wp
-             r_cx_out = 0.0_wp
-          end if
-       end if
        if (with_meta) then
           !--- Penning ionization of H by He(2^3S), n_3 from this iterate's
           !--- n_e, x_HI and the previous iterate's helium (lagged, like the
@@ -344,19 +355,14 @@ contains
        !--- hydrogen's balance at this n_e (hydrogen_ionization_balance):
        !--- recombinations per H+ and ionizations per H0 other than the
        !--- metal charge exchange, which the root evaluates at each trial
-       !--- state when it is two-way and which otherwise enters here at the
-       !--- previous iterate (zero with metal_ne alone); the helium and
-       !--- Penning terms are lagged (zero when their options are off), and
+       !--- state (hydrogen does not see it unless it is two-way); the helium
+       !--- and Penning terms are lagged (zero when their options are off), and
        !--- the on-the-spot cascades enter as the absolute source sfix plus
        !--- H0's share of the He II cascade at each trial.  Solved in the
        !--- ratio n_HII/n_HI, so x_HII keeps its relative precision beyond
        !--- the ionization front, where it is ~1e-10 .. 1e-17.
        recH = aH*ne + rhe_in
        ionH = gHt + cH*ne + rhe_out + r_pen
-       if (.not. with_metal_cx) then
-          recH = recH + r_cx_in
-          ionH = ionH + r_cx_out
-       end if
        if (joint) then
           call joint_neutral_fractions()
        else if (with_metal_cx .or. with_ots .or. with_heii_ots) then
@@ -422,15 +428,31 @@ contains
           xHe3 = xHeII * r2
        end if
        ne = nH * (yH + yHe*(xHeII + 2.0_wp*xHe3))
+       !--- electrons of the metals (and the exchange rates, for f_h_only) at
+       !--- the hydrogen fractions just solved and this pass's n_e.  Taken at
+       !--- the fractions before the solve, they could close the charge of two
+       !--- different states.
+       if (with_metal_ne .or. with_metal_cx) then
+          call species_metal_sums(nH, ne_old, nH*xHI, nH*yH, &
+                                  nem, r_cx_in, r_cx_out)
+          if (.not. with_metal_cx) r_cx_in = 0.0_wp
+       end if
        if (with_metal_ne) ne = ne + nem
-       ne = max(0.5_wp*(ne + ne_old), NE_FLOOR_PER_H*nH)
+       ne = max(ne, NE_FLOOR_PER_H*nH)
+       if (accelerated .and. it > 1) &
+          call closure_step(it, ne_old, ne, ne_before, ne_map, ne_step)
+       ne_before = ne_old
+       ne_map    = ne
+       ne = max(ne_old + ne_step*(ne_map - ne_old), NE_FLOOR_PER_H*nH)
        settled = .true.
        if (with_he_cx .or. with_sec .or. with_meta .or. with_ots &
            .or. with_heii_ots) settled = &
           hydrogen_settled() &
           .and. abs(xHeII - xHeII_old) <= 1.0e-10_wp*xHeII + tiny(1.0_wp) &
           .and. abs(xHe3 - xHe3_old) <= 1.0e-10_wp*xHe3 + tiny(1.0_wp)
-       if (abs(ne - ne_old) <= 1.0e-10_wp*ne .and. settled) then
+       !--- the distance of n_e from the n_e of its state, whatever step
+       !--- follows
+       if (abs(ne_map - ne_old) <= 2.0e-10_wp*ne_old .and. settled) then
           fixed_point_met = .true.
           exit
        end if
@@ -786,9 +808,9 @@ contains
   !     x_HII (rec + R_in) = x_HI (ion + R_out) + s ,
   !
   !   rec    recombinations per H+ other than the metal charge exchange:
-  !          alpha_H n_e + R_he_in (+ the lagged R_cx_in when not metal_cx)
+  !          alpha_H n_e + R_he_in
   !   ion    ionizations per H0 other than it: Gamma_H + C_H n_e + R_he_out
-  !          + Penning (+ the lagged R_cx_out when not metal_cx)
+  !          + Penning
   !   R_in, R_out   the metal charge-exchange sums at the trial n_HI, n_HII
   !          when metal_cx, else zero, without the exchanges that the reverse
   !          reaction undoes: the balance of the metal stages is added to
@@ -1000,20 +1022,43 @@ contains
     use species_mod, only : species_ne_prepare, species_ne_cached
     integer,       intent(in) :: il
     real(kind=wp), intent(in) :: T, nH, ne_HHe, xHI, xHII, ne_seed
-    real(kind=wp) :: ne_old, nHI, nHII
+    real(kind=wp) :: ne_old, nHI, nHII, ne_step, ne_before, ne_map
     integer :: it
 
     call species_ne_prepare(il, T)
     nHI  = nH*xHI
     nHII = nH*xHII
     ne   = max(ne_seed, NE_FLOOR_PER_H*nH)
+    ne_step = 1.0_wp
     do it = 1, 200
        ne_old = ne
        ne = ne_HHe + species_ne_cached(nH, ne_old, nHI, nHII)
-       ne = max(0.5_wp*(ne + ne_old), NE_FLOOR_PER_H*nH)
-       if (abs(ne - ne_old) <= 1.0e-10_wp*ne) exit
+       ne = max(ne, NE_FLOOR_PER_H*nH)
+       if (it > 1) call closure_step(it, ne_old, ne, ne_before, ne_map, ne_step)
+       ne_before = ne_old
+       ne_map    = ne
+       ne = max(ne_old + ne_step*(ne_map - ne_old), NE_FLOOR_PER_H*nH)
+       if (abs(ne_map - ne_old) <= 2.0e-10_wp*ne_old) exit
     end do
   end function charge_neutrality_ne
+
+  !=========================================================================
+  ! The step of the electron-density fixed point n_e = G(n_e) from its last
+  ! two passes, x0 -> G0 and x -> G: 1/(1 - G') with the secant slope G', the
+  ! step that ends at the fixed point of a linear map.  G' is kept in
+  ! [-3, 0.5]; a change of n_e too small to give a slope keeps the last step;
+  ! after 40 passes the step is 1/2, which converges for every G' in (-3, 1).
+  !=========================================================================
+  pure subroutine closure_step(pass, x, G, x0, G0, step)
+    integer,       intent(in)    :: pass
+    real(kind=wp), intent(in)    :: x, G, x0, G0
+    real(kind=wp), intent(inout) :: step
+    if (pass > 40) then
+       step = 0.5_wp
+    else if (abs(x - x0) > 1.0e-13_wp*x) then
+       step = 1.0_wp/(1.0_wp - min(max((G - G0)/(x - x0), -3.0_wp), 0.5_wp))
+    end if
+  end subroutine closure_step
 
   !=========================================================================
   ! Relative residual of hydrogen's ionization balance on the WRITTEN state
