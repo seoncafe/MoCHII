@@ -44,6 +44,7 @@ program main
   use species_mod,     only : species_release
   use diffuse_mod,     only : diffuse_release
   use hei_metastable_mod, only : hei_metastable_release
+  use grain_photoelectric_mod, only : grain_photoelectric_release
   use ion_score_mod, only : ion_score_release
   use utility
   use mpi
@@ -557,6 +558,7 @@ program main
   call jtally_ion_release()
   call diffuse_release()
   call hei_metastable_release()
+  call grain_photoelectric_release()
   call species_release()
   call gas_rates_release()
   call gas_state_release()

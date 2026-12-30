@@ -2657,8 +2657,7 @@ case-A/B recombination rates,
 $\xHI = \alpha n_e/(R_{\rm HI} + \alpha n_e)$ and the He stage chain
 $n_{i+1}/n_i = R_i/(\alpha_{i+1} n_e)$, closed by
 $n_e = n_{\rm H}[x_{\rm HII} + y_{\rm He}(x_{\rm HeII} +
-2x_{\rm HeIII})]$ and solved by a damped fixed point on $n_e$ (mixing
-$\tfrac12$, converged at $10^{-10}$, $\leq 200$ iterations).  The helium
+2x_{\rm HeIII})]$ and solved by a fixed point on $n_e$ (``Steps in $n_e$'' below).  The helium
 fractions come from the stage ratios, $x_{\rm HeI} = 1/(1 + r_1 + r_1 r_2)$,
 $x_{\rm HeII} = r_1 x_{\rm HeI}$, $x_{\rm HeIII} = r_2 x_{\rm HeII}$, so each
 has full relative precision, and all three are carried and stored
@@ -2769,6 +2768,27 @@ $n_e$ sequence instead --- Aitken --- was tried and made the pass count
 worse, because a jump in one component leaves the rest of the coupled state
 off the slow manifold; that is recorded with its measurements in
 \code{md/ION\_BALANCE\_CONVERGENCE\_PLAN.md}.
+
+\emph{Steps in $n_e$} (\code{closure\_step}).  Let $G(n_e)$ be the electron
+density of the stages balanced at $n_e$.  A pass moves $n_e$ by the share
+$1/(1-G')$ of the distance $G(n_e) - n_e$.  The slope $G'$ comes from the last
+two passes, limited to $[-3, \tfrac12]$; in the first pass it is that of pure
+hydrogen, $-\xHI$.  The metal electrons and exchange sums of a pass are those
+of the hydrogen balance solved in that pass.  A cell that 40 passes do not
+settle starts again from its initial state with the share $\tfrac12$.
+Secondary ionization and the on-the-spot helium photons feed the state of the
+previous pass back into the rates, so $G$ is not a function of $n_e$ alone;
+with them the share is $\tfrac12$ from the start.  Where 200 passes with
+$\tfrac12$ do not settle, the share is $\tfrac14$ for up to 200 more: the
+secondary electrons of keV photons can make the state alternate between two
+values.  Of 3,000 H/He cells at 4000~K in fields of 1--60~keV photons, 297
+(case~B) and 284 (case~A) do not settle with $\tfrac12$, and all of them
+settle with $\tfrac14$.  A cell has settled when $|G(n_e) - n_e| \leq
+2\times10^{-10}\,n_e$ and, wherever a term uses the state of the previous
+pass, the H and He fractions have changed by less than $10^{-10}$ relative.
+The metal electrons at fixed H and He fractions
+(\code{charge\_neutrality\_ne}) follow the same steps, with the share
+$\tfrac12$ after 40 passes and at most 200 passes.
 
 \emph{The unknown is the ratio, not the fraction} (since 2026-09-26,
 \code{hydrogen\_ionization\_balance}).  A root in $\xHI$ cannot resolve
@@ -2971,7 +2991,7 @@ the branch the gas is on (two crossings closer than about $10\%$ in $T$
 can be stepped over, and the starting temperature selects the branch in
 the first gas update). Warnings count leaves where Brent's refinement
 reached its 100-step cap and trial temperatures or final states whose
-ionization fixed point did not meet its tests in 200 iterations; a
+ionization fixed point did not settle (\S\ref{sec:ioneq}); a
 nonfinite $\mathcal{N}(T)$ stops the run with the leaf index. With
 \code{charge\_exchange\_heating} (on by default)
 $\mathcal{H}$ also carries the kinetic energy the charge-exchange reactions
@@ -3010,8 +3030,9 @@ grain charge distribution in the leaf's band field (\code{par\%grain\_pe},
 on with \code{ion\_add\_dust} and \code{add\_fuv}), and the energy neutral
 H and He exchange with grains at $T_d$ (Hollenbach \& McKee 1979;
 \code{par\%gas\_grain\_energy\_exchange}, on with \code{ion\_add\_dust}),
-all re-evaluated at each trial $T$, $n_e$ and ion state (the photoemission
-rates of a leaf depend on the field only and are computed once).  The
+all re-evaluated at each trial $T$, $n_e$ and ion state (the photoemission rates of a leaf depend on the field only: they follow
+from its band field and a table, made at setup, of the response of each grain
+charge to a unit field in each band).  The
 Bakes \& Tielens (1994) fits these replaced on 2026-10-11 needed two guards
 (an $x_{\rm HI}$ weight and evaluation at $\min(T, 10^4\,{\rm K})$) against
 a 12--35~kK runaway; the WD01 terms are evaluated from the charge
@@ -4777,15 +4798,18 @@ exact by construction:
   underestimated the hardness of the stochastic temperature spikes.)  SEDust then
   returns the emission spectrum of the grain population in this field:
   equilibrium large grains plus the full temperature-distribution solve
-  for small grains and PAHs.  The emission sum of a stochastically heated
-  grain leaves out the temperature bins whose $P(T)\,\kappa_B(T)$ is below
-  $10^{-8}$ of the grain's largest bin (SEDust
+  for small grains and PAHs.  The emission of the
+  stochastically heated grains is summed through a table of the Planck
+  function at temperatures spaced by $0.0125$ in $\ln T$: the
+  $P(T)\,\kappa_B(T)$ of the grains are distributed over these temperatures
+  by six-point Lagrange interpolation, and the spectra follow from one
+  matrix product.  The temperature bins whose $P(T)\,\kappa_B(T)$ is below
+  $10^{-8}$ of the grain's largest bin are left out (SEDust
   \code{emission\_bin\_power\_cutoff}, fixed in \code{sedust\_mod}; $P(T)$
-  itself is solved in full).  That sum is 73--85\% of a leaf's solve time;
-  on astrodust at \code{par\%sed\_NT} $=200$ and diluted 40~kK fields over
-  4.78--100~eV the cutoff makes the leaf spectrum 1.4--1.9 times faster and
-  changes it by at most $9{\times}10^{-9}$ (band values, each spectrum
-  normalized to its power).
+  itself is solved in full), which changes the spectrum by at most
+  $9{\times}10^{-9}$.  Against the Planck function evaluated at every
+  temperature the table changes it by at most $2{\times}10^{-8}$ of its peak
+  (four grain models, 12 fields).
 \item \textbf{The single-photon bound is a property of the field.}  The
   enthalpy window of the stochastic solve is capped by the hardest photon
   the \emph{radiation field} carries, \code{hardest\_photon\_energy}$(\lambda,
@@ -4826,11 +4850,12 @@ exact by construction:
   over leaves distributed round-robin (an \code{MPI\_ALLREDUCE}), and
   $\int L_\lambda\,d\lambda = \sum {\rm Heat\_dust}\,V$ holds by
   construction and is written into the \code{\_dustsed.txt} header.
-\item \textbf{Cost.}  The exact stochastic solve costs
-  $\sim$0.1--0.2~s for each leaf with nonzero grain heating; it runs
-  once, at output time, after convergence (the dusty Str\"omgren
-  smoke test: $\sim$1.9~hours on 8 ranks for a $64^3$ grid ---
-  the solve, not the transport, dominates).
+\item \textbf{Cost.}  The stochastic solve costs
+  $\sim$0.06~s of one core for a leaf (astrodust, \code{par\%sed\_NT} $=200$,
+  field of a 40~kK star); it runs
+  once, at output time, after convergence.  In a $32^3$ run to convergence
+  with metals, the temperature solve and the transport of the re-emitted
+  infrared, the dust emission took 56 of 326~s on 72 processes.
 \item \textbf{Smoke result.}  Dusty Str\"omgren at $4{\times}10^4$~K:
   $\int L_\lambda d\lambda = 4.296{\times}10^{38}$~erg/s $= \sum
   {\rm Heat\_dust}\,V$ to 4 digits; the SED shows the PAH bands at

@@ -122,9 +122,13 @@ contains
   !=========================================================================
   ! Invert Heat_dust = (rhokap/d_cm) femit(T) per leaf (log bisection).
   !=========================================================================
+  ! The leaves are divided among the ranks cyclically, as the cell solves
+  ! divide theirs (gas_state_mod); every rank receives all of them.
   subroutine dust_temp_compute(heat_dust)
     use octree_mod,      only : amr_grid
     use physics_amr_mod, only : dust_leaf_grain_mix
+    use gas_state_mod,   only : gas_leaf_owner_first, gas_leaf_owner_stride
+    use memory_mod,      only : sum_to_all_ranks
     implicit none
     real(kind=wp), intent(in) :: heat_dust(:)
     real(kind=wp) :: kd, target, tlo, thi, tm, a, b
@@ -135,7 +139,7 @@ contains
        deallocate(t_dust);  allocate(t_dust(amr_grid%nleaf))
     end if
     t_dust = 0.0_wp
-    do il = 1, amr_grid%nleaf
+    do il = gas_leaf_owner_first(), amr_grid%nleaf, gas_leaf_owner_stride()
        kd = amr_grid%rhokap(il)/par%distance2cm     ! n_d C_ext(ref) [cm^-1]
        if (kd <= 0.0_wp .or. heat_dust(il) <= 0.0_wp) cycle
        target = heat_dust(il)/kd
@@ -156,6 +160,7 @@ contains
        end do
        t_dust(il) = sqrt(tlo*thi)
     end do
+    call sum_to_all_ranks(t_dust)
   end subroutine dust_temp_compute
 
   !=========================================================================
