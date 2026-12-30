@@ -13,7 +13,6 @@
  par%iseed = 8642
 
  par%grid_type     = 'car'
- par%car_walk      = 'dda'
  par%nx            = 32
  par%ny            = 32
  par%nz            = 32

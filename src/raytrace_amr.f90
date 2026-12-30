@@ -1,15 +1,13 @@
 ! MoCHII: copied from MoCafe_v2.00/src/raytrace_amr.f90 (2026-07-11)
 module raytrace_amr_mod
 !---------------------------------------------------------------------------
-! AMR octree raytrace of the ionizing band.
+! Raytrace of the ionizing band on the octree and the uniform grid.
 !
 !   Positions and path lengths are in CODE UNITS; amr_grid%rhokap(il), the
 !   grey dust opacity per code unit (allocated only in a run with dust), gives
 !   the dimensionless dust optical depth rhokap*ds.
-!   Octant traversal uses the precomputed neighbor table (amr_next_leaf,
-!   O(1) per face crossing).  Face index iface: 1=+x 2=-x 3=+y 4=-y 5=+z 6=-z.
-!   The walks honor par%xy_periodic; a space-filling octree has no
-!   refinement gaps, so amr_next_leaf alone suffices for the transport walk.
+!   A ray goes from leaf to leaf with ray_walk_start, ray_walk_segment and
+!   ray_walk_cross of octree_mod, which also apply par%xy_periodic.
 !---------------------------------------------------------------------------
   use utility, only : abort_run
   use octree_mod
@@ -381,25 +379,6 @@ contains
   end subroutine score_flight_end
 
   !=========================================================================
-  ! Robust xy-periodic wrap for the octree walk.  A packet that leaves an
-  ! x/y face (amr_next_leaf returned 0) is re-entered at the OPPOSITE face by
-  ! setting the crossed coordinate to that face's EXACT boundary value, not by
-  ! x -/+ xrange: the latter can land a rounding-epsilon outside [min,max], and
-  ! amr_find_leaf then drops the packet (a photon loss that, at nx=1 where every
-  ! lateral crossing wraps, over-attenuates the slab ~10x).  z faces escape.
-  !=========================================================================
-  subroutine slab_wrap_xy(iface, x, y)
-    integer,  intent(in)    :: iface
-    real(wp), intent(inout) :: x, y
-    select case (iface)
-    case (1); x = amr_grid%xmin    ! exited +x -> re-enter at -x
-    case (2); x = amr_grid%xmax    ! exited -x -> re-enter at +x
-    case (3); y = amr_grid%ymin
-    case (4); y = amr_grid%ymax
-    end select
-  end subroutine slab_wrap_xy
-
-  !=========================================================================
   ! Ionizing-band walk to optical depth tau_in (extinction ion_packet_opacity);
   ! the flights after an interaction (nevent > 0: a dust scattering or a
   ! re-emission) score their segments; the forced first flight does not.
@@ -417,26 +396,19 @@ contains
     real(wp),          intent(in)    :: tau_in
     integer,           intent(out)   :: flight_end
 
-    integer  :: il, il_new, icell, iface, inu, nstep
-    real(wp) :: x, y, z, kx, ky, kz
-    real(wp) :: tau, t_exit, d_step, kap, wl
+    type(ray_walk_type) :: ray
+    integer  :: il, nstep
+    real(wp) :: tau, seg, kap, wl
     logical  :: do_tally
 
     flight_end = FLIGHT_STOPPED_IN_GRID
-    if (amr_grid%car .and. trim(par%car_walk) /= 'amr') then
-       call raytrace_ion_to_tau_car(photon, tau_in, flight_end)
-       return
-    end if
 
-    inu = photon%inu
     do_tally = photon%nevent > 0
     wl = photon%wgt*photon%Lpacket
 
-    x  = photon%x;    y  = photon%y;    z  = photon%z
-    kx = photon%kx;   ky = photon%ky;   kz = photon%kz
     il = photon%icell_amr
     if (il <= 0) then
-      il = amr_find_leaf(x, y, z)
+      il = amr_find_leaf(photon%x, photon%y, photon%z)
       if (il <= 0) then
         photon%inside = .false.
         flight_end = FLIGHT_LOST
@@ -444,6 +416,8 @@ contains
       end if
     end if
 
+    call ray_walk_start(ray, il, photon%x, photon%y, photon%z, &
+                        photon%kx, photon%ky, photon%kz)
     tau = 0.0_wp
     nstep = 0
     do while (photon%inside)
@@ -452,46 +426,37 @@ contains
         photon%inside = .false.;  slab_walk_kills = slab_walk_kills + 1
         flight_end = FLIGHT_LOST;  exit
       end if
-      icell = leaf_cell(il)
-      call amr_cell_exit(icell, x, y, z, kx, ky, kz, t_exit, iface)
-      kap = ion_packet_opacity(photon, il)
-      if (tau + t_exit*kap >= tau_in) then
-        if (kap > 0.0_wp) then
-          d_step = (tau_in - tau)/kap
-        else
-          d_step = t_exit
-        end if
-        if (do_tally) call score_ion_path(photon, il, wl*d_step)
-        x = x + d_step*kx;  y = y + d_step*ky;  z = z + d_step*kz
+      call ray_walk_segment(ray, seg)
+      kap = ion_packet_opacity(photon, ray%il)
+      if (tau + seg*kap >= tau_in) then
+        if (kap > 0.0_wp) seg = (tau_in - tau)/kap
+        if (do_tally) call score_ion_path(photon, ray%il, wl*seg)
+        ray%t = ray%t + seg
         exit
       end if
-      if (do_tally) call score_ion_path(photon, il, wl*t_exit)
-      tau = tau + t_exit*kap
-      x = x + t_exit*kx;  y = y + t_exit*ky;  z = z + t_exit*kz
-      il_new = amr_next_leaf(icell, iface, x, y, z)
-      if (il_new <= 0 .and. par%xy_periodic) then
-        call slab_wrap_xy(iface, x, y)
-        if (iface <= 4) il_new = amr_find_leaf(x, y, z)
-      end if
-      if (il_new <= 0) then
+      if (do_tally) call score_ion_path(photon, ray%il, wl*seg)
+      tau = tau + seg*kap
+      call ray_walk_cross(ray)
+      if (ray%il <= 0) then
         photon%inside = .false.
         !--- an x/y face of the xy-periodic slab re-enters; one that found no
         !--- leaf after the wrap is a lost packet, not an escape.
-        if (par%xy_periodic .and. iface <= 4) then
+        if (par%xy_periodic .and. ray%axis <= 2) then
           flight_end = FLIGHT_LOST
         else
           flight_end = FLIGHT_ESCAPED
         end if
         !--- a scattered flight escaping a z-face is the diffuse/reflected
         !--- boundary contribution (the direct beam is tallied in the edge walk).
-        if (slab_tally_on .and. iface >= 5) call slab_bnd_add(kz, wl)
+        if (slab_tally_on .and. ray%axis == 3) call slab_bnd_add(photon%kz, wl)
         exit
       end if
-      il = il_new
+      il = ray%il
     end do
 
-    photon%x = x;   photon%y = y;   photon%z = z
-    photon%kx = kx; photon%ky = ky; photon%kz = kz
+    photon%x = ray%x0(1) + ray%t*ray%k(1)
+    photon%y = ray%x0(2) + ray%t*ray%k(2)
+    photon%z = ray%x0(3) + ray%t*ray%k(3)
     photon%icell_amr = il
   end subroutine raytrace_ion_to_tau_amr
 
@@ -505,8 +470,8 @@ contains
   ! With no ionizing-band scattering, this zero-variance direct
   ! component is the complete tally; the packet needs no interaction
   ! sampling.  For the plane-parallel slab boundary condition (PP1) the walk
-  ! wraps the x/y faces xy-periodically (slab_wrap_xy on the octree, index
-  ! modulo on the car/DDA path); z faces remain open escapes.
+  ! wraps the x/y faces xy-periodically (ray_walk_cross); z faces remain
+  ! open escapes.
   ! flight_end (ion_score_mod) is FLIGHT_ESCAPED when the walk reaches an
   ! open face, starts outside the grid, or stops at the opaque cutoff
   ! tau_huge (where e^-tau is below double precision), and FLIGHT_LOST when
@@ -520,30 +485,26 @@ contains
     real(wp), intent(out), optional :: tau_edge_out
     integer,  intent(out)           :: flight_end
 
-    integer  :: il, il_new, icell, iface, inu, nstep
-    real(wp) :: x, y, z, kx, ky, kz, t_exit, kap
+    type(ray_walk_type) :: ray
+    integer  :: il, nstep
+    real(wp) :: seg, kap
     real(wp) :: tau, expo, expo_out, wl
 
     flight_end = FLIGHT_ESCAPED
-    if (amr_grid%car .and. trim(par%car_walk) /= 'amr') then
-       call raytrace_ion_to_edge_car(photon0, tau_edge_out, flight_end)
-       return
-    end if
 
-    x  = photon0%x;    y  = photon0%y;    z  = photon0%z
-    kx = photon0%kx;   ky = photon0%ky;   kz = photon0%kz
-    il  = photon0%icell_amr
-    inu = photon0%inu
-    wl  = photon0%wgt * photon0%Lpacket
+    il   = photon0%icell_amr
+    wl   = photon0%wgt * photon0%Lpacket
     expo = 1.0_wp
     tau  = 0.0_wp
     if (present(tau_edge_out)) tau_edge_out = 0.0_wp
 
     if (il <= 0) then
-      il = amr_find_leaf(x, y, z)
+      il = amr_find_leaf(photon0%x, photon0%y, photon0%z)
       if (il <= 0) return
     end if
 
+    call ray_walk_start(ray, il, photon0%x, photon0%y, photon0%z, &
+                        photon0%kx, photon0%ky, photon0%kz)
     nstep = 0
     do
       nstep = nstep + 1
@@ -552,289 +513,34 @@ contains
         flight_end = FLIGHT_LOST
         exit
       end if
-      icell = leaf_cell(il)
-      call amr_cell_exit(icell, x, y, z, kx, ky, kz, t_exit, iface)
-      kap = ion_packet_opacity(photon0, il)
-      if (kap*t_exit > 0.0_wp) then
-        !--- expo (1 - e^-kap l)/kap at full relative accuracy for every
-        !--- kap l > 0 (define::extinguished_fraction): the difference
-        !--- expo - expo_out lost ~1e-16/(kap l) of it and vanished below
-        !--- kap l ~ 1e-16
-        expo_out = expo*exp(-kap*t_exit)
-        call score_ion_path(photon0, il, wl*expo*extinguished_fraction(kap*t_exit)/kap)
-        expo = expo_out
-      else
-        call score_ion_path(photon0, il, wl*expo*t_exit)
-      end if
-      tau = tau + kap*t_exit
-      if (tau >= tau_huge) exit
-
-      x = x + t_exit * kx
-      y = y + t_exit * ky
-      z = z + t_exit * kz
-      il_new = amr_next_leaf(icell, iface, x, y, z)
-      if (il_new <= 0 .and. par%xy_periodic) then
-        call slab_wrap_xy(iface, x, y)
-        if (iface <= 4) il_new = amr_find_leaf(x, y, z)
-      end if
-      if (il_new <= 0) then
-        !--- an x/y face of the xy-periodic slab that found no leaf after
-        !--- the wrap is a lost packet, not an escape.
-        if (par%xy_periodic .and. iface <= 4) flight_end = FLIGHT_LOST
-        !--- a z-face escape carries the surviving luminosity to the boundary.
-        if (slab_tally_on .and. iface >= 5) call slab_bnd_add(kz, expo*wl)
-        exit
-      end if
-      il = il_new
-    end do
-    if (present(tau_edge_out)) tau_edge_out = tau
-  end subroutine raytrace_ion_to_edge_amr
-
-  !=========================================================================
-  ! Incremental Amanatides-Woo walks for the Cartesian (car) grid
-  ! (par%car_walk = 'dda'): tMax/tDelta for each ray along each axis, the inner loop
-  ! advances by comparisons and additions only — no cell-geometry reads.
-  ! The tally expressions are identical to the octree walks; only the
-  ! step computation differs (results agree statistically, not bitwise).
-  !=========================================================================
-  subroutine dda_init(x, y, z, kx, ky, kz, ix, iy, iz, stp, tmax, tdel, ok)
-    use define
-    implicit none
-    real(wp), intent(in)  :: x, y, z, kx, ky, kz
-    integer,  intent(out) :: ix, iy, iz, stp(3)
-    real(wp), intent(out) :: tmax(3), tdel(3)
-    logical,  intent(out) :: ok
-    real(wp) :: d, pos(3), kk(3), org(3)
-    integer  :: n(3), a
-
-    d = amr_grid%dcell
-    pos = [x, y, z];  kk = [kx, ky, kz]
-    org = [amr_grid%xmin, amr_grid%ymin, amr_grid%zmin]
-    n   = [amr_grid%nx, amr_grid%ny, amr_grid%nz]
-    ok = .true.
-    ix = min(max(int((x - org(1))/d), 0), n(1)-1)
-    iy = min(max(int((y - org(2))/d), 0), n(2)-1)
-    iz = min(max(int((z - org(3))/d), 0), n(3)-1)
-    block
-      integer :: idx(3)
-      idx = [ix, iy, iz]
-      do a = 1, 3
-         if (kk(a) > 0.0_wp) then
-            stp(a)  = 1
-            tmax(a) = (org(a) + real(idx(a)+1, wp)*d - pos(a))/kk(a)
-            tdel(a) = d/kk(a)
-         else if (kk(a) < 0.0_wp) then
-            stp(a)  = -1
-            tmax(a) = (org(a) + real(idx(a), wp)*d - pos(a))/kk(a)
-            tdel(a) = -d/kk(a)
-         else
-            stp(a)  = 0
-            tmax(a) = hugest
-            tdel(a) = hugest
-         end if
-      end do
-    end block
-  end subroutine dda_init
-
-  subroutine raytrace_ion_to_edge_car(photon0, tau_edge_out, flight_end)
-    use define
-    implicit none
-    type(photon_type), intent(in) :: photon0
-    real(wp), intent(out), optional :: tau_edge_out
-    integer,  intent(out)           :: flight_end
-    integer  :: ix, iy, iz, stp(3), a, il, inu, nx, ny, nz, nstep
-    real(wp) :: tmax(3), tdel(3), t_cur, seg, kap, tau
-    real(wp) :: wl, expo, expo_out
-    logical  :: ok
-
-    call dda_init(photon0%x, photon0%y, photon0%z, photon0%kx, &
-                  photon0%ky, photon0%kz, ix, iy, iz, stp, tmax, tdel, ok)
-    nx = amr_grid%nx;  ny = amr_grid%ny;  nz = amr_grid%nz
-    inu = photon0%inu
-    wl  = photon0%wgt*photon0%Lpacket
-    expo = 1.0_wp;  tau = 0.0_wp;  t_cur = 0.0_wp
-    if (present(tau_edge_out)) tau_edge_out = 0.0_wp
-    flight_end = FLIGHT_ESCAPED
-
-    nstep = 0
-    do
-      nstep = nstep + 1
-      if (nstep > MAX_WALK_STEPS) then
-        slab_walk_kills = slab_walk_kills + 1
-        flight_end = FLIGHT_LOST
-        exit
-      end if
-      il  = 1 + ix + nx*(iy + ny*iz)
-      a   = minloc(tmax, dim=1)
-      seg = tmax(a) - t_cur
-      kap = ion_packet_opacity(photon0, il)
+      call ray_walk_segment(ray, seg)
+      kap = ion_packet_opacity(photon0, ray%il)
       if (kap*seg > 0.0_wp) then
         !--- expo (1 - e^-kap l)/kap at full relative accuracy for every
         !--- kap l > 0 (define::extinguished_fraction): the difference
         !--- expo - expo_out lost ~1e-16/(kap l) of it and vanished below
         !--- kap l ~ 1e-16
         expo_out = expo*exp(-kap*seg)
-        call score_ion_path(photon0, il, wl*expo*extinguished_fraction(kap*seg)/kap)
+        call score_ion_path(photon0, ray%il, wl*expo*extinguished_fraction(kap*seg)/kap)
         expo = expo_out
       else
-        call score_ion_path(photon0, il, wl*expo*seg)
+        call score_ion_path(photon0, ray%il, wl*expo*seg)
       end if
       tau = tau + kap*seg
       if (tau >= tau_huge) exit
-      t_cur = tmax(a)
-      tmax(a) = tmax(a) + tdel(a)
-      select case (a)
-      case (1); ix = ix + stp(1)
-                if (ix < 0 .or. ix >= nx) then
-                  !--- slab: wrap x index (uniform grid: tmax/tdel unchanged).
-                  if (par%xy_periodic) then; ix = modulo(ix, nx); else; exit; end if
-                end if
-      case (2); iy = iy + stp(2)
-                if (iy < 0 .or. iy >= ny) then
-                  if (par%xy_periodic) then; iy = modulo(iy, ny); else; exit; end if
-                end if
-      case (3); iz = iz + stp(3)
-                if (iz < 0 .or. iz >= nz) then
-                  !--- z-face escape: surviving luminosity to the boundary.
-                  if (slab_tally_on) call slab_bnd_add(photon0%kz, expo*wl)
-                  exit
-                end if
-      end select
-    end do
-    if (present(tau_edge_out)) tau_edge_out = tau
-  end subroutine raytrace_ion_to_edge_car
 
-  subroutine raytrace_ion_to_tau_car(photon, tau_in, flight_end)
-    use define
-    implicit none
-    type(photon_type), intent(inout) :: photon
-    real(wp),          intent(in)    :: tau_in
-    integer,           intent(out)   :: flight_end
-    integer  :: ix, iy, iz, stp(3), a, il, inu, nx, ny, nz, nstep
-    real(wp) :: tmax(3), tdel(3), t_cur, seg, kap, tau, wl, d_step
-    logical  :: ok, do_tally
-
-    flight_end = FLIGHT_STOPPED_IN_GRID
-    call dda_init(photon%x, photon%y, photon%z, photon%kx, photon%ky, &
-                  photon%kz, ix, iy, iz, stp, tmax, tdel, ok)
-    nx = amr_grid%nx;  ny = amr_grid%ny;  nz = amr_grid%nz
-    inu = photon%inu
-    do_tally = photon%nevent > 0
-    wl = photon%wgt*photon%Lpacket
-    tau = 0.0_wp;  t_cur = 0.0_wp
-
-    nstep = 0
-    do
-      nstep = nstep + 1
-      if (nstep > MAX_WALK_STEPS) then
-        photon%inside = .false.;  slab_walk_kills = slab_walk_kills + 1
-        flight_end = FLIGHT_LOST;  exit
-      end if
-      il  = 1 + ix + nx*(iy + ny*iz)
-      a   = minloc(tmax, dim=1)
-      seg = tmax(a) - t_cur
-      kap = ion_packet_opacity(photon, il)
-      if (tau + seg*kap >= tau_in) then
-        if (kap > 0.0_wp) then
-          d_step = (tau_in - tau)/kap
-        else
-          d_step = seg
-        end if
-        if (do_tally) call score_ion_path(photon, il, wl*d_step)
-        t_cur = t_cur + d_step
+      call ray_walk_cross(ray)
+      if (ray%il <= 0) then
+        !--- an x/y face of the xy-periodic slab that found no leaf after
+        !--- the wrap is a lost packet, not an escape.
+        if (par%xy_periodic .and. ray%axis <= 2) flight_end = FLIGHT_LOST
+        !--- a z-face escape carries the surviving luminosity to the boundary.
+        if (slab_tally_on .and. ray%axis == 3) call slab_bnd_add(photon0%kz, expo*wl)
         exit
       end if
-      if (do_tally) call score_ion_path(photon, il, wl*seg)
-      tau = tau + seg*kap
-      t_cur = tmax(a)
-      tmax(a) = tmax(a) + tdel(a)
-      select case (a)
-      case (1); ix = ix + stp(1)
-                if (ix < 0 .or. ix >= nx) then
-                  !--- slab: wrap x index (uniform grid: tmax/tdel unchanged).
-                  if (par%xy_periodic) then
-                    ix = modulo(ix, nx)
-                  else
-                    photon%inside = .false.;  flight_end = FLIGHT_ESCAPED;  exit
-                  end if
-                end if
-      case (2); iy = iy + stp(2)
-                if (iy < 0 .or. iy >= ny) then
-                  if (par%xy_periodic) then
-                    iy = modulo(iy, ny)
-                  else
-                    photon%inside = .false.;  flight_end = FLIGHT_ESCAPED;  exit
-                  end if
-                end if
-      case (3); iz = iz + stp(3); if (iz < 0 .or. iz >= nz) then
-                   photon%inside = .false.;  flight_end = FLIGHT_ESCAPED
-                   !--- scattered flight escaping a z-face: diffuse/reflected
-                   !--- boundary contribution (direct beam is in the edge walk).
-                   if (slab_tally_on) call slab_bnd_add(photon%kz, wl)
-                   exit
-                end if
-      end select
     end do
-
-    !--- final position from the total path length travelled.
-    photon%x = photon%x + t_cur*photon%kx
-    photon%y = photon%y + t_cur*photon%ky
-    photon%z = photon%z + t_cur*photon%kz
-    !--- the accumulated x/y are un-wrapped; fold them back into the box so
-    !--- they match the wrapped index cell (icell_amr below).
-    if (par%xy_periodic) then
-       photon%x = photon%x - floor((photon%x - amr_grid%xmin)/amr_grid%xrange)*amr_grid%xrange
-       photon%y = photon%y - floor((photon%y - amr_grid%ymin)/amr_grid%yrange)*amr_grid%yrange
-    end if
-    if (photon%inside) then
-       photon%icell_amr = 1 + ix + nx*(iy + ny*iz)
-    end if
-  end subroutine raytrace_ion_to_tau_car
-
-  subroutine raytrace_ion_tau_only_car(photon0, tau_out, complete)
-    use define
-    implicit none
-    type(photon_type), intent(in)  :: photon0
-    real(wp),          intent(out) :: tau_out
-    logical,           intent(out) :: complete
-    integer  :: ix, iy, iz, stp(3), a, il, inu, nx, ny, nz, nstep
-    real(wp) :: tmax(3), tdel(3), t_cur, seg, tau
-    logical  :: ok
-
-    call dda_init(photon0%x, photon0%y, photon0%z, photon0%kx, &
-                  photon0%ky, photon0%kz, ix, iy, iz, stp, tmax, tdel, ok)
-    nx = amr_grid%nx;  ny = amr_grid%ny;  nz = amr_grid%nz
-    inu = photon0%inu
-    tau = 0.0_wp;  t_cur = 0.0_wp
-    complete = .true.
-    nstep = 0
-    do
-      nstep = nstep + 1
-      if (nstep > MAX_WALK_STEPS) then
-        slab_walk_kills = slab_walk_kills + 1;  complete = .false.;  exit
-      end if
-      il  = 1 + ix + nx*(iy + ny*iz)
-      a   = minloc(tmax, dim=1)
-      seg = tmax(a) - t_cur
-      tau = tau + ion_packet_opacity(photon0, il)*seg
-      if (tau >= tau_huge) exit
-      t_cur = tmax(a)
-      tmax(a) = tmax(a) + tdel(a)
-      select case (a)
-      case (1); ix = ix + stp(1)
-                if (ix < 0 .or. ix >= nx) then
-                  !--- slab: wrap x index (uniform grid: tmax/tdel unchanged).
-                  if (par%xy_periodic) then; ix = modulo(ix, nx); else; exit; end if
-                end if
-      case (2); iy = iy + stp(2)
-                if (iy < 0 .or. iy >= ny) then
-                  if (par%xy_periodic) then; iy = modulo(iy, ny); else; exit; end if
-                end if
-      case (3); iz = iz + stp(3); if (iz < 0 .or. iz >= nz) exit
-      end select
-    end do
-    tau_out = tau
-  end subroutine raytrace_ion_tau_only_car
+    if (present(tau_edge_out)) tau_edge_out = tau
+  end subroutine raytrace_ion_to_edge_amr
 
   !=========================================================================
   ! MoCHII peel-off: optical depth from the photon position to the box
@@ -851,48 +557,35 @@ contains
     !--- not use it as the optical depth to the edge
     logical,           intent(out) :: complete
 
-    integer  :: il, il_new, icell, iface, inu, nstep
-    real(wp) :: x, y, z, kx, ky, kz, t_exit, tau
+    type(ray_walk_type) :: ray
+    integer  :: il, nstep
+    real(wp) :: seg, tau
 
     complete = .true.
-    if (amr_grid%car .and. trim(par%car_walk) /= 'amr') then
-       call raytrace_ion_tau_only_car(photon0, tau_out, complete)
-       return
-    end if
 
-    x  = photon0%x;    y  = photon0%y;    z  = photon0%z
-    kx = photon0%kx;   ky = photon0%ky;   kz = photon0%kz
     il  = photon0%icell_amr
-    inu = photon0%inu
     tau = 0.0_wp
     if (il <= 0) then
-      il = amr_find_leaf(x, y, z)
+      il = amr_find_leaf(photon0%x, photon0%y, photon0%z)
       if (il <= 0) then
         tau_out = 0.0_wp
         return
       end if
     end if
 
+    call ray_walk_start(ray, il, photon0%x, photon0%y, photon0%z, &
+                        photon0%kx, photon0%ky, photon0%kz)
     nstep = 0
     do
       nstep = nstep + 1
       if (nstep > MAX_WALK_STEPS) then
         slab_walk_kills = slab_walk_kills + 1;  complete = .false.;  exit
       end if
-      icell = leaf_cell(il)
-      call amr_cell_exit(icell, x, y, z, kx, ky, kz, t_exit, iface)
-      tau = tau + ion_packet_opacity(photon0, il)*t_exit
+      call ray_walk_segment(ray, seg)
+      tau = tau + ion_packet_opacity(photon0, ray%il)*seg
       if (tau >= tau_huge) exit
-      x = x + t_exit*kx
-      y = y + t_exit*ky
-      z = z + t_exit*kz
-      il_new = amr_next_leaf(icell, iface, x, y, z)
-      if (il_new <= 0 .and. par%xy_periodic) then
-        call slab_wrap_xy(iface, x, y)
-        if (iface <= 4) il_new = amr_find_leaf(x, y, z)
-      end if
-      if (il_new <= 0) exit
-      il = il_new
+      call ray_walk_cross(ray)
+      if (ray%il <= 0) exit
     end do
     tau_out = tau
   end subroutine raytrace_ion_tau_only_amr

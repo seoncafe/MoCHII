@@ -152,8 +152,7 @@ test it.  Refused are: a missing or unreadable input file or one without a
 does not fit its item (the compiler's message is printed with the line it
 names and the line before it, since Intel Fortran can name the line after
 the offending one); a string item outside its set of values --- every such
-item is checked whether or not the run reads it (\code{car\_walk},
-\code{conv\_crit}, \code{file\_format}, \code{dust\_density\_law},
+item is checked whether or not the run reads it (\code{conv\_crit}, \code{file\_format}, \code{dust\_density\_law},
 \code{amr\_type}, \code{ext\_geometry}, \code{slab\_faces},
 \code{slab\_top\_mode}, \code{slab\_bot\_mode}, \code{src\_geometry}
 in every slot, together with the items whose tables below list their
@@ -162,7 +161,8 @@ that was removed or renamed, with the replacement named
 (\code{setup.f90::refuse\_removed\_items}: \code{metal\_inner\_shell\_absorption},
 \code{additional\_line\_cooling}, \code{high\_charge\_exchange},
 \code{fe\_levels\_full} and \code{pe\_scale} on 2026-10-11, \code{case\_ab},
-\code{diffuse\_field} and \code{line\_case} on 2026-09-25), and
+\code{diffuse\_field} and \code{line\_case} on 2026-09-25,
+\code{car\_walk} on 2026-12-30), and
 \code{metal\_excitation\_model = 'extended'}; a band (\code{eion\_max})
 above the ionization potential of the last carried stage (VII) of an
 element present (lowest: Cl\,\textsc{vii}, 114.2~eV); an
@@ -234,9 +234,8 @@ parameter & default & meaning \\
 \endhead
 \bottomrule
 \endlastfoot
-\code{grid\_type} & 'car' & \code{'amr'} (octree) or \code{'car'} (single-level Cartesian, leaf list in raster order; no tree and no geometry arrays in memory --- cell centers and half-widths are computed analytically from the raster index; \code{refine\_front} unavailable).  \code{'uniform'} is accepted as an alias for \code{'car'} \\
-\code{car\_walk}  & 'dda' & car-grid traversal: \code{'dda'} (default) = dedicated incremental Amanatides--Woo walks ($t_{\rm max}$/$t_\Delta$ per axis, comparisons and additions only --- the fastest car walk); \code{'amr'} = the octree walks with integer index arithmetic replacing the neighbor table, a verification mode that is bit-identical to the single-level octree (\code{grid\_type\,=\,'amr'}) \\
-\code{amr\_file}  & ''    & generic AMR leaf file (FITS/HDF5/text): columns x, y, z, level, nH [, metallicity, xHI, ndust].  If empty, a \code{'car'} grid is built from the namelist instead (\code{'amr'} requires the file) \\
+\code{grid\_type} & 'car' & \code{'amr'} (octree) or \code{'car'} (single-level Cartesian; no tree and no geometry arrays in memory --- cell centers and half-widths are computed from the cell indices; the files list the leaves in raster order; \code{refine\_front} unavailable).  \code{'uniform'} is accepted as an alias for \code{'car'} \\
+\code{amr\_file}  & ''    & generic AMR leaf file (FITS/HDF5/text): columns x, y, z, level, nH [, metallicity, xHI, ndust].  The leaves must fill the box without overlap, in any order, with levels 0--21.  If empty, a \code{'car'} grid is built from the namelist instead (\code{'amr'} requires the file) \\
 \code{nx, ny, nz} & 1, 1, 11 & \code{'car'}-from-namelist cell counts (cubic cells required: $2\,x_{\max}/n_x = 2\,y_{\max}/n_y = 2\,z_{\max}/n_z$) \\
 \code{xmax, ymax, zmax} & 1, 1, 1 & \code{'car'}-from-namelist box half-extents [\code{distance\_unit}]; box is $[-x_{\max},x_{\max}]$ etc. \\
 \code{nH\_const} & $-1$ & if $\ge 0$, override every leaf's $n_{\rm H}$ with this uniform value [cm$^{-3}$] (both \code{'car'} and \code{'amr'}); $<0$ keeps the file/column density \\
@@ -1437,7 +1436,7 @@ directory & what it demonstrates / gate \\
 \code{g4\_tng} & Illustris-TNG post-processing demo (shadows, maps) \\
 \code{d\_dusty} & dusty Str\"omgren; scattering bracket; $T_{\rm d}$/IR \\
 \code{peel} & peel-off images vs.\ the optically thin analytic flux ($+0.017\%$); bin cubes \\
-\code{uni\_dda} & uniform grid: \code{'amr'} walk $\equiv$ octree (bit-identical); DDA walk to rounding \\
+\code{uni\_dda} & uniform grid (\code{'car'}) against the single-level octree on the same Str\"omgren sphere, leaf by leaf, to rounding \\
 \code{pdr} & FUV/PDR switches: carbon-electron shell, photoelectric $T_e$ \\
 \code{ext\_field} & isotropic external field: interior $J = J_{\rm ext}$ to 0.2\% (rec and sph) \\
 \code{multi\_src} & multiple point sources: superposition, spectrum resolution, one-file spectra \\
@@ -1458,7 +1457,7 @@ directory & what it demonstrates / gate \\
 \code{hei\_on\_the\_spot} & case-B on-the-spot He\,\textsc{i} photons: the ground-capture share $y$ against a direct quadrature, the excited exits against the cascade, the heat assembled independently, \code{solve\_ion\_cell} balances with the sources, and the Osterbrock \& Ferland $p\simeq0.96$ limit (0.966) \\
 \code{heii\_on\_the\_spot} & case-B on-the-spot He\,\textsc{ii} photons: the shares against a direct quadrature, the parts against the channel-5 luminosities, the limits with no H$^0$ or no He$^0$, the heat, the balances, and (g) the absorption limit (He/H $=0.2$: $x_{\rm HI}\approx0$, absorbed fraction $<1$, balance closed with it; He/H $=0.1$: fraction 1) \\
 \code{fuv\_stratified} & band-stratified FUV launch: the launched luminosity of each stratum, the field estimators of \code{'separate'} against \code{'proportional'} and the run without the extension over four seeds, and the Sobol ionizing stratum identical to the run without it \\
-\code{slab} & plane-parallel slab: beam transmission $e^{-\tau}$, oblique incidence, DDA against \code{'amr'} walk, tile-size independence, energy closure \\
+\code{slab} & plane-parallel slab: beam transmission $e^{-\tau}$, oblique incidence, tile-size independence, energy closure \\
 \code{continuous\_energy} & continuous packet energies: thresholds, Planck and table transport, metal coupling, bin-count, rank-count and random/Sobol independence \\
 \code{energy\_sampler} & the source samplers: tabulated and Planck inverse CDFs against analytic references, random/Sobol statistics \\
 \code{convergence} & the \code{conv\_crit = 'vol'} stopping test on synthetic histories \\

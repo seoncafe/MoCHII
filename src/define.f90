@@ -912,14 +912,6 @@ private :: c_expm1, c_log1p
      !--- band-integrated channel images are still written (derived from
      !--- the cube).
      logical            :: peel_bins    = .false.
-     !--- car-grid walk: 'dda' (default) = dedicated incremental
-     !--- Amanatides-Woo walks (tMax/tDelta for each ray, no cell-geometry
-     !--- reads in the inner loop — the natural, fastest car traversal);
-     !--- 'amr' = the octree walks with integer index arithmetic
-     !--- replacing the neighbor table, a verification mode that is
-     !--- bit-identical to the single-level octree run (the cross-check
-     !--- DDA cannot provide — it differs at rounding by design).
-     character(len=8)   :: car_walk     = 'dda'
      !--- convergence criterion: 'cell' = cell-max tests (max|dx_HII| <
      !--- gas_tol, max|dTe|/Te < gas_tol_te — stall at the front-cell MC
      !--- noise floor and at no-heating cells); 'vol' = volume-integrated
