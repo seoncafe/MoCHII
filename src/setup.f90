@@ -76,10 +76,10 @@ contains
   call MPI_COMM_SIZE(MPI_COMM_WORLD, mpar%nproc, ierr)
   call MPI_COMM_RANK(MPI_COMM_WORLD, mpar%p_rank, ierr)
 
-  !--- MoCHII grids: 'amr' (octree) or 'car' (single-level Cartesian, raster
-  !--- order; 'uniform' is accepted as a backward-compatible alias).  Either
-  !--- grid reads a leaf-list file (par%amr_file); a 'car' grid may instead be
-  !--- built from the namelist (par%nx/ny/nz + par%xmax/ymax/zmax).
+  !--- MoCHII grids: 'amr' (octree) or 'car' (uniform Cartesian; 'uniform' is
+  !--- accepted as a backward-compatible alias).  Either grid reads a leaf-list
+  !--- file (par%amr_file); a 'car' grid may instead be built from the namelist
+  !--- (par%nx/ny/nz + par%xmax/ymax/zmax).
   if (trim(par%grid_type) == 'uniform') par%grid_type = 'car'
   if (trim(par%grid_type) /= 'amr' .and. trim(par%grid_type) /= 'car' .and. par%grid_type /= 'clump') then
      call refuse_input( &
@@ -145,13 +145,6 @@ contains
            ') must be in [1, par%gas_niter-1] so the new grid is iterated '// &
            'on; par%gas_niter = '//integer_text(par%gas_niter)//'.')
      endif
-  endif
-  !--- A string item with a fixed set of values is checked against that set
-  !--- whether or not this run reads it, so a misspelled value is refused
-  !--- rather than falling through to a default branch or going unread.
-  if (trim(par%car_walk) /= 'dda' .and. trim(par%car_walk) /= 'amr') then
-     call refuse_input( &
-        'par%car_walk must be ''dda'' (default) or ''amr''.')
   endif
   if (par%restart_iteration_history .and. len_trim(par%restart_file) == 0) &
      call refuse_input('par%restart_iteration_history needs par%restart_file.')
@@ -1248,11 +1241,11 @@ contains
     !--- them (the namelist read alone would only say "unknown item").
     subroutine refuse_removed_items()
       use utility, only : refuse_input
-      integer, parameter :: NREMOVED = 9
+      integer, parameter :: NREMOVED = 10
       character(len=32), parameter :: removed(NREMOVED) = [character(len=32) :: &
          'metal_inner_shell_absorption', 'additional_line_cooling', &
          'high_charge_exchange', 'fe_levels_full', 'case_ab', &
-         'diffuse_field', 'line_case', 'pe_scale', 'dgr']
+         'diffuse_field', 'line_case', 'pe_scale', 'dgr', 'car_walk']
       character(len=200), parameter :: replacement(NREMOVED) = [character(len=200) :: &
          'removed 2026-10-11: metal absorption always sums every subshell '// &
             '(phfit2); multi-stage Auger products are the planned '// &
@@ -1273,7 +1266,9 @@ contains
             'grains of par%dust_model at the leaf''s dust opacity', &
          'renamed 2026-12-07: use par%relative_DGR, the dust-to-gas ratio '// &
             'relative to the grain model of par%cext_dust (default 1, the '// &
-            'model''s own dust)']
+            'model''s own dust)', &
+         'removed 2026-12-30: the uniform grid and the octree have one '// &
+            'ray walk, so there is nothing to select; delete the line']
       character(len=1024) :: line, packed
       integer :: unit, ios, i, j, at, nline, n
       open(newunit=unit, file=fname, status='old', action='read', iostat=ios)

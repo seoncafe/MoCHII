@@ -13,7 +13,7 @@ module cellinfo_mod
 !--- half-width. For clumps it is the sphere radius.
   use define
   use clump_mod, only : clump_at_point
-  use octree_mod, only : amr_grid, leaf_half, leaf_cx, leaf_cy, leaf_cz, &
+  use octree_mod, only : amr_grid, leaf_half, leaf_cx, leaf_cy, leaf_cz, leaf_of_row, &
                          amr_find_leaf
   implicit none
   public
@@ -66,7 +66,7 @@ contains
      n = min(leaf_part_size(1), amr_grid%nleaf-first+1)
      !$omp parallel do schedule(static) private(i)
      do i = 1, n
-        size_code(i) = leaf_extent(first+i-1)
+        size_code(i) = leaf_extent(leaf_of_row(first+i-1))
      end do
      !$omp end parallel do
      call io_write_image_part(file, [amr_grid%nleaf], [first], [n], size_code, status, exact=.true.)
@@ -91,16 +91,17 @@ contains
   type(io_file_type), intent(inout) :: file
   integer,            intent(inout) :: status
   real(kind=wp), allocatable :: center(:,:)
-  integer :: first, n, i
+  integer :: first, n, i, il
   call io_create_image(file, [amr_grid%nleaf, 3], status)
   do first = 1, amr_grid%nleaf, leaf_part_size(3)
      n = min(leaf_part_size(3), amr_grid%nleaf-first+1)
      allocate(center(n,3))
-     !$omp parallel do schedule(static) private(i)
+     !$omp parallel do schedule(static) private(i, il)
      do i = 1, n
-        center(i,1) = leaf_cx(first+i-1)
-        center(i,2) = leaf_cy(first+i-1)
-        center(i,3) = leaf_cz(first+i-1)
+        il = leaf_of_row(first+i-1)
+        center(i,1) = leaf_cx(il)
+        center(i,2) = leaf_cy(il)
+        center(i,3) = leaf_cz(il)
      end do
      !$omp end parallel do
      call io_write_image_part(file, [amr_grid%nleaf, 3], [first, 1], [n, 3], center, status, exact=.true.)

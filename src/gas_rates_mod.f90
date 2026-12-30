@@ -21,7 +21,7 @@ module gas_rates_mod
 ! J_nu(nnu, nleaf) with par%jnu_output, the energy grid, and leaf centers.
 !---------------------------------------------------------------------------
   use define
-  use octree_mod,   only : amr_grid
+  use octree_mod,   only : amr_grid, leaf_of_row
   use leaf_image_mod, only : leaf_part_size, write_leaf_array
   use cellinfo_mod, only : leaf_volume, leaf_extent, write_leaf_size, write_leaf_centers, &
                            write_medium_keywords
@@ -322,7 +322,7 @@ contains
           n = min(leaf_part_size(nnu_band), nleaf-first+1)
           !$omp parallel do schedule(static) private(i, il, inu)
           do i = 1, n
-             il = first+i-1
+             il = leaf_of_row(first+i-1)
              do inu = 1, nnu_band
                 jnu(inu,i) = jt_ion_sum(inu,il) / (fourpi * leaf_volume(il) &
                              * ion_dnu(inu) * par%distance2cm**2)
@@ -412,7 +412,11 @@ contains
             call io_create_image(file, [nleaf, LEDGER_NSRC], status)
             do first = 1, nleaf, leaf_part_size(LEDGER_NSRC)
                n = min(leaf_part_size(LEDGER_NSRC), nleaf-first+1)
-               call ion_score_ledger_leaf(ia, first, led(:,1:n))
+               !$omp parallel do schedule(static) private(i)
+               do i = 1, n
+                  call ion_score_ledger_leaf(ia, leaf_of_row(first+i-1), led(:,i))
+               end do
+               !$omp end parallel do
                call write_leaf_columns(led(:,1:n))
             end do
             call io_put_keyword(file,'EXTNAME',trim(lname(ia)), &
@@ -501,7 +505,7 @@ contains
     end if
   contains
 
-    !--- the leaves first..first+n-1 of an image (leaf, column) from values
+    !--- the rows first..first+n-1 of an image (leaf, column) from values
     !--- stored as (column, leaf)
     subroutine write_leaf_columns(rows)
       real(kind=wp), intent(in) :: rows(:,:)
@@ -536,16 +540,25 @@ contains
       do first = 1, nleaf, leaf_part_size(8)
          n = min(leaf_part_size(8), nleaf-first+1)
          allocate(ch(8,n), event(n), psi(3,n), q(3,n), nr(3,n), na(3,n), f(3,n))
-         if (ncol == 3) call diffuse_absorber_leaf(psi, q, nr, na, f, first)
+         !$omp parallel do schedule(static) private(i, il)
+         do i = 1, n
+            il = leaf_of_row(first+i-1)
+            select case (name)
+            case ('DiffuseStateLuminosity')
+               call diffuse_leaf_emission(ch(:,i:i), il)
+            case ('DiffuseExplicitLuminosity')
+               call diffuse_explicit_leaf_emission(ch(:,i:i), il)
+            case ('ReemittedLuminosity', 'GasEventAbsorption')
+               call ion_score_reemission_leaf(ch(:,i:i), event(i:i), il)
+            case default
+               call diffuse_absorber_leaf(psi(:,i:i), q(:,i:i), nr(:,i:i), na(:,i:i), f(:,i:i), il)
+            end select
+         end do
+         !$omp end parallel do
          select case (name)
-         case ('DiffuseStateLuminosity')
-            call diffuse_leaf_emission(ch, first);           call write_leaf_columns(ch)
-         case ('DiffuseExplicitLuminosity')
-            call diffuse_explicit_leaf_emission(ch, first);  call write_leaf_columns(ch)
-         case ('ReemittedLuminosity')
-            call ion_score_reemission_leaf(ch, event, first);  call write_leaf_columns(ch)
+         case ('DiffuseStateLuminosity', 'DiffuseExplicitLuminosity', 'ReemittedLuminosity')
+            call write_leaf_columns(ch)
          case ('GasEventAbsorption')
-            call ion_score_reemission_leaf(ch, event, first)
             call io_write_image_part(file, [nleaf], [first], [n], event, status)
          case ('RecombinationRate');        call write_leaf_columns(nr)
          case ('PhotoionizationRatePrev');  call write_leaf_columns(na)

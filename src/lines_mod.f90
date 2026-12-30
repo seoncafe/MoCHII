@@ -16,6 +16,7 @@ module lines_mod
   use level_population_table_mod, only : level_population_table_type, level_population_table_points, &
                                          level_population_table_build, level_populations_from_table
   use sh95_mod
+  use octree_mod, only : leaf_of_row
   use hydrogenic_recombination_mod, only : lyman_line_case
   use utility, only : abort_run
   use cell_blocks_mod, only : cell_block_count, cell_block_limits
@@ -324,7 +325,7 @@ contains
     integer, intent(inout) :: status
     integer, intent(in) :: unit
     real(kind=wp), intent(inout) :: LHb
-    integer :: series, n, il, j, k, hb, stage, ib, nblock, block_first, block_last
+    integer :: series, n, row, il, j, k, hb, stage, ib, nblock, block_first, block_last
     integer :: first, last, nmap
     integer, allocatable :: chosen(:), evaluate(:)
     real(kind=wp), allocatable :: maps(:,:), luminosity(:), part(:), wavelengths(:)
@@ -357,11 +358,12 @@ contains
        if (nmap > 0) maps = 0.0_wp
        nblock = cell_block_count(first, last, 1)
        !$omp parallel do ordered schedule(dynamic, 1) &
-       !$omp private(ib, block_first, block_last, part, il, j, k, nH, ne, T, volume, density, em)
+       !$omp private(ib, block_first, block_last, part, row, il, j, k, nH, ne, T, volume, density, em)
        do ib = 1, nblock
           call cell_block_limits(first, last, 1, ib, block_first, block_last)
           part = 0.0_wp
-          do il = block_first, block_last
+          do row = block_first, block_last
+             il = leaf_of_row(row)
              nH = gas_nH(il)
              if (nH <= 0.0_wp) cycle
              ne = gas_ne(il)
@@ -381,7 +383,7 @@ contains
                 k = evaluate(j)
                 em = density*sh95_emis(k, T, ne, series)
                 part(k) = part(k) + em*volume
-                if (j <= nmap) maps(j, il-first+1) = em
+                if (j <= nmap) maps(j, row-first+1) = em
              end do
           end do
           !--- the blocks are added in their order, whatever thread formed them
@@ -425,7 +427,7 @@ contains
     real(kind=wp), allocatable :: emc(:,:), emis(:)
     real(kind=wp) :: Lc(3), Lc_block(3), gemis(3), wlk, nHI, volume
     integer, allocatable :: chosen(:), blend(:)
-    integer :: il, k, j, ib, nblock, block_first, block_last, first, last, nmap
+    integer :: row, il, k, j, ib, nblock, block_first, block_last, first, last, nmap
     logical :: ok
 
     chosen = selected_transitions('hc_1', size(BALMER_WL), .true.)
@@ -456,11 +458,12 @@ contains
     if (nmap > 0) emc = 0.0_wp
     nblock = cell_block_count(first, last, 1)
     !$omp parallel do ordered schedule(dynamic, 1) &
-    !$omp private(ib, block_first, block_last, Lc_block, il, j, k, nHI, volume, emis, gemis)
+    !$omp private(ib, block_first, block_last, Lc_block, row, il, j, k, nHI, volume, emis, gemis)
     do ib = 1, nblock
        call cell_block_limits(first, last, 1, ib, block_first, block_last)
        Lc_block = 0.0_wp
-       do il = block_first, block_last
+       do row = block_first, block_last
+          il = leaf_of_row(row)
           nHI = gas_nH(il)*gas_xHI(il)
           if (nHI <= 1.0e-30_wp) cycle
           volume = leaf_volume(il)*par%distance2cm**3
@@ -472,7 +475,7 @@ contains
              if (j > 0) gemis(j) = gemis(j) + emis(k)
           end do
           Lc_block = Lc_block + nHI*gemis*volume
-          if (nmap > 0) emc(:, il-first+1) = nHI*gemis(chosen)
+          if (nmap > 0) emc(:, row-first+1) = nHI*gemis(chosen)
        end do
        !--- the blocks are added in their order, whatever thread formed them
        !$omp ordered
@@ -496,8 +499,9 @@ contains
   !=========================================================================
   ! Luminosities of the selected lines of one ion and, with par%emis_output,
   ! their emissivities in every leaf, (line, leaf).  The leaves are taken in
-  ! parts: a part is solved by all ranks, collected on rank 0 and written, so
-  ! that no array of all leaves is kept.  Only line_selection = 'all' keeps
+  ! parts, in the order of the rows of the file (leaf_of_row): a part is solved
+  ! by all ranks, collected on rank 0 and written, so that no array of all
+  ! leaves is kept.  Only line_selection = 'all' keeps
   ! the populations of the emitting levels and the ion density of the whole
   ! grid: the luminosities decide there which lines have a map.
   !=========================================================================
@@ -516,8 +520,8 @@ contains
     real(kind=wp), allocatable :: electron_rates(:,:), radiative_rates(:,:)
     real(kind=wp) :: nH, nHI, nion, T, ne, volume, rates_T
     integer, allocatable :: chosen(:), mapped(:), upper(:), slot(:), used_levels(:), level_slot(:)
-    integer :: n, i, k, lower, il, rank_first, stride, owned, ierr
-    integer :: first, last, first_leaf, nowned, part_size, ib, nblock, block_first, block_last
+    integer :: n, i, k, lower, row, il, rank_first, stride, owned, ierr
+    integer :: first, last, first_row, nowned, part_size, ib, nblock, block_first, block_last
     logical :: ok, save_maps, keep_populations, tabulated
     type(level_population_table_type), allocatable :: population_table
     real(kind=wp) :: T_low, T_high, ne_low, ne_high
@@ -583,18 +587,19 @@ contains
     end if
     do first = 1, gas_nleaf, part_size
        last = min(first+part_size-1, gas_nleaf)
-       call owned_leaves(rank_first, first_leaf, nowned)
+       call owned_rows(rank_first, first_row, nowned)
        if (allocated(packed)) packed = 0.0_wp
        rates_T = -1.0_wp
        nblock = cell_block_count(1, nowned, 1)
        !$omp parallel do ordered schedule(dynamic, 1) firstprivate(rates_T) &
-       !$omp private(ib, block_first, block_last, part, owned, il, nH, T, ne, nHI, nion, &
+       !$omp private(ib, block_first, block_last, part, owned, row, il, nH, T, ne, nHI, nion, &
        !$omp         volume, electron_rates, radiative_rates, pop, used_pop, emis)
        do ib = 1, nblock
           call cell_block_limits(1, nowned, 1, ib, block_first, block_last)
           part = 0.0_wp
           do owned = block_first, block_last
-             il = first_leaf + (owned-1)*stride
+             row = first_row + (owned-1)*stride
+             il = leaf_of_row(row)
              nH = gas_nH(il)
              if (nH <= 0.0_wp) cycle
              T = gas_Te(il)
@@ -622,8 +627,8 @@ contains
              emis = used_pop(slot)*einstein*energy*nion
              part = part + emis*volume
              if (keep_populations) then
-                upper_pop(:,(il-rank_first)/stride+1) = used_pop
-                ion_density((il-rank_first)/stride+1) = nion
+                upper_pop(:,(row-rank_first)/stride+1) = used_pop
+                ion_density((row-rank_first)/stride+1) = nion
              else if (save_maps) then
                 packed(:,owned) = emis
              end if
@@ -655,11 +660,11 @@ contains
        if (mpar%p_rank == 0) call io_create_image(efile, [n, gas_nleaf], status)
        do first = 1, gas_nleaf, part_size
           last = min(first+part_size-1, gas_nleaf)
-          call owned_leaves(rank_first, first_leaf, nowned)
+          call owned_rows(rank_first, first_row, nowned)
           packed = 0.0_wp
           !$omp parallel do schedule(static) private(i, owned)
           do i = 1, nowned
-             owned = (first_leaf-rank_first)/stride + i
+             owned = (first_row-rank_first)/stride + i
              if (ion_density(owned) <= 0.0_wp) cycle
              packed(:,i) = upper_pop(slot(mapped),owned)*einstein(mapped)*energy(mapped)*ion_density(owned)
           end do
@@ -690,21 +695,21 @@ contains
       !$omp end parallel do
     end subroutine gas_range
 
-    !--- the leaves of the part first..last that belong to the rank whose
-    !--- first leaf is owner: its first one there, and their number
-    subroutine owned_leaves(owner, leaf, number)
+    !--- the rows of the part first..last that the rank whose first row is
+    !--- owner solves: its first one there, and their number
+    subroutine owned_rows(owner, row, number)
       integer, intent(in)  :: owner
-      integer, intent(out) :: leaf, number
-      leaf = first + modulo(owner - first, stride)
-      number = (last - leaf + stride)/stride
-    end subroutine owned_leaves
+      integer, intent(out) :: row, number
+      row = first + modulo(owner - first, stride)
+      number = (last - row + stride)/stride
+    end subroutine owned_rows
 
-    !--- packed(line, owned leaf) of every rank, put in the order of the leaves
+    !--- packed(line, owned row) of every rank, put in the order of the rows
     !--- on rank 0 and written
     subroutine collect_and_write_part()
       real(kind=wp), allocatable :: maps(:,:), received(:,:)
       real(kind=wp) :: ignored(1)
-      integer :: counts(stride), offsets(stride), rank, leaf, number, j
+      integer :: counts(stride), offsets(stride), rank, row, number, j
       if (mpar%p_rank /= 0) then
          call MPI_GATHERV(packed, n*nowned, MPI_DOUBLE_PRECISION, ignored, counts, offsets, &
                           MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
@@ -715,7 +720,7 @@ contains
          return
       end if
       do rank = 1, stride
-         call owned_leaves(rank, leaf, number)
+         call owned_rows(rank, row, number)
          counts(rank) = n*number
          offsets(rank) = 0
          if (rank > 1) offsets(rank) = offsets(rank-1) + counts(rank-1)
@@ -724,9 +729,9 @@ contains
       call MPI_GATHERV(packed, n*nowned, MPI_DOUBLE_PRECISION, received, counts, offsets, &
                        MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
       do rank = 1, stride
-         call owned_leaves(rank, leaf, number)
+         call owned_rows(rank, row, number)
          do j = 1, number
-            maps(:,leaf-first+1+(j-1)*stride) = received(:,offsets(rank)/n+j)
+            maps(:,row-first+1+(j-1)*stride) = received(:,offsets(rank)/n+j)
          end do
       end do
       call io_write_image_part(efile, [n, gas_nleaf], [1, first], [n, last-first+1], maps, status)

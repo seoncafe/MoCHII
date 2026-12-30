@@ -614,26 +614,18 @@ contains
     integer,           intent(in)  :: ie
     real(kind=wp),     intent(out) :: g(:,:)
     integer, optional, intent(in)  :: first_leaf
-    integer :: first
+    integer :: first, il, it
+
     first = 1
     if (present(first_leaf)) first = first_leaf
-    call copy_metal_rate(ie, 0, first, g)
-  end subroutine species_photoionization_rates
-
-  !--- the photoionization (offset 0) or photoheating (offset 1) rates of
-  !--- element ie, g(transition, leaf), of the leaves from first_leaf on
-  subroutine copy_metal_rate(ie, offset, first_leaf, g)
-    integer,       intent(in)  :: ie, offset, first_leaf
-    real(kind=wp), intent(out) :: g(:,:)
-    integer :: il, it
     !$omp parallel do schedule(static) private(il, it)
     do il = 1, size(g, 2)
        do it = 1, elems(ie)%nstage-1
-          g(it,il) = metal_rate(ionization_row(it,ie)+offset,first_leaf+il-1)
+          g(it,il) = metal_rate(ionization_row(it,ie),first+il-1)
        end do
     end do
     !$omp end parallel do
-  end subroutine copy_metal_rate
+  end subroutine species_photoionization_rates
 
   !--- Stage fractions read by the packet opacity.  A vacuum leaf (n_H = 0)
   !--- carries the same convention as the written state (all in the first
@@ -2300,15 +2292,23 @@ contains
     !--- the photoionization (offset 0) or photoheating (offset 1) rates of
     !--- element ie, in parts of the leaves
     subroutine write_metal_rate(ie, offset)
+      use octree_mod, only : leaf_of_row
       integer, intent(in) :: ie, offset
       real(kind=wp), allocatable :: rate(:,:)
-      integer :: nrow, nleaf, first, n
+      integer :: nrow, nleaf, first, n, i, il, it
       nrow = elems(ie)%nstage-1;  nleaf = size(metal_rate, 2)
       allocate(rate(nrow, min(leaf_part_size(nrow), nleaf)))
       call io_create_image(file, [nrow, nleaf], status)
       do first = 1, nleaf, leaf_part_size(nrow)
          n = min(leaf_part_size(nrow), nleaf-first+1)
-         call copy_metal_rate(ie, offset, first, rate(:,1:n))
+         !$omp parallel do schedule(static) private(i, il, it)
+         do i = 1, n
+            il = leaf_of_row(first+i-1)
+            do it = 1, nrow
+               rate(it,i) = metal_rate(ionization_row(it,ie)+offset,il)
+            end do
+         end do
+         !$omp end parallel do
          call io_write_image_part(file, [nrow, nleaf], [1, first], [nrow, n], rate, status)
       end do
     end subroutine write_metal_rate

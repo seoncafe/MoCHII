@@ -145,7 +145,7 @@ Separate source/state emission and band accounting & Gross band closure plus re-
 Diffuse noise & Ordinary sample count follows absorption histories &
 Full-state explicit sample population & Remainder samples plus correlated descendants; no general noise advantage\\
 Grid & Nested Cartesian grids; cell boundaries derived from axis midpoints &
-\both{Octree leaves or dedicated Cartesian DDA; optional solution-driven refinement}\\
+\both{Octree leaves or a uniform Cartesian grid, with one ray walk; optional solution-driven refinement}\\
 MPI & Source packet division; estimator/state reductions &
 \both{Static cyclic or dynamic packet scheduling; distributed gas solves; node-shared state arrays}\\
 Random histories & Intrinsic streams reseeded from clock/rank state in driver calls &
@@ -473,11 +473,11 @@ position and indices inline (\mc{grid_mod.f90}{835--875};
 The user's RT tree replaces this code with explicit-face DDA and separate
 subgrid/multigrid routines; those added modules are not part of A.
 A rejects \code{oneD}, despite retained spherical expressions
-(\mc{set_input_mod.f90}{291--297}). B/C use octree leaves or dedicated
-Cartesian DDA and can refine from the gas solution
-(\ms{raytrace_amr.f90}{692--742,\allowbreak 764--956}; \ms{main.f90}{264--275}).
-DDA is a traversal method, not a mesh hierarchy; the distinction here is
-the actual boundary representation and connected calls.
+(\mc{set_input_mod.f90}{291--297}). B/C use octree leaves or a uniform
+Cartesian grid and can refine from the gas solution (\path{main.f90},
+\path{amr_refine_mod.f90}). One walk serves both grids: the path lengths to the
+next cell faces advance by additions, and the next leaf follows from the Morton
+number of the present one (\path{octree_mod.f90}, \code{ray\_walk\_cross}).
 
 \Source A divides packets by quotient/remainder and reduces fields
 (\mc{iteration_mod.f90}{474--496,\allowbreak 616--722,\allowbreak 848--889}).

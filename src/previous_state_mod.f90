@@ -107,15 +107,16 @@ contains
     real(kind=wp) :: saved_distance_cm
     real(kind=wp), allocatable :: g(:,:), hx(:,:), hhe1(:,:), hhe3(:,:)
     real(kind=wp), pointer, contiguous :: phi3(:)
-    !--- the previous leaf that contains the center of each new one, 0 = none;
-    !--- not allocated for the same grid, where it is the leaf itself
+    !--- the previous leaf (row of the file) that contains the center of each
+    !--- new one, 0 = none; not allocated for the same grid, whose leaves are
+    !--- taken in the order of the rows (new_leaf)
     integer, allocatable :: match(:)
     !--- what the vacuum rule reads from the previous leaves, one bit each
     integer(kind=int8), allocatable :: marks(:)
     integer, parameter :: ZERO_NH = 0, ZERO_NE = 1, POSITIVE_XHII = 2, XHI_BELOW_1 = 3, &
                           POSITIVE_XHEII = 4, POSITIVE_XHEIII = 5, XHEI_BELOW_1 = 6
     integer :: nte_replaced, first, n
-    integer :: nold, il, j, ie, nmatched, &
+    integer :: nold, i, il, j, ie, nmatched, &
                nunmatched_gas, ierr, nst, nneutral
     logical :: have(8), have_xhii, have_xheiii, have_phi3, have_nh, same_grid
     logical :: restored_rates(n_elements)
@@ -149,9 +150,10 @@ contains
           call match_geometry()
        end if
        nmatched = 0;  nunmatched_gas = 0
-       !$omp parallel do schedule(static) private(il, j) reduction(+:nmatched,nunmatched_gas)
-       do il = 1, gas_nleaf
-          j = previous_leaf(il)
+       !$omp parallel do schedule(static) private(i, il, j) reduction(+:nmatched,nunmatched_gas)
+       do i = 1, gas_nleaf
+          il = new_leaf(i)
+          j  = previous_leaf(i)
           if (j > 0) then
              nmatched = nmatched + 1
           else if (gas_nH(il) > 0.0_wp) then
@@ -162,9 +164,10 @@ contains
        !--- unmatched leaves keep the values they have
        call read_previous_state()
        nneutral = 0
-       !$omp parallel do schedule(static) private(il) reduction(+:nneutral)
-       do il = 1, gas_nleaf
-          if (previous_leaf(il) <= 0) cycle
+       !$omp parallel do schedule(static) private(i, il) reduction(+:nneutral)
+       do i = 1, gas_nleaf
+          if (previous_leaf(i) <= 0) cycle
+          il = new_leaf(i)
           if (.not. have_xhii)   gas_xHII(il)   = 1.0_wp - gas_xHI(il)
           if (.not. have_xheiii) gas_xHeIII(il) = max(0.0_wp, 1.0_wp - (gas_xHeI(il) + gas_xHeII(il)))
           !--- neutral gas stored with n_e <= 0: the ion balance's floor
@@ -404,17 +407,17 @@ contains
       call io_close(file, status)
     end subroutine survey_previous_state
 
-    !--- same_grid: every leaf of the file has the center (naxis = 3) or the
-    !--- size (naxis = 1) of the leaf of this run with the same index, to 1e-6
-    !--- of the size
+    !--- same_grid: every row of the file has the center (naxis = 3) or the
+    !--- size (naxis = 1) of the leaf that this run writes in the same row, to
+    !--- 1e-6 of the size
     subroutine compare_geometry(file, naxis)
-      use octree_mod,   only : leaf_cx, leaf_cy, leaf_cz
+      use octree_mod,   only : leaf_cx, leaf_cy, leaf_cz, leaf_of_row
       use cellinfo_mod, only : leaf_extent
       type(io_file_type), intent(in) :: file
       integer,            intent(in) :: naxis
       real(kind=wp), allocatable :: part(:,:)
       real(kind=wp) :: here(3)
-      integer :: start, m, i, status
+      integer :: start, m, i, il
       logical :: same
       if (nold /= gas_nleaf) same_grid = .false.
       if (.not. same_grid) return
@@ -422,14 +425,15 @@ contains
          m = min(leaf_part_size(naxis), nold-start+1)
          call read_geometry(file, naxis, start, m, part)
          same = .true.
-         !$omp parallel do schedule(static) private(i, here) reduction(.and.:same)
+         !$omp parallel do schedule(static) private(i, il, here) reduction(.and.:same)
          do i = 1, m
+            il = leaf_of_row(start+i-1)
             if (naxis == 3) then
-               here = [leaf_cx(start+i-1), leaf_cy(start+i-1), leaf_cz(start+i-1)]
+               here = [leaf_cx(il), leaf_cy(il), leaf_cz(il)]
             else
-               here = leaf_extent(start+i-1)
+               here = leaf_extent(il)
             end if
-            same = same .and. all(abs(part(i,:) - here(1:naxis)) <= 1.0e-6_wp*leaf_extent(start+i-1))
+            same = same .and. all(abs(part(i,:) - here(1:naxis)) <= 1.0e-6_wp*leaf_extent(il))
          end do
          !$omp end parallel do
          same_grid = same
@@ -481,17 +485,27 @@ contains
       end do
     end subroutine mark_leaves
 
-    !--- the previous leaf whose state new leaf il takes, or 0.  A previous
-    !--- vacuum leaf carries no state for new gas (see the header: stored
-    !--- n_H = 0, or without n_H, n_e <= 0 with ionized fractions)
-    integer function previous_leaf(il) result(j)
-      integer, intent(in) :: il
+    !--- the new leaf i, counted for the same grid in the order of the rows of
+    !--- the file
+    integer function new_leaf(i) result(il)
+      use octree_mod, only : leaf_of_row
+      integer, intent(in) :: i
+      il = i
+      if (same_grid) il = leaf_of_row(i)
+    end function new_leaf
+
+    !--- the previous leaf whose state new leaf i (counted as in new_leaf)
+    !--- takes, or 0.  A previous vacuum leaf carries no state for new gas (see
+    !--- the header: stored n_H = 0, or without n_H, n_e <= 0 with ionized
+    !--- fractions)
+    integer function previous_leaf(i) result(j)
+      integer, intent(in) :: i
       if (same_grid) then
-         j = il
+         j = i
       else
-         j = match(il)
+         j = match(i)
       end if
-      if (j > 0 .and. gas_nH(il) > 0.0_wp) then
+      if (j > 0 .and. gas_nH(new_leaf(i)) > 0.0_wp) then
          if (previous_vacuum(marks(j))) j = 0
       end if
     end function previous_leaf
@@ -576,8 +590,9 @@ contains
       call io_close(file, status)
     end subroutine read_previous_state
 
-    !--- the new leaves that a part of the previous ones (start, m leaves) can
-    !--- fill: the same ones for the same grid, else any
+    !--- the new leaves (counted as in new_leaf) that a part of the previous
+    !--- ones (start, m leaves) can fill: the same ones for the same grid,
+    !--- else any
     pure subroutine leaves_to_fill(start, m, il1, il2)
       integer, intent(in)  :: start, m
       integer, intent(out) :: il1, il2
@@ -603,7 +618,7 @@ contains
          !$omp parallel do schedule(static) private(i, k)
          do i = il1, il2
             k = previous_leaf(i) - start + 1
-            if (k >= 1 .and. k <= m) values(i) = part(k)
+            if (k >= 1 .and. k <= m) values(new_leaf(i)) = part(k)
          end do
          !$omp end parallel do
       end do
@@ -615,7 +630,7 @@ contains
       character(len=*),   intent(in) :: extname
       integer,            intent(in) :: ke, n1, n2
       real(kind=wp), allocatable :: part(:,:)
-      integer :: start, m, i, k, il1, il2, status
+      integer :: start, m, i, il, k, il1, il2, status
       logical :: left_out
       if (n2 /= nold) call abort_run('restart_file: the arrays of '//trim(fname)// &
          ' differ in their number of leaves ('//trim(extname)//')')
@@ -628,12 +643,13 @@ contains
          call io_read_image_part(file, [n1, nold], [1, start], [n1, m], part, status)
          call check_read(status, extname)
          call leaves_to_fill(start, m, il1, il2)
-         !$omp parallel do schedule(static) private(i, k) reduction(.or.:left_out)
+         !$omp parallel do schedule(static) private(i, il, k) reduction(.or.:left_out)
          do i = il1, il2
             k = previous_leaf(i) - start + 1
             if (k < 1 .or. k > m) cycle
-            call species_set_leaf_photoionization_rates(ke, i, part(:,k))
-            if (gas_nH(i) > 0.0_wp) left_out = left_out .or. any(part(elem_nstage(ke):n1,k) > 0.0_wp)
+            il = new_leaf(i)
+            call species_set_leaf_photoionization_rates(ke, il, part(:,k))
+            if (gas_nH(il) > 0.0_wp) left_out = left_out .or. any(part(elem_nstage(ke):n1,k) > 0.0_wp)
          end do
          !$omp end parallel do
       end do

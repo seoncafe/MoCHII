@@ -566,18 +566,14 @@ contains
        + real(sum(kap), ENERGY_ACC_WP)*real(photon%ionphys%energy_eV*ev2erg, ENERGY_ACC_WP)
   end subroutine ledger_score
 
-  !--- photons/s absorbed by absorber ia (1 H0, 2 He0, 3 He+), out(source,
-  !--- leaf) for the leaves from first_leaf on, after ion_score_reduce
+  !--- photons/s absorbed in leaf il by absorber ia (1 H0, 2 He0, 3 He+),
+  !--- out(source), after ion_score_reduce
   ! Reduced leaf ledger values are valid on world rank 0 only.
-  subroutine ion_score_ledger_leaf(ia, first_leaf, out)
-    integer,       intent(in)  :: ia, first_leaf
-    real(kind=wp), intent(out) :: out(0:,:)
-    integer :: il
-    !$omp parallel do schedule(static)
-    do il = 1, size(out,2)
-       out(:,il) = ledger_leaf(ia,:,first_leaf+il-1)
-    end do
-    !$omp end parallel do
+  subroutine ion_score_ledger_leaf(ia, il, out)
+    integer,       intent(in)  :: ia, il
+    real(kind=wp), intent(out) :: out(0:)
+
+    out = ledger_leaf(ia,:,il)
   end subroutine ion_score_ledger_leaf
 
   !--- one launched packet at its edge walk: the direct split of its

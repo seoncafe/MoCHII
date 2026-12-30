@@ -103,7 +103,7 @@ module hei_metastable_mod
   use utility, only : abort_run
   use define
   use grid_array_mod, only : allocate_grid_array, free_grid_array
-  use octree_mod,   only : amr_grid, leaf_cx, leaf_cy, leaf_cz
+  use octree_mod,   only : amr_grid, leaf_cx, leaf_cy, leaf_cz, leaf_of_row
   use cellinfo_mod, only : write_leaf_size, write_leaf_centers, write_medium_keywords
   use photo_xsec,   only : sigma_vfky96
   implicit none
@@ -590,7 +590,7 @@ contains
          n = min(leaf_part_size(1), nleaf-first+1)
          !$omp parallel do schedule(static) private(i, il, nH, r)
          do i = 1, n
-            il = first+i-1
+            il = leaf_of_row(first+i-1)
             select case (name)
             case ('n_2s3')
                nH = gas_nH(il)

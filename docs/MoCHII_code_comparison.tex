@@ -69,7 +69,7 @@ posed.
 The comparison rests on connected execution paths and quantitative tests
 rather than on routine names.  \MoCHII{} is strongest as a modern
 three-dimensional transport and synthetic-observation engine: octree AMR, an
-analytic absorption estimator, a dedicated Cartesian DDA backend,
+analytic absorption estimator, a Cartesian grid without a tree,
 solution-driven ionization-front refinement, dust absorption and scattering,
 stochastic dust/PAH emission, and observer peel-off imaging; and it is the
 only code here whose thermal balance and emergent line list come from the
@@ -733,7 +733,7 @@ energy, rates scored at the packet energy; $J_\nu$ tally on request \\
 
 Grid & Uniform Cartesian, size compiled in; analytic density only & Cartesian
 / octree AMR / Voronoi / subgrid & AMR in 1D, 2D or 3D, cylindrical option &
-Octree AMR or raster Cartesian with a DDA walk \\
+Octree AMR or uniform Cartesian without a tree; leaves in Morton order \\
 
 Solution-driven refinement & none & opacity or O\,\textsc{i} criterion;
 no coarsening & $x_{\rm HI}$ gradient across faces & $x_{\rm HI}$ front flags
@@ -1203,13 +1203,15 @@ clump skins and distributed fronts in turbulent media, not merely the
 source position.
 
 For problems that truly require a uniform mesh, \MoCHII{} also has a
-raster-indexed Cartesian backend.  It allocates no octree topology,
-neighbor table, center array, or leaf maps.  The dedicated incremental
-Amanatides--Woo DDA precomputes $t_{\max}$ and $t_\Delta$ per ray and
-advances by comparisons and additions.  In the recorded Str\"omgren test
-it was twice as fast as the octree traversal, while matching the solution
-to rounding.  At $512^3$, omitting the tree and geometry arrays saves
-approximately 10 GB before physical fields are counted.
+uniform Cartesian grid.  It allocates no octree topology,
+neighbor table, center array, or leaf maps.  The octree and the
+Cartesian grid share one ray walk: the path lengths to the next faces
+advance by additions as in Amanatides and Woo (1987), and the next leaf
+follows from the Morton number of the present one, so that inside a
+region of equal cells no table is read.  The two grids give the same
+solution to rounding and take the same time for each cell crossed
+(\code{MoCHII\_physics.pdf}, section on Cartesian grids).  At $512^3$, omitting the tree and geometry arrays saves
+approximately 15 GB before physical fields are counted.
 
 \subsection{MPI decomposition and scaling trade-offs}
 
@@ -1874,8 +1876,8 @@ gas state:
 \begin{enumerate}[leftmargin=2em]
 \item Gas and dust compete for ionizing photons using absorption cross
   sections evaluated at each packet's photon energy.  The dusty Str\"omgren gate reproduces the
-  one-dimensional radius to $+0.69\%$ and the classic radius reduction
-  $R/R_0=0.735$.
+  one-dimensional radius to $+0.73\%$ and the classic radius reduction
+  $R/R_0=0.721$.
 \item With scattering enabled, the extinction includes the dust scattering
   coefficient, a forced first event is sampled, and the packet follows an
   HG direction with an albedo weight.  The dusty-sphere result lies between
@@ -2987,7 +2989,7 @@ replacement of either code.
   the \MoCHII{} data files should retain explicit provenance and ion-by-ion
   gates.
 \item \textbf{Retain the present transport architecture.}  The octree,
-  analytic estimator, Cartesian DDA, continuous photon-energy sampling, and
+  analytic estimator, ray walk, continuous photon-energy sampling, and
   peel-off layer are major advantages and should not be replaced by the legacy
   \Mthree{} packet synchronization model.
 \item \textbf{Use \Mappings{} as the differential microphysics oracle.}

@@ -140,7 +140,7 @@ infrared dust/PAH spectrum.
 - **Grids**: adaptive octree read from a generic AMR file (RAMSES /
   Illustris-TNG converters available), with optional solution-driven
   re-refinement at the ionization front; or a uniform Cartesian grid
-  (raster storage, integer-arithmetic traversal, no tree in memory) built
+  (no tree in memory; the octree and this grid share one ray walk) built
   from the namelist, from a leaf list, or from a 3D density cube
   (`density_file`, FITS/HDF5) read directly onto the grid.
 - **Clump medium** (`grid_type='clump'`): a sphere of non-overlapping
@@ -233,4 +233,4 @@ Kwang-Il Seon (KASI / UST)
 
 ---
 
-Last updated: 2026-12-27 16:02 KST
+Last updated: 2026-12-30 13:47 KST
