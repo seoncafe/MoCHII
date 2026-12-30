@@ -35,7 +35,6 @@ module thermal_mod
   use ion_score_mod,   only : band_path_luminosity
   use cooling_mod,     only : cooling_total
   use utility,         only : abort_run
-  use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
   implicit none
   private
 
@@ -276,6 +275,7 @@ contains
     !--- first and largest step of the bracket search in ln T
     real(kind=wp), parameter :: LNT_FIRST_STEP = 0.05_wp, LNT_MAX_STEP = 0.1_wp
     real(kind=wp) :: h_star, h_ots, tau_leaf, flag_local(8), flag_host(8)
+    real(kind=wp) :: t_last       ! the trial temperature that xHI .. ne belong to
     real(kind=wp) :: gterm(3), grain_local(4), grain_host(4)
     real(kind=wp), parameter :: E_HEII_LYA = 40.813_wp, TAU_THIN = 1.0e-2_wp
     logical :: caseA, at_te_max
@@ -336,7 +336,8 @@ contains
        !--- clamps T exactly at that bound.
        t0 = min(max(gas_Te(il), par%te_min), par%te_max)
        call net_rate(il, t0, caseA, xHI, xHII, xHeI, xHeII, xHeIII, ne, net_lo, &
-                     ionization_settled=trial_settled)
+                     h_star, h_ots, gterm, trial_settled)
+       t_last = t0
        call check_trial(il, t0, net_lo, trial_settled)
        at_te_max = .false.
        bracketed = .false.
@@ -356,7 +357,8 @@ contains
              if (tb == ta) exit                     ! already at the bound
              ub = log(tb)
              call net_rate(il, tb, caseA, xHI, xHII, xHeI, xHeII, xHeIII, ne, fb, &
-                           ionization_settled=trial_settled)
+                           h_star, h_ots, gterm, trial_settled)
+             t_last = tb
              call check_trial(il, tb, fb, trial_settled)
              if (fb == 0.0_wp .or. (fb > 0.0_wp .neqv. fa > 0.0_wp)) then
                 bracketed = .true.
@@ -417,17 +419,23 @@ contains
              else
                 ub = ub + sign(tol1, um)
              end if
-             call net_rate(il, exp(ub), caseA, xHI, xHII, xHeI, xHeII, xHeIII, ne, fb, &
-                           ionization_settled=trial_settled)
-             call check_trial(il, exp(ub), fb, trial_settled)
+             t_last = exp(ub)
+             call net_rate(il, t_last, caseA, xHI, xHII, xHeI, xHeII, xHeIII, ne, fb, &
+                           h_star, h_ots, gterm, trial_settled)
+             call check_trial(il, t_last, fb, trial_settled)
           end do
           if (.not. root_found) flag_local(6) = flag_local(6) + 1.0_wp
           te = exp(ub)
           end if
        end if
-       !--- final consistent state at te.
-       call net_rate(il, te, caseA, xHI, xHII, xHeI, xHeII, xHeIII, ne, net_mid, &
-                     h_star, h_ots, gterm, ion_settled)
+       !--- final consistent state at te, unless the last trial left it (an
+       !--- unsettled trial goes on from its last iterate)
+       if (te == t_last .and. trial_settled) then
+          ion_settled = trial_settled
+       else
+          call net_rate(il, te, caseA, xHI, xHII, xHeI, xHeII, xHeIII, ne, net_mid, &
+                        h_star, h_ots, gterm, ion_settled)
+       end if
        if (.not. ion_settled) flag_local(7) = flag_local(7) + 1.0_wp
        vol = (2.0_wp*leaf_half(il))**3
        grain_local(1) = grain_local(1) + vol*h_star
@@ -540,12 +548,12 @@ contains
           ' search reached its 100-step cap: ', nint(flag_host(6))
        if (flag_host(8) > 0.0_wp) write(*,'(a,i0)') &
           '                  WARNING: trial temperatures of the root search'// &
-          ' whose ionization fixed point did not meet its tests in 200'// &
+          ' whose ionization fixed point did not meet its tests in 400'// &
           ' iterations (their H - C sign comes from the last iterate): ', &
           nint(flag_host(8), kind=int64)
        if (flag_host(7) > 0.0_wp) write(*,'(a,i0)') &
           '                  WARNING: leaves where the ionization fixed point'// &
-          ' at the solved temperature did not meet its tests in 200'// &
+          ' at the solved temperature did not meet its tests in 400'// &
           ' iterations (the last iterate is written): ', nint(flag_host(7))
        if (flag_host(2) > 0.0_wp) write(*,'(a,f9.1,a,i0,a,es9.2,a)') &
           '                  NOTE: leaves at te_max = ', par%te_max, &
@@ -606,7 +614,7 @@ contains
       real(kind=wp), intent(in) :: T, net
       logical,       intent(in) :: settled
       character(len=160) :: msg
-      if (.not. ieee_is_finite(net)) then
+      if (.not. finite_number(net)) then
          write(msg,'(a,i0,a,es12.5,a)') 'gas_thermal_update: nonfinite heating - cooling in leaf ', &
               il, ' at T = ', T, ' K'
          call abort_run(trim(msg))

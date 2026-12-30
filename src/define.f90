@@ -1565,4 +1565,16 @@ contains
   logical function dust_opacity_used() result(used)
     used = par%ion_add_dust
   end function dust_opacity_used
+
+  !--- x is neither an infinity nor a NaN, from the bits of its exponent
+  !--- field: independent of what the floating-point model of the compiler
+  !--- assumes about them, and inlined in the loops that test every element
+  !--- (ieee_is_finite is a library call).
+  elemental logical function finite_number(x)
+    use, intrinsic :: iso_fortran_env, only : int64
+    real(kind=wp), intent(in) :: x
+    integer(kind=int64), parameter :: EXPONENT_BITS = int(z'7FF0000000000000', int64)
+    finite_number = iand(transfer(x, 0_int64), EXPONENT_BITS) /= EXPONENT_BITS
+  end function finite_number
+
 end module define

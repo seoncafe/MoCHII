@@ -821,25 +821,27 @@ bistable leaves (two crossings closer than about $10\%$ in $T$ can be
 stepped over). If no sign change is reached before \code{te\_min} or
 \code{te\_max}, $T$ is clamped exactly at that bound; otherwise Brent's
 method (Brent 1973, ch.\ 4) refines the bracket to $10^{-5}$ in $\ln T$
-(up to 100 iterations), followed by a fresh ionization evaluation at the
-selected temperature. Warnings count leaves where Brent's refinement
+(up to 100 iterations), followed by an ionization evaluation at the
+selected temperature unless a settled last trial was there. Warnings count leaves where Brent's refinement
 reached its 100-step cap and trial or final states whose ionization
-fixed point did not meet its tests in 200 iterations; a nonfinite heating
+fixed point did not settle; a nonfinite heating
 minus cooling aborts the run with the leaf index. There is no separate
 normalized heat/cool residual acceptance test (\ms{define.f90}{1280--1283};
 \ms{thermal_mod.f90}{314--422, 577--590}). A small
 outer temperature step at a clamped bound does not certify an
 unconstrained thermal root.
 
-\Source Its ion/electron-density loop allows 200 iterations, mixing the
-new charge density halfway toward the old value with a $10^{-30}n_H$
-floor. It requires $|\Delta n_e|\leq10^{-10}n_e$ and, for enabled coupled
+\Source Its ion/electron-density loop moves $n_e$ by a share of the distance to
+the electron density of the solved state. The share follows from the slope of
+the last two iterations; a cell not settled in 40 iterations starts again with
+the share 1/2 for 200 iterations and 1/4 for 200 more, and secondary
+ionization or on-the-spot helium photons use 1/2 from the start. The density
+has a $10^{-30}n_H$ floor. It requires $|\Delta n_e|\leq2\times10^{-10}n_e$ and, for enabled coupled
 processes, the corresponding small hydrogen/helium-fraction changes.
 The optional subsequent metal charge-neutrality update also uses at
-most 200 half-damped iterations with the density criterion
-(\ms{ion_balance_mod.f90}{266,\allowbreak 416--452,\allowbreak 459--465,\allowbreak 971--989}). Cap exhaustion
-returns the last iterate without a dedicated warning/abort or failure
-flag. The separate hydrogen balance root has its own residual and
+most 200 of the same steps with the density criterion
+(\ms{ion_balance_mod.f90}{288--460,\allowbreak 1052--1061,\allowbreak 1020--1043}). Cap exhaustion
+returns the last iterate; the temperature solve counts such cells in its warnings. The separate hydrogen balance root has its own residual and
 bracket limits (\ms{ion_balance_mod.f90}{838--902}). None is the same as
 \code{gas\_tol}, and there is no MoCHII input named \code{maxinneriter}
 in the inspected source.
