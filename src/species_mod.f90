@@ -25,8 +25,8 @@ module species_mod
 !     n_i (Gamma_i + C_i n_e + k_CXI n_HII) =
 !     n_{i+1} (alpha_{i+1} n_e + k_CXR n_HI)
 ! gives the stage fractions (ion_stage_equilibrium_mod::adjacent_ion_fractions).
-! Metal Gamma_i per leaf are bin sums over the ionizing-band J tally with
-! the element cross sections (computed once per iteration, all leaves).
+! Metal Gamma_i per leaf are path estimators scored at the energy of each
+! packet (ion_score_mod), not sums over the bins of the J tally.
 !
 ! Line cooling: each (element, stage) with an atom in the selected excitation
 ! model, data/atomic/excitation/<par%metal_excitation_model>/nlevel_<el>_<i>.txt
