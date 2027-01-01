@@ -4816,10 +4816,24 @@ exact by construction:
   1201-point DustEM grid, $10^{-3}$--$10^{4}\,\mu$m.  The whole transported
   band falls on the grid either way, with or without
   \code{par\%ion\_add\_dust}, so the grains absorb it with their own cross
-  sections at their own wavelengths and no part of $J$ has to be deposited into
-  the shortest SEDust bin.  (While the astrodust grid stopped at the Lyman
-  limit, an emission-only run did exactly that: energy-conserving, but it
-  underestimated the hardness of the stochastic temperature spikes.)  SEDust then
+  sections at their own wavelengths.  The energy of every band bin is
+  conserved in the conversion.  SEDust sums a field over its wavelengths
+  $\lambda_k$ by the trapezoid rule in $\ln\lambda$, so $\lambda_k$ stands for
+  the interval between its geometric means with the two neighboring
+  wavelengths, of width $w_k = \lambda_k
+  \ln(\lambda_{k+1}/\lambda_{k-1})/2$.  With $J_\nu$ constant within band bin
+  $b$, which is all the tally gives,
+  \begin{equation}
+  J_\lambda(\lambda_k) = \frac{1}{w_k}\sum_b f_{kb}\,(J_\nu\Delta\nu)_b ,
+  \end{equation}
+  where $f_{kb}$ is the fraction of the frequency range of bin $b$ that lies in
+  the interval of $\lambda_k$ (\code{band\_shares\_of\_sed\_grid}).  The sum
+  over $k$ of $J_\lambda(\lambda_k)\,w_k$ is the energy of the band whatever
+  the widths of the bins, which include narrow ones between two ionization
+  thresholds.  For a 40~kK blackbody in 40 bins the power absorbed by the
+  astrodust grains on this grid agrees with the integral over the bins within
+  $4{\times}10^{-4}$, for the whole band and for its parts below and above
+  13.6~eV.  SEDust then
   returns the emission spectrum of the grain population in this field:
   equilibrium large grains plus the full temperature-distribution solve
   for small grains and PAHs.  The emission of the
@@ -4852,17 +4866,13 @@ exact by construction:
   deliberately one-sided: both refinement loops expand a window whose top bin
   is still populated, so an underestimate costs iterations and is recovered,
   while their contraction is guarded and capped.
-\item \textbf{One CMB temperature.}  The net cooling of a grain is
-  $\kappa B(T_{\rm d}) - \kappa_{\rm CMB}$, the second term being $C_{\rm
-  abs}$ integrated against a CMB blackbody, and it is what keeps a grain from
-  cooling below its surroundings.  That temperature is now taken from
-  \code{radfield::cmb\_temperature()} --- 2.725~K, the same value
-  \code{J\_Mathis} puts into the field the grains absorb --- instead of a
-  hard-coded 2.9~K in the cooling term alone.  While the two differed, the
-  solver held grains up against photons the field never supplied.  Setting
-  \code{use\_mathis\_corrected = .false.} recovers the literal Mathis (1983)
-  2.9~K together with that paper's 4000~K dilution factor, so the pair moves
-  together.
+\item \textbf{Cooling and the CMB.}  The cooling rate of a grain is its full
+  emission, $4\pi\,\kappa B(T_{\rm d})$, and everything that heats it is in
+  $J_\lambda$.  The field MoCHII hands over is that of the transported band and
+  carries no CMB, so a grain is not held at the CMB temperature.  This is
+  negligible next to an ionizing source: a term for the CMB above 1~mm in the
+  cooling changes the spectrum by at most $3{\times}10^{-6}$ of its peak
+  for fields of 1--100 times the local interstellar field.
 \item \textbf{Normalization from the transport.}  The SEDust spectrum
   is used only as a shape: each leaf's emission is normalized to its
   absorbed power ${\rm Heat\_dust}\cdot V$ from the Monte Carlo tally
