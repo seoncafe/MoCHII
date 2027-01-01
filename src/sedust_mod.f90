@@ -16,13 +16,14 @@ module sedust_mod
 ! holds while the nebula is optically thin to its own infrared.
 !
 ! Field mapping: the band covers lambda = 1.24/E_max ... 1.24/E_min um.
-! With par%ion_add_dust the shared grain model (grain_model_mod) is built
-! down to 1.24/eion_max, so the whole EUV band falls on the model grid and
-! the grains absorb it with their own cross sections.  In an emission-only
-! run (ion_add_dust off) the model keeps its native grid, which starts at
-! ~0.0912 um, and the EUV part of J below that minimum is deposited
-! energy-conservingly into the shortest SEDust bin (the stochastic spike
-! hardness is slightly underestimated there — documented approximation).
+! J_nu is constant within each band bin, which is what the tally gives, and a
+! SEDust wavelength takes the mean of J_lambda over the interval it stands for
+! in SEDust's trapezoid sum in ln lambda (band_shares_of_sed_grid).  The energy
+! of each bin is conserved, whatever its width, and no photon crosses the edge
+! of a bin by more than half a step of the SEDust grid.
+! The shared grain model (grain_model_mod) is always built with its extreme
+! ultraviolet part (include_euv), so the whole band falls on the model grid
+! and the grains absorb it with their own cross sections.
 !
 ! par%sed_data_dir names the one SEDust data directory the model is built
 ! from -- its optics product, the size distribution, the dielectric functions
@@ -67,12 +68,15 @@ module sedust_mod
   !--- index of the model's 'PAH' output channel (0 = a model without PAHs),
   !--- which a leaf weights by its own PAH share.
   integer                    :: ipah_chan = 0
-  !--- scratch of one leaf's solve, allocated once: the band-bin wavelengths
-  !--- and J_lambda, the same field mapped onto the SEDust grid, the emitted
-  !--- lambda I_lambda and its split into channels.
-  real(kind=wp), allocatable :: lam_b(:), Jlam_b(:), Jsed(:), lamI(:)
+  !--- overlaps of the band bins with the intervals of the SEDust wavelengths
+  !--- (band_shares_of_sed_grid): wavelength, bin, and the share of the bin's
+  !--- energy, divided by the width of the interval [1/m, cgs -> SI included]
+  integer,       allocatable :: share_wave(:), share_bin(:)
+  real(kind=wp), allocatable :: share_weight(:)
+  !--- scratch of one leaf's solve, allocated once: its field on the SEDust
+  !--- grid, the emitted lambda I_lambda and its split into channels.
+  real(kind=wp), allocatable :: Jsed(:), lamI(:)
   real(kind=wp), allocatable :: lamI_ch(:,:)
-  real(kind=wp)              :: dlam1 = 0.0_wp
 
   !--- Stored leaf spectra (see the module header).  Leaves are divided
   !--- cyclically by world rank, il = p_rank+1, p_rank+1+nproc, ..., in both
@@ -92,9 +96,7 @@ contains
 
   !=========================================================================
   subroutine sedust_setup()
-    use ion_band_mod, only : ion_e, nnu_band
     implicit none
-    integer :: b
 
     !--- idempotent: the emission transport builds the model before the
     !--- output pass asks for it again.
@@ -106,12 +108,8 @@ contains
     nl_sed  = dust_nlam(dmodel)
     lam_sed = dust_lambda(dmodel)
 
-    allocate(lam_b(nnu_band), Jlam_b(nnu_band))
     allocate(Jsed(nl_sed), lamI(nl_sed))
-    do b = 1, nnu_band
-       lam_b(b) = hc_eVum/ion_e(b)          ! um (descending in b)
-    end do
-    dlam1 = lam_sed(2) - lam_sed(1)
+    call band_shares_of_sed_grid()
 
     !--- the model's 'PAH' output channel (SEDust pah_channel).
     ipah_chan = dmodel%pah_channel
@@ -263,43 +261,23 @@ contains
   subroutine solve_leaf_spectrum(il, pdf, esum)
     use octree_mod,      only : leaf_half
     use jtally_mod,      only : jt_ion_sum
-    use ion_band_mod,    only : ion_dnu, nnu_band
     use physics_amr_mod, only : dust_leaf_grain_mix
     implicit none
     integer,       intent(in)  :: il
     real(kind=wp), intent(out) :: pdf(:), esum
-    real(kind=wp) :: vol, extra, s_np, s_pah
-    integer :: b, k
+    real(kind=wp) :: leaf_volume, s_np, s_pah
+    integer :: j, k
 
     pdf  = 0.0_wp
     esum = 0.0_wp
-    vol  = (2.0_wp*leaf_half(il)*par%distance2cm)**3
-    !--- J_lambda [SI, W/m^2/sr/m] of this leaf on the band bins.
-    do b = 1, nnu_band
-       !--- J_nu = jt/(4 pi V_code d_cm^2 dnu); J_lambda = J_nu c/lambda^2
-       Jlam_b(b) = jt_ion_sum(b,il)/(fourpi*(vol/par%distance2cm**3) &
-                   *par%distance2cm**2*ion_dnu(b)) &
-                   * (2.99792458e14_wp/lam_b(b)**2)      ! cgs per um
-       Jlam_b(b) = Jlam_b(b)*1.0e3_wp                     ! -> SI per m
-    end do
-    !--- map onto the SEDust grid: interpolate inside the overlap,
-    !--- deposit the below-grid EUV energy into the first bin.
+    leaf_volume = (2.0_wp*leaf_half(il))**3                  ! code units
+    !--- J_lambda [SI, W/m^2/sr/m] of this leaf on the SEDust grid
     Jsed = 0.0_wp
-    extra = 0.0_wp
-    do b = 1, nnu_band
-       if (lam_b(b) < lam_sed(1)) then
-          !--- energy flux of this bin [SI]: J_lambda dlambda with
-          !--- dlambda = lambda^2 dnu / c
-          extra = extra + Jlam_b(b)*(lam_b(b)**2*ion_dnu(b) &
-                  /2.99792458e14_wp)*1.0e-6_wp            ! m
-       end if
+    do j = 1, size(share_wave)
+       Jsed(share_wave(j)) = Jsed(share_wave(j)) &
+                             + share_weight(j)*jt_ion_sum(share_bin(j), il)
     end do
-    do k = 1, nl_sed
-       if (lam_sed(k) > lam_b(1)) exit                    ! beyond band max
-       if (lam_sed(k) < lam_b(nnu_band)) cycle         ! below band min handled above
-       Jsed(k) = interp_band(lam_b, Jlam_b, lam_sed(k))
-    end do
-    Jsed(1) = Jsed(1) + extra/(dlam1*1.0e-6_wp)
+    Jsed = Jsed/(fourpi*leaf_volume*par%distance2cm**2)
     !--- SEDust emission shape, normalized to the absorbed power.  Under the
     !--- laursen09 laws the leaf's non-PAH and PAH grains enter in its own
     !--- proportion (physics_amr_mod::dust_leaf_grain_mix):
@@ -400,8 +378,7 @@ contains
        open(newunit=unit, file=trim(outname), status='replace')
        write(unit,'(a)') '# MoCHII stochastic dust emission (SEDust '// &
           'shape x locally absorbed power; optically thin in the IR)'
-       write(unit,'(3a)') '# model: ', trim(dmodel%name), &
-          '; EUV J below the SEDust grid minimum deposited in the first bin'
+       write(unit,'(2a)') '# model: ', trim(dmodel%name)
        write(unit,'(a,es14.6,a)') '# integral L_lambda dlambda = ', esum, &
           ' erg/s (equals sum Heat_dust V by construction)'
        write(unit,'(a)') '# lambda[um]   L_lambda[erg/s/um]'
@@ -493,23 +470,48 @@ contains
   end subroutine dustemis_write
 
   !=========================================================================
-  ! Interpolate J_lambda from the (descending-lambda) band bins.
+  ! Shares of the band bins in the SEDust wavelengths.
+  !
+  ! SEDust sums a field over its wavelengths lambda_k by the trapezoid rule in
+  ! ln lambda, so lambda_k stands for the interval between the geometric means
+  ! with its two neighbors, of width
+  !    w_k = lambda_k ln(lambda_(k+1)/lambda_(k-1))/2.
+  ! J_nu is constant within band bin b, so the part of the bin's energy in that
+  ! interval is the part of its frequency range there, f_kb, and
+  !    J_lambda(lambda_k) = sum_b f_kb (J_nu dnu)_b / w_k.
+  ! The sum of J_lambda(lambda_k) w_k is then the energy of the band.  The
+  ! first and last intervals are open: what the band has beyond the SEDust grid
+  ! goes to its end points.
   !=========================================================================
-  real(kind=wp) function interp_band(lam_b, J_b, l0) result(j)
+  subroutine band_shares_of_sed_grid()
+    use ion_band_mod, only : ion_eedge, nnu_band
     implicit none
-    real(kind=wp), intent(in) :: lam_b(:), J_b(:), l0
-    integer :: b, n
-    real(kind=wp) :: w
-    n = size(lam_b)
-    j = 0.0_wp
-    if (l0 > lam_b(1) .or. l0 < lam_b(n)) return
-    do b = 1, n-1
-       if (l0 <= lam_b(b) .and. l0 >= lam_b(b+1)) then
-          w = (lam_b(b) - l0)/(lam_b(b) - lam_b(b+1))
-          j = J_b(b)*(1.0_wp - w) + J_b(b+1)*w
-          return
-       end if
+    real(kind=wp) :: e_low, e_high, width, overlap
+    integer :: b, k, pass, n
+
+    do pass = 1, 2                             ! count the overlaps, then store them
+       n = 0
+       do k = 1, nl_sed
+          !--- photon energies [eV] at the two ends of the interval of lambda_k
+          e_low  = 0.0_wp
+          e_high = huge(1.0_wp)
+          if (k < nl_sed) e_low  = hc_eVum/sqrt(lam_sed(k)*lam_sed(k+1))
+          if (k > 1)      e_high = hc_eVum/sqrt(lam_sed(k)*lam_sed(k-1))
+          width = 0.5_wp*lam_sed(k)*log(lam_sed(min(k+1, nl_sed))/lam_sed(max(k-1, 1)))
+          do b = 1, nnu_band
+             overlap = min(e_high, ion_eedge(b+1)) - max(e_low, ion_eedge(b))
+             if (overlap <= 0.0_wp) cycle
+             n = n + 1
+             if (pass == 1) cycle
+             share_wave(n) = k
+             share_bin(n)  = b
+             !--- 1e-3: erg/s/cm^2 -> W/m^2;  1e-6: um -> m
+             share_weight(n) = overlap/(ion_eedge(b+1) - ion_eedge(b)) &
+                               *1.0e-3_wp/(width*1.0e-6_wp)
+          end do
+       end do
+       if (pass == 1) allocate(share_wave(n), share_bin(n), share_weight(n))
     end do
-  end function interp_band
+  end subroutine band_shares_of_sed_grid
 
 end module sedust_mod

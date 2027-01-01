@@ -209,4 +209,4 @@ Kwang-Il Seon (KASI / UST)
 
 ---
 
-Last updated: 2026-12-30 23:45 KST
+Last updated: 2027-01-01 22:28 KST
