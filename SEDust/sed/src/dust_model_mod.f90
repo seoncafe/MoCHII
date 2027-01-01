@@ -21,7 +21,7 @@ module dust_model_mod
    !                      size_integrated_extinction
    !   kappB    [..]      Planck-integral table used by calc_P/calc_Teq (NT, NA)
    !   H        [erg]     grain enthalpy (NT, NA)
-   !   kappCMB  [..]      CMB-pumped term for calc_P (NA)
+   !   kappCMB  [..]      CMB integral above 1 mm (NA); not used in the cooling
    !   pah_share [-]      fraction of dn that is PAH (NA); unallocated = 0
    !
    ! Types plus trivial (de)allocation helpers.
